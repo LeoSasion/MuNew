@@ -1,7 +1,6 @@
 import {
   RawTexture,
   Texture,
-  type IVector3Like,
   type Scene,
 } from '../libs/babylon/exports';
 import { TERRAIN_SIZE } from './terrain/consts';
@@ -558,20 +557,13 @@ function bilinearChannel(
 }
 
 export function packBakedTerrainLight(
-  light: readonly IVector3Like[],
+  light: Float32Array,
   lift: number
 ): Float32Array {
   const packed = new Float32Array(TERRAIN_SIZE * TERRAIN_SIZE * CHANNELS);
   const scale = 1 - lift;
 
-  for (let i = 0; i < TERRAIN_SIZE * TERRAIN_SIZE; i++) {
-    const v = light[i];
-    const o = i * CHANNELS;
-
-    packed[o] = v ? lift + v.x * scale : lift;
-    packed[o + 1] = v ? lift + v.y * scale : lift;
-    packed[o + 2] = v ? lift + v.z * scale : lift;
-  }
+  for (let i = 0; i < packed.length; i++) packed[i] = lift + (light[i] ?? 0) * scale;
 
   return packed;
 }

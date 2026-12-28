@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
+
+from rig import pack_rig
+from art import pack_art
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "client"
@@ -22,6 +26,25 @@ def git(*args, stdin=None):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def overlay(directory):
+    # Rebuild the patched files from the pinned commit, never from a locally
+    # edited checkout. Only these few source files are read from Git.
+    patch = SOURCE / "upstream.diff"
+    stats = git("apply", "--numstat", str(patch))
+    files = {}
+    for line in stats.splitlines():
+        name = line.split("\t")[2]
+        target = directory / name
+        if not name.startswith("src/") or ".." in Path(name).parts:
+            raise SystemExit(f"Unexpected patch target {name}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(subprocess.check_output(["git", "-C", WORK, "show", f"{REV}:{name}"]))
+        files[name] = target
+    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=directory, check=True)
+    files.update({p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")})
+    return files
 
 
 def prepare(source_only):
@@ -47,25 +70,38 @@ def prepare(source_only):
     if not old or assets != old["assets"]:
         patterns = ["/*", "!/public/game-assets/Music/", "!*.mid", "!*.midi"]
         patterns += [f"!/src/ecs/systems/{name}.ts" for name in REMOVED]
+        patterns.append("!/src/libs/mu/unpackTerrainLight.ts")
         if not assets:
             patterns += ["!/Data*/", "!/public/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:
             git("checkout", "--quiet", "--detach", REV)
 
-    files = {p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")}
+    with TemporaryDirectory(dir=WORK / ".git") as tmp:
+        install(overlay(Path(tmp)), old, assets)
+
+
+def install(files, old, assets):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     for name in files:
         target = WORK / name
-        if target.is_symlink() or (old and target.is_file() and digest(target) not in
-                                  (previous.get(name), hashes[name])):
+        # A new overlay may replace an untouched upstream file on an upgrade.
+        # Reject changes in either the working tree or the staging area.
+        changed = old and target.is_file() and digest(target) not in (previous.get(name), hashes[name])
+        if changed and name not in previous:
+            changed = (not git("ls-files", "--", name) or
+                       bool(git("diff", "--name-only", "HEAD", "--", name)))
+        if target.is_symlink() or changed:
             raise SystemExit(f"Local change in {target}. Save it before re-running.")
     for name, p in files.items():
         target = WORK / name
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or digest(target) != hashes[name]:
             shutil.copyfile(p, target)
+    if assets:
+        pack_rig(WORK)
+        pack_art(WORK)
     STATE.write_text(json.dumps({"assets": assets, "files": hashes}), encoding="utf-8")
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets})")
 

@@ -1,0 +1,765 @@
+diff --git a/src/boot.tsx b/src/boot.tsx
+index 585df385..38a50ce1 100644
+--- a/src/boot.tsx
++++ b/src/boot.tsx
+@@ -243,6 +243,6 @@ let frameErrorsSinceLog = 0;
+
+ /**
+- * Once a covering page's scene has loaded, one frame in this many is drawn.
+- * Loading runs at full rate: its materials only compile on drawn frames.
++ * Keep compiling materials behind the opaque picker without drawing
++ * hidden scenery on every frame. Never throttle a visible scene or ECS.
+  */
+ const COVERED_RENDER_EVERY = 6;
+@@ -266,7 +266,7 @@ engine.runRenderLoop(() => {
+     const updateEnded = performance.now();
+
+-    const idle = sceneCovered() && !Store.sceneLoading;
++    const cadence = Store.sceneLoading ? 3 : COVERED_RENDER_EVERY;
+
+-    if (!idle || ++coveredFrames % COVERED_RENDER_EVERY === 0) {
++    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
+       scene.render();
+     }
+@@ -311,7 +311,14 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+ });
+
+-preloadPregameSprites()
+-  .finally(() => Store.setSpritesLoading(false))
+-  .then(() => preloadWorldSprites());
++void preloadPregameSprites().finally(() => Store.setSpritesLoading(false));
++reaction(
++  () => Store.uiState,
++  state => {
++    if (state === UIState.Characters || state === UIState.LoadingWorld || state === UIState.World) {
++      void preloadWorldSprites();
++    }
++  },
++  { fireImmediately: true }
++);
+
+ // The published server list (`common/serverList.ts`), once per launch. Nothing
+diff --git a/src/common/assetDownload.ts b/src/common/assetDownload.ts
+index 3611725c..2a51d6d0 100644
+--- a/src/common/assetDownload.ts
++++ b/src/common/assetDownload.ts
+@@ -84,5 +84,4 @@ class AssetDownloadStore {
+   /** Group ids the player has ticked. */
+   chosen: Set<string> = new Set(load());
+-  /** Pack id to download with them, or '' for none. */
+   running = false;
+   /** 0..1 over the whole selection. */
+@@ -162,4 +161,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+       // build). No index means no download screen, which is the right
+       // outcome rather than an error in the player's face.
++      indexPending = null;
+       return null;
+     }
+@@ -193,27 +193,18 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
+ }
+
+-function ask<T>(worker: ServiceWorker, message: unknown): Promise<T | null> {
+-  return new Promise(resolve => {
+-    const channel = new MessageChannel();
+-    channel.port1.onmessage = e => resolve(e.data as T);
+-    try {
+-      worker.postMessage(message, [channel.port2]);
+-    } catch {
+-      resolve(null);
+-    }
+-    setTimeout(() => resolve(null), 15000);
+-  });
+-}
++// The page and the service worker share the origin's CacheStorage.
++// Let any in-flight put finish before deleting the cache.
++const CACHE = 'mu-assets-v1';
++let clearing: Promise<void> | undefined;
+
+-/** Wipe everything the player downloaded. */
+-export async function clearDownloaded(): Promise<void> {
+-  const worker = await ensureCacheWorker();
+-  if (worker) await ask(worker, { type: 'mu-cache-clear' });
+-  else await caches.delete('mu-assets-v1').catch(() => {});
+-  runInAction(() => {
+-    assetDownload.cached = new Set();
+-    assetDownload.done = false;
+-    assetDownload.progress = 0;
+-  });
++export function clearDownloaded(): Promise<void> {
++  cancelDownload();
++  return clearing ??= Promise.resolve(active).then(async () => {
++    await caches.delete(CACHE);
++    runInAction(() => {
++      assetDownload.cached.clear();
++      resetProgress();
++    });
++  }).catch(reportError).finally(() => { clearing = undefined; });
+ }
+
+@@ -230,107 +221,94 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
+ // ------------------------------------------------------------ downloading
+
+-let cancelled = false;
++let active: Promise<void> | undefined;
++let controller: AbortController | undefined;
+
+-export function cancelDownload(): void {
+-  cancelled = true;
++function resetProgress() {
++  Object.assign(assetDownload, { error: null, done: false, received: 0, expected: 0, progress: 0 });
+ }
+
+-/**
+- * Fetch every chosen group into the cache.
+- *
+- * Files already stored are skipped, so this doubles as "resume": an
+- * interrupted run picks up where it stopped.
+- */
+-export async function startDownload(extraUrls: string[] = []): Promise<void> {
+-  if (assetDownload.running) return;
++function reportError(e: unknown) {
++  runInAction(() => { assetDownload.error = e instanceof Error ? e.message : String(e); });
++}
++
++export function cancelDownload(): void {
++  controller?.abort();
++}
+
+-  const index = assetDownload.index ?? (await loadAssetsIndex());
+-  if (!index) return;
++export function startDownload(extraUrls: string[] = []): Promise<void> {
++  if (clearing) return clearing.then(() => startDownload(extraUrls));
++  if (active) return active;
+
+-  cancelled = false;
++  const { signal } = controller = new AbortController();
++  active = Promise.resolve().then(() => download(extraUrls, signal))
++    .catch(e => { if (!signal.aborted) reportError(e); })
++    .finally(() => {
++      active = controller = undefined;
++      runInAction(() => { assetDownload.running = false; });
++    });
+   runInAction(() => {
++    resetProgress();
+     assetDownload.running = true;
+-    assetDownload.error = null;
+-    assetDownload.done = false;
+-    assetDownload.received = 0;
+-    assetDownload.progress = 0;
+   });
++  return active;
++}
+
+-  try {
+-    // Before anything else: decide which of the two URL shapes this
+-    // deployment serves, or the whole download goes to the wrong one.
+-    await settleSidecars(resolveDataUrl('gate.bmd'));
+-    const sidecars = sidecarsAvailable();
+-
+-    await ensureCacheWorker();
+-    const cache = await caches.open('mu-assets-v1');
+-
+-    const wanted: { url: string; bytes: number }[] = [];
+-    for (const group of index.groups) {
+-      if (!assetDownload.isChosen(group)) continue;
+-      for (const file of urlsOf(group)) wanted.push(file);
+-    }
+-    for (const url of extraUrls) wanted.push({ url, bytes: 0 });
+-
+-    runInAction(() => {
+-      assetDownload.expected = wanted.reduce((n, f) => n + f.bytes, 0) || 1;
+-    });
+-
+-    let next = 0;
+-    const worker = async () => {
+-      for (;;) {
+-        if (cancelled) return;
+-        const i = next++;
+-        if (i >= wanted.length) return;
+-        const { url, bytes } = wanted[i];
++async function download(extraUrls: string[], signal: AbortSignal) {
++  const index = assetDownload.index ?? await loadAssetsIndex();
++  if (!index || signal.aborted) return;
++  const groups = index.groups.filter(g => assetDownload.isChosen(g));
++  const wanted = new Map<string, number>();
++  for (const group of groups) {
++    for (const {url, bytes} of urlsOf(group)) wanted.set(url, bytes);
++  }
++  for (const url of extraUrls) if (!wanted.has(url)) wanted.set(url, 0);
++
++  await settleSidecars(resolveDataUrl('gate.bmd'));
++  const sidecars = sidecarsAvailable();
++  await ensureCacheWorker();
++  if (signal.aborted) return;
++  const cache = await caches.open(CACHE);
++  const failed = new Set<string>();
++  const queue = wanted.entries();
++  runInAction(() => {
++    assetDownload.expected = [...wanted.values()].reduce((a,b) => a+b, 0);
++    for (const group of groups) assetDownload.cached.delete(group.id);
++  });
+
+-        // The cache is keyed on what the game will ask for.
++  async function worker() {
++    for (const [url, bytes] of queue) {
++      if (signal.aborted) return;
++      try {
+         const key = requestUrl(url, sidecars);
+-
+-        try {
+-          if (!(await cache.match(key))) {
+-            let res = await fetch(key, { cache: 'no-store' });
+-
+-            // A sidecar the index expected but the deploy does not carry.
+-            // The game would fall back to the plain file here too, so cache
+-            // that instead of leaving the asset out altogether.
+-            if (!res.ok && key !== url) {
+-              res = await fetch(url, { cache: 'no-store' });
+-              if (res.ok) await cache.put(url, res.clone());
+-            } else if (res.ok) {
+-              await cache.put(key, res.clone());
+-            }
++        for (const path of key === url ? [url] : [key, url]) {
++          const hit = await cache.match(path);
++          const res = hit ?? await fetch(path, { cache: 'no-store', signal });
++          if (res.ok && !res.headers.get('content-type')?.includes('text/html')) {
++            if (!hit && !signal.aborted) await cache.put(path, res);
++            break;
+           }
+-        } catch {
+-          // One unreachable file is not a failed download: the game still
+-          // goes to the network for whatever is not stored.
+-        }
+-
+-        runInAction(() => {
+-          assetDownload.received += bytes;
+-          assetDownload.progress = Math.min(1, assetDownload.received / assetDownload.expected);
+-        });
+-      }
+-    };
+-
+-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+-
+-    runInAction(() => {
+-      assetDownload.done = !cancelled;
+-      if (!cancelled) {
+-        assetDownload.progress = 1;
+-        for (const g of index.groups) {
+-          if (assetDownload.isChosen(g)) assetDownload.cached.add(g.id);
++          if (path === url) throw new Error('Missing asset');
+         }
++      } catch {
++        failed.add(url);
++        continue;
+       }
+-    });
+-  } catch (e) {
+-    runInAction(() => {
+-      assetDownload.error = (e as Error).message;
+-    });
+-  } finally {
+-    runInAction(() => {
+-      assetDownload.running = false;
+-    });
++      if (signal.aborted) return;
++      runInAction(() => {
++        assetDownload.received += bytes;
++        assetDownload.progress = assetDownload.received / (assetDownload.expected || 1);
++      });
++    }
+   }
++
++  await Promise.all(Array.from({length: CONCURRENCY}, worker));
++  if (signal.aborted) return;
++  runInAction(() => {
++    for (const group of groups) {
++      if (!failed.size || !urlsOf(group).some(f => failed.has(f.url))) assetDownload.cached.add(group.id);
++    }
++    assetDownload.done = !failed.size;
++    if (failed.size) assetDownload.error = '⚠ ' + failed.size + ' / ' + wanted.size + ' · ' + failed.values().next().value;
++    else assetDownload.progress = 1;
++  });
+ }
+diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
+index 351fae0b..cd182d72 100644
+--- a/src/common/modelLoader.ts
++++ b/src/common/modelLoader.ts
+@@ -14,4 +14,5 @@ import {
+   type Node,
+ } from '../libs/babylon/exports';
++import { loadRig, attachRig } from './playerRig';
+ import type { World } from '../ecs/world';
+ import { BMD, BMDReader } from './BMD';
+@@ -579,4 +580,8 @@ async function loadContainerBytes(
+   scene: Scene
+ ): Promise<AssetContainer> {
++  if (USE_MODEL_CONTAINER_CACHE && fileName === 'player.glb') {
++    const template = await loadRig(filePath, scene);
++    if (template) return template;
++  }
+   const parse = (bytes: Uint8Array) =>
+     SceneLoader.LoadAssetContainerAsync(
+@@ -636,5 +641,5 @@ function loadContainer(
+     .catch(error => {
+       // A failed load must not poison the cache: the next request retries.
+-      containersCache.delete(filePath);
++      if (containersCache.get(filePath) === pending) containersCache.delete(filePath);
+       console.error(`Could not load model ${filePath}:`, error);
+       throw error;
+@@ -777,5 +782,6 @@ export async function loadGLTF(
+   // the raw, tilted BMD orientation. Instantiated clones do not inherit the
+   // auto-play, so reproduce it here.
+-  const first = entries.animationGroups[0];
++  const animationGroups = attachRig(container, root, scene) ?? entries.animationGroups;
++  const first = animationGroups[0];
+
+   if (first) {
+@@ -790,5 +796,5 @@ export async function loadGLTF(
+     mesh: root,
+     skeleton,
+-    animationGroups: entries.animationGroups,
++    animationGroups,
+   };
+ }
+diff --git a/src/libs/mu/customGroundMesh.ts b/src/libs/mu/customGroundMesh.ts
+index 90e299ec..5a45fb94 100644
+--- a/src/libs/mu/customGroundMesh.ts
++++ b/src/libs/mu/customGroundMesh.ts
+@@ -1,10 +1,33 @@
+ import { type Scene, VertexData, Mesh } from '../babylon/exports';
++import { SubMesh } from '@babylonjs/core/Meshes/subMesh';
++import { TERRAIN_SIZE } from '../../common/terrain/consts';
+ import type { GroundArrays } from '../../common/terrain/groundArrays';
+
++// Keep the worker's vertex layout for walking, picking and tile edits.
++// Only the GPU index stream is grouped spatially, preserving winding.
++const SIDE = 16;
++const COUNT = SIDE * SIDE * 6;
++
++export function groundBlocks(indices: Uint32Array) {
++  const out = new Uint32Array(indices.length);
++  let start = 0;
++  for (let y = 0; y < TERRAIN_SIZE; y += SIDE) {
++    for (let x = 0; x < TERRAIN_SIZE; x += SIDE) {
++      for (let row = y; row < y + SIDE; row++) {
++        const i = (row * TERRAIN_SIZE + x) * 6;
++        out.set(indices.subarray(i, i + SIDE * 6), start);
++        start += SIDE * 6;
++      }
++    }
++  }
++  return out;
++}
++
+ /** Uploads the arrays `buildGroundArrays` built, in the terrain worker on a map load. */
+ export function createGroundMesh(
+   name: string,
+   scene: Scene,
+-  arrays: GroundArrays
++  arrays: GroundArrays,
++  partition = false
+ ): Mesh {
+   const ground = new Mesh(name, scene);
+@@ -12,5 +35,5 @@ export function createGroundMesh(
+   const vertexData = new VertexData();
+
+-  vertexData.indices = arrays.indices;
++  vertexData.indices = partition ? groundBlocks(arrays.indices) : arrays.indices;
+   vertexData.positions = arrays.positions;
+   vertexData.normals = arrays.normals;
+@@ -22,4 +45,10 @@ export function createGroundMesh(
+   vertexData.applyToMesh(ground, true);
+
++  if (partition) {
++    ground.releaseSubMeshes();
++    for (let start = 0; start < arrays.indices.length; start += COUNT) {
++      SubMesh.CreateFromIndices(0, start, COUNT, ground);
++    }
++  }
+   return ground;
+ }
+diff --git a/src/libs/mu/getTerrainData.ts b/src/libs/mu/getTerrainData.ts
+index 460281a2..8cafb327 100644
+--- a/src/libs/mu/getTerrainData.ts
++++ b/src/libs/mu/getTerrainData.ts
+@@ -36,5 +36,4 @@ import {
+ } from '../../common/utils';
+ import { consumeTerrainFile, terrainFilesFor } from './prefetchWorld';
+-import { unpackTerrainLight } from './unpackTerrainLight';
+ import {
+   parseTerrainBulk,
+@@ -155,6 +154,5 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+
+   try {
+-    const lightPacked = await lightReady;
+-    const terrainLight = unpackTerrainLight(lightPacked);
++    const terrainLight = await lightReady;
+
+     // The ground's vertex arrays, built in the worker while the tiles pack
+@@ -166,5 +164,5 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+       bulk.layer2,
+       bulk.alpha,
+-      lightPacked,
++      terrainLight,
+       TERRAIN_AMBIENT
+     );
+@@ -303,5 +301,5 @@ export async function getTerrainData(
+   updateTerrainHeightMap(scene, terrainHeight);
+
+-  const terrain = createGroundMesh('_world_' + worldNum, scene, ground);
++  const terrain = createGroundMesh('_world_' + worldNum, scene, ground, !TERRAIN_MESH_PICK);
+   // Ground picks go through `picker` (terrainPick.ts); a Babylon pick of this
+   // mesh walks all 131 072 triangles and first caches 262 144 Vector3s.
+@@ -309,8 +307,4 @@ export async function getTerrainData(
+   const picker = new TerrainPicker(ground.positions);
+
+-  // One submesh, so this octree never narrowed a pick. It still chooses the
+-  // frames the ground is drawn in (`getActiveSubMeshCandidates`).
+-  terrain.createOrUpdateSubmeshesOctree(64, 4);
+-
+   terrain.metadata = {
+     terrain: true,
+@@ -492,5 +486,6 @@ export async function getTerrainData(
+
+     if (groundChanged) {
+-      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions);
++      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions, true);
++      for (const block of terrain.subMeshes) block.refreshBoundingInfo(ground.positions);
+       terrain.updateVerticesData(VertexBuffer.NormalKind, ground.normals);
+     }
+@@ -635,12 +630,11 @@ const xd = xf - xi;
+     if (lit) return lightScratch;
+
+-    const light = terrainLight[GetTerrainIndex(~~x, ~~y)];
+-
+-    if (!light) return Vector3.OneReadOnly;
++    const i = 3 * GetTerrainIndex(~~x, ~~y);
++    if (i + 2 >= terrainLight.length) return Vector3.OneReadOnly;
+
+     return lightScratch.set(
+-      TERRAIN_AMBIENT + light.x * (1 - TERRAIN_AMBIENT),
+-      TERRAIN_AMBIENT + light.y * (1 - TERRAIN_AMBIENT),
+-      TERRAIN_AMBIENT + light.z * (1 - TERRAIN_AMBIENT)
++      TERRAIN_AMBIENT + terrainLight[i] * (1 - TERRAIN_AMBIENT),
++      TERRAIN_AMBIENT + terrainLight[i + 1] * (1 - TERRAIN_AMBIENT),
++      TERRAIN_AMBIENT + terrainLight[i + 2] * (1 - TERRAIN_AMBIENT)
+     );
+   }
+diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
+index f541bcb8..19af8b0f 100644
+--- a/src/libs/mu/preloadSprites.ts
++++ b/src/libs/mu/preloadSprites.ts
+@@ -43,5 +43,6 @@ export function preloadWorldSprites(): Promise<void> {
+   if (worldPending) return worldPending;
+
+-  worldPending = loadVersionUi().then(async ({ preload }) => {
++  const request = loadVersionUi().then(async ({ preload }) => {
++    if (worldPending !== request) return;
+     const files = preload.worldSprites;
+
+@@ -59,5 +60,6 @@ export function preloadWorldSprites(): Promise<void> {
+   });
+
+-  return worldPending;
++  worldPending = request;
++  return request;
+ }
+
+diff --git a/src/libs/mu/sprites.ts b/src/libs/mu/sprites.ts
+index 83e0b7f8..0048390a 100644
+--- a/src/libs/mu/sprites.ts
++++ b/src/libs/mu/sprites.ts
+@@ -1,3 +1,3 @@
+-import { downloadDataFile, hasDataFile } from './dataFolder';
++import { DATA_FOLDER, downloadDataFile, hasDataFile } from './dataFolder';
+ import { decodeTGA } from './tga';
+
+@@ -35,9 +35,9 @@ export function loadMuSprite(path: string): Promise<MuSprite> {
+     sprite = loadSprite(path).then(
+       loaded => {
+-        ready.set(key, loaded);
++        if (cache.get(key) === sprite) ready.set(key, loaded);
+         return loaded;
+       },
+       err => {
+-        cache.delete(key);
++        if (cache.get(key) === sprite) cache.delete(key);
+         throw err;
+       }
+@@ -77,5 +77,7 @@ export function clearSpriteCache(filter?: (path: string) => boolean): void {
+     ready.delete(key);
+     pending.then(
+-      sprite => URL.revokeObjectURL(sprite.url),
++      sprite => {
++        if (sprite.url.startsWith('blob:')) URL.revokeObjectURL(sprite.url);
++      },
+       () => {}
+     );
+@@ -83,7 +85,31 @@ export function clearSpriteCache(filter?: (path: string) => boolean): void {
+ }
+
++// Generated by prepare.py from the local installation. Leave alternate
++// versions and CDN overrides alone. Invalid or absent PNGs use the OZT.
++const ART = './munew-sprites/';
++let catalog: Promise<Record<string, string> | null> | undefined;
++async function packedSprite(path: string): Promise<MuSprite | undefined> {
++  catalog ??= fetch(ART + 'index.json')
++    .then(r => r.ok ? r.json() : null)
++    .catch(() => null);
++  const file = (await catalog)?.[path.toLowerCase()];
++  if (!file || !/^[a-f0-9]{24}\.png$/.test(file)) return;
++  const image = new Image();
++  image.src = ART + file;
++  try {
++    await image.decode();
++    return { url: image.src, width: image.naturalWidth, height: image.naturalHeight };
++  } catch {
++    return;
++  }
++}
++
+ async function loadSprite(path: string): Promise<MuSprite> {
+   if (!hasDataFile(path)) return ABSENT_SPRITE;
+
++  if (DATA_FOLDER === './Data/' && /\.ozt$/i.test(path)) {
++    const sprite = await packedSprite(path);
++    if (sprite) return sprite;
++  }
+   const buffer = await downloadDataFile(path);
+   const ext = path.split('.').pop()?.toLowerCase();
+@@ -149,5 +175,5 @@ async function spriteFromJPEG(
+   }
+
+-  const jpeg = buffer.slice(OZJ_HEADER_SIZE);
++  const jpeg = buffer.subarray(OZJ_HEADER_SIZE);
+
+   if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+@@ -155,5 +181,5 @@ async function spriteFromJPEG(
+   }
+
+-  const blob = new Blob([jpeg], { type: 'image/jpeg' });
++  const blob = new Blob([jpeg as BlobPart], { type: 'image/jpeg' });
+   const size = jpegSize(jpeg);
+
+@@ -181,5 +207,5 @@ async function spriteFromTGA(
+   const { width, height, pixels } = decodeTGA(
+     path,
+-    buffer.slice(OZT_HEADER_SIZE)
++    buffer.subarray(OZT_HEADER_SIZE)
+   );
+
+diff --git a/src/libs/mu/terrainEdge.ts b/src/libs/mu/terrainEdge.ts
+index 0eaf4b55..90392463 100644
+--- a/src/libs/mu/terrainEdge.ts
++++ b/src/libs/mu/terrainEdge.ts
+@@ -3,5 +3,4 @@ import { TERRAIN_INDEX } from '../../common/terrain/utils';
+ import {
+   type Scene,
+-  type IVector3Like,
+   Mesh,
+   VertexData,
+@@ -88,5 +87,5 @@ type Buffers = {
+   readonly layer2: Uint8Array;
+   readonly alpha: Uint8Array;
+-  readonly light: readonly IVector3Like[];
++  readonly light: Float32Array;
+   readonly ambient: Vector3;
+ };
+@@ -495,8 +494,8 @@ class EdgeBuilder {
+   private lightOf(tile: number): Rgb {
+     const { light, ambient } = this.buffers;
+-    const source = tile < light.length ? light[tile] : null;
+-    const r = source ? source.x : 0;
+-    const g = source ? source.y : 0;
+-    const b = source ? source.z : 0;
++    const i = tile * 3;
++    const r = light[i] ?? 0;
++    const g = light[i + 1] ?? 0;
++    const b = light[i + 2] ?? 0;
+
+     return [
+diff --git a/src/libs/mu/terrainGrass.ts b/src/libs/mu/terrainGrass.ts
+index 9a4c2c1f..5224ad79 100644
+--- a/src/libs/mu/terrainGrass.ts
++++ b/src/libs/mu/terrainGrass.ts
+@@ -5,5 +5,4 @@ import {
+   VertexData,
+   Vector3,
+-  type IVector3Like,
+   type Scene,
+ } from '../babylon/exports';
+@@ -1004,5 +1003,5 @@ export type GrassSource = {
+   readonly cutout: number | null;
+   readonly height: Float32Array;
+-  readonly light: readonly IVector3Like[];
++  readonly light: Float32Array;
+   /** Which layer-1 slots grow grass here, and the map's authored grass colour. */
+   readonly cards: GrassCards;
+@@ -1145,13 +1144,12 @@ export function createGrassField(
+   /**
+    * The blade's bake, from the same array the ground mesh's own vertex
+-   * colours come from (`unpackTerrainLight`) - one source, sampled twice,
++   * colours come from (`parseTerrainLight`) - one source, sampled twice,
+    * rather than a second opinion about what the bake says.
+    */
+   function bakeAt(x: number, y: number, out: [number, number, number]): void {
+-    const c = src.light[TERRAIN_INDEX(x, y)];
+-
+-    out[0] = c.x;
+-    out[1] = c.y;
+-    out[2] = c.z;
++    const i = 3 * TERRAIN_INDEX(x, y);
++    out[0] = src.light[i];
++    out[1] = src.light[i + 1];
++    out[2] = src.light[i + 2];
+   }
+
+diff --git a/src/libs/mu/tga.ts b/src/libs/mu/tga.ts
+index b0c7bbb8..8dfea458 100644
+--- a/src/libs/mu/tga.ts
++++ b/src/libs/mu/tga.ts
+@@ -50,4 +50,17 @@ export function decodeTGA(name: string, tga: Uint8Array): DecodedTGA {
+   const pixels = new Uint8ClampedArray(width * height * 4);
+
++  if (pixelDepth === 32) {
++    const out = new DataView(pixels.buffer);
++    let dst = 0;
++    for (let y = 0; y < height; y++) {
++      let src = start + (topDown ? y : height - y - 1) * width * 4;
++      for (let x = 0; x < width; x++, src += 4, dst += 4) {
++        const bgra = view.getUint32(src, true);
++        out.setUint32(dst, (bgra & 0xff00ff00) | ((bgra & 255) << 16) | ((bgra >>> 16) & 255), true);
++      }
++    }
++    return { width, height, pixels };
++  }
++
+   for (let y = 0; y < height; y++) {
+     const srcRow = topDown ? y : height - 1 - y;
+@@ -59,5 +72,5 @@ export function decodeTGA(name: string, tga: Uint8Array): DecodedTGA {
+       pixels[dst + 1] = tga[src + 1];
+       pixels[dst + 2] = tga[src];
+-      pixels[dst + 3] = bytesPerPixel === 4 ? tga[src + 3] : 255;
++      pixels[dst + 3] = 255;
+
+       src += bytesPerPixel;
+diff --git a/src/ui/pages/preloaderPage/downloadView.tsx b/src/ui/pages/preloaderPage/downloadView.tsx
+index 8081b38f..089b42c2 100644
+--- a/src/ui/pages/preloaderPage/downloadView.tsx
++++ b/src/ui/pages/preloaderPage/downloadView.tsx
+@@ -143,4 +143,5 @@ export const DownloadView = observer(() => {
+         </div>
+         <Progress progress={assetDownload.progress} />
++        {assetDownload.error && <p className="ws-note is-bad" role="alert">{assetDownload.error}</p>}
+
+         <div className="ws-row-actions">
+diff --git a/src/ui/pages/preloaderPage/index.tsx b/src/ui/pages/preloaderPage/index.tsx
+index 3434eb20..9c7f2983 100644
+--- a/src/ui/pages/preloaderPage/index.tsx
++++ b/src/ui/pages/preloaderPage/index.tsx
+@@ -103,12 +103,4 @@ const LanguagePicker = observer(() => (
+ const SHOW_ANYWAY_MS = 20000;
+
+-/** How long the hunter has to run off the full bar before the line draws in. */
+-const READY_DELAY_MS = 700;
+-
+-/**
+- * Loading: the bar runs across the middle. Ready: the load is done, the crack
+- * draws down from the logo and a Start button waits on it. Open: the worlds
+- * card, opened out of a line spread from where the button was.
+- */
+ type Phase = 'loading' | 'ready' | 'open';
+
+@@ -188,22 +180,14 @@ export const PreloaderPage = observer(() => {
+   const load = backgroundLoad(backdrop);
+
+-  // The worlds wait for the scenes behind them, so the page opens as a loading
+-  // screen, and the card arrives with everything it leads to already loaded.
+-  const [phase, setPhase] = useState<Phase>('loading');
+-  const loaded = phase !== 'loading';
+-  const open = phase === 'open';
+-  const ready = () => setPhase(p => (p === 'loading' ? 'ready' : p));
++  // The picker only needs its UI. Entering a scene still waits for the
++  // backdrop and the original safety timeout still handles a failed warmup.
++  const [open, setOpen] = useState(false);
++  const [timeout, setTimeoutReached] = useState(false);
++  const loaded = !!backdrop || timeout;
++  const phase: Phase = open ? 'open' : loaded ? 'ready' : 'loading';
++  const canLeave = !leaving && (timeout || (load.done && !Store.spritesLoading));
+
+   useEffect(() => {
+-    if (!load.done) return;
+-
+-    const timer = window.setTimeout(ready, READY_DELAY_MS);
+-
+-    return () => window.clearTimeout(timer);
+-  }, [load.done]);
+-
+-  useEffect(() => {
+-    const timer = window.setTimeout(ready, SHOW_ANYWAY_MS);
+-
++    const timer = window.setTimeout(() => setTimeoutReached(true), SHOW_ANYWAY_MS);
+     return () => window.clearTimeout(timer);
+   }, []);
+@@ -261,5 +245,5 @@ export const PreloaderPage = observer(() => {
+   const reach = ServerProbe.of(selected.id);
+   const current = SECTIONS.find(entry => entry.key === section) ?? SECTIONS[0];
+-  const canEnter = playable && !ServerConfig.isEmpty && !leaving;
++  const canEnter = playable && !ServerConfig.isEmpty && canLeave;
+
+   const leave = (then: () => void) => {
+@@ -275,5 +259,5 @@ export const PreloaderPage = observer(() => {
+    */
+   const enter = (id = selected.id) => {
+-    if (!open || ServerConfig.isEmpty || leaving) return;
++    if (!open || ServerConfig.isEmpty || !canLeave) return;
+
+     const world = ServerConfig.all.find(w => w.id === id);
+@@ -286,5 +270,5 @@ export const PreloaderPage = observer(() => {
+
+   const offline = () => {
+-    if (!leaving) leave(() => Store.playOffline());
++    if (canLeave) leave(() => Store.playOffline());
+   };
+
+@@ -305,5 +289,5 @@ export const PreloaderPage = observer(() => {
+       if (phase === 'ready' && (e.key === 'Enter' || e.key === ' ')) {
+         // Any Enter is Start while Start is all there is.
+-        setPhase('open');
++        setOpen(true);
+       } else if (e.key === 'Escape' && typing) {
+         target?.blur();
+@@ -333,5 +317,5 @@ export const PreloaderPage = observer(() => {
+   const status = [
+     versionTags().join(', '),
+-    t('worlds.sceneReady'),
++    loadText,
+     ServerList.state === 'loading'
+       ? t('servers.loading')
+@@ -389,5 +373,5 @@ export const PreloaderPage = observer(() => {
+               className="ws-start anim-host"
+               autoFocus
+-              onClick={uiClick(() => setPhase('open'))}
++              onClick={uiClick(() => setOpen(true))}
+             >
+               <Icon name="play" />
+@@ -450,5 +434,5 @@ export const PreloaderPage = observer(() => {
+                       {t('worlds.enter')}
+                     </Button>
+-                    <Button disabled={leaving} onClick={offline}>
++                    <Button disabled={!canLeave} onClick={offline}>
+                       {t('preloader.playOffline')}
+                     </Button>
+diff --git a/src/ui/pages/preloaderPage/style.less b/src/ui/pages/preloaderPage/style.less
+index ba8bbb83..3e210e3e 100644
+--- a/src/ui/pages/preloaderPage/style.less
++++ b/src/ui/pages/preloaderPage/style.less
+@@ -470,6 +470,6 @@
+   // In once the crack has reached it, then breathing with the logo.
+   animation:
+-    ws-start-in 700ms var(--ease) 1.7s forwards,
+-    ws-start-glow 3.4s ease-in-out 2.4s infinite;
++    ws-start-in 260ms var(--ease) forwards,
++    ws-start-glow 3.4s ease-in-out 260ms infinite;
+   box-shadow:
+     inset 0 0 0 1px rgba(226, 86, 74, 0.6),
