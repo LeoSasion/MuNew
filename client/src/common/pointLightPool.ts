@@ -1,3 +1,4 @@
+import type { WebGPUEngine } from '@babylonjs/core/Engines/webgpuEngine';
 import {
   PointLight,
   Vector3,
@@ -20,8 +21,14 @@ import type { TerrainLightColor, TerrainLightEmitter } from './terrainDynamicLig
  * Torch slots this session, from the lighting tier - see `pointLightBudget`
  * for why it is fixed at startup and what it costs per pixel.
  */
-export function pointLightPoolSize(): number {
-  const budget = pointLightBudget();
+export function pointLightPoolSize(scene: Scene): number {
+  // Babylon binds one UBO per light. Five other UBOs and two key lights
+  // share this limit. Keep the existing priority/distance ranking on the
+  // adapters which can only bind five of the eight point lights at once.
+  const engine = scene.getEngine();
+  const budget = engine.isWebGPU
+    ? Math.min(pointLightBudget(), (engine as WebGPUEngine).currentLimits.maxUniformBuffersPerShaderStage - 7)
+    : pointLightBudget();
   // Dev seam `?pool=<n>`: fewer slots this session, 0 = no pool.
   const dev = devQueryNumber('pool');
 
@@ -130,7 +137,7 @@ export function initPointLightPool(scene: Scene): void {
   heldTerrain.clear();
   lastElapsedMs = 0;
 
-  const size = pointLightPoolSize();
+  const size = pointLightPoolSize(scene);
   for (let i = 0; i < size; i++) {
     const light = new PointLight(`torchLight${i}`, Vector3.Zero(), scene);
     light.intensity = 0;

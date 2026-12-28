@@ -18,3 +18,10 @@ it('preserves every tile, vertex and winding exactly once within its block', () 
   }
   expect(seen.size).toBe(N*N);
 });
+
+it('round-trips all layer IDs and the missing-layer sentinel through SNORM16', () => {
+  for (let layer = -1; layer <= 255; layer++) {
+    const sampled = Math.fround(layer / 32767);
+    expect(Math.floor(Math.fround(sampled * 32767) + 0.5)).toBe(layer);
+  }
+});

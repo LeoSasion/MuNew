@@ -218,7 +218,7 @@ function unloadMap(world: World, oldMap: ENUM_WORLD, newMap: ENUM_WORLD) {
   if (oldAssets !== assetWorldNum(newMap)) {
     // Keys are `./game-assets/Object4/Object40.glb`; the leading slash keeps
     // `Object4/` from matching `Object14/`.
-    evictContainers(`/Object${oldAssets}/`);
+    evictContainers(world.scene, `/Object${oldAssets}/`);
   }
 }
 

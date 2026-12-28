@@ -37,7 +37,7 @@ def overlay(directory):
     for line in stats.splitlines():
         name = line.split("\t")[2]
         target = directory / name
-        if not name.startswith("src/") or ".." in Path(name).parts:
+        if (name != "vite.config.ts" and not name.startswith("src/")) or ".." in Path(name).parts:
             raise SystemExit(f"Unexpected patch target {name}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(subprocess.check_output(["git", "-C", WORK, "show", f"{REV}:{name}"]))

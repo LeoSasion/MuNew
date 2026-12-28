@@ -92,7 +92,9 @@ export const RenderSystem: ISystemFactory = world => {
 
       multiCameraBefore = multiCamera;
 
-      for (const entity of query) {
+      const entities = query.entities;
+      for (let i = entities.length - 1; i >= 0; i--) {
+        const entity = entities[i];
         const { transform, modelObject } = entity;
 
         // Bone-linked children follow their root, so only roots are tested.
@@ -191,7 +193,7 @@ export const RenderSystem: ISystemFactory = world => {
           );
         }
 
-modelObject.updateLocation(v3Temp2, transform.scale, v3Temp);
+        modelObject.updateLocation(v3Temp2, transform.scale, v3Temp);
 
         modelObject.Draw(world.gameTime);
       }
