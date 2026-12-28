@@ -1,0 +1,26 @@
+# Upstream working copies and local runtime data
+/OpenMu-Client-Babylon/
+/OpenMU/
+/runtime/
+/work/
+/deliverables/
+/client/Data*/
+/client/public/
+node_modules/
+dist/
+coverage/
+.vite/
+__pycache__/
+.env
+.env.*
+!.env.example
+*.log
+*.zip
+*.7z
+*.rar
+*.tar*
+*.patch
+*.pem
+*.key
+.DS_Store
+Thumbs.db
