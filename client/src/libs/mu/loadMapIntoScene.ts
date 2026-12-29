@@ -1,3 +1,4 @@
+import { withSceneObjects } from './sceneLoading';
 import { disposeGrassField } from './terrainGrass';
 import { ENUM_WORLD } from '../../common';
 import type { World } from '../../ecs/world';
@@ -16,18 +17,18 @@ import { evictContainers } from '../../common/modelLoader';
 import { sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
 import { gameVersion } from '../../version';
 import { assetWorldNum } from '../../common/worldAssets';
-import { Vector3 } from '../babylon/exports';
+import { Vector3, type IVector3Like } from '../babylon/exports';
 import { toRadians } from '../../common/utils';
 import { MapTileObject } from '../../common/mapTileObject';
 import {
   addPropToBatch,
+  streamMapProps,
   disposePropBatches,
   propBatchExclusion,
   propBatchingActive,
   propTypeCarriesLight,
 } from '../../common/propBatches';
 import { LightCarrier } from '../../common/lightCarrier';
-import { IVector3Like } from '../babylon/exports';
 import { EventBus } from '../eventBus';
 import { DISABLE_OBJECTS_LOADING } from '../../consts';
 import { sound } from '../../sound';
@@ -64,6 +65,9 @@ const WARP_RETRY_DELAYS_MS = [400, 1200, 3000] as const;
  * runs ahead of this while a load is in flight.
  */
 let sceneMap = ENUM_WORLD.WD_55LOGINSCENE;
+// A warp back to the previous destination can arrive after its terrain
+// was removed, but before the replacement finished building.
+let needsTerrain = false;
 
 /**
  * Loads run strictly one at a time. Two warps used to run concurrently (a
@@ -103,6 +107,10 @@ async function loadWorld(world: World) {
 
 function createObjects(world: World, objs: MapObjectRecord[]) {
   const batching = propBatchingActive();
+  if (batching && world.playerEntity && new URLSearchParams(globalThis.location?.search).get('streamProps') !== '0') {
+    const net = (globalThis.navigator as (Navigator & { connection?: { saveData?: boolean } }) | undefined)?.connection;
+    streamMapProps(world, () => !Store.isLoading && !net?.saveData);
+  }
 
   for (const data of objs) {
     // CreateObject (ZzzObject.cpp:4433-4435) discards records outside the
@@ -241,6 +249,7 @@ function failWarp(
   attempt = 0
 ) {
   console.error(`Could not load world ${map}; staying on ${oldMap}:`, error);
+  const failedSerial = warpSerial;
   world.mapIndex = oldMap;
   setShadowWorld(oldMap);
   Store.setSceneLoading(false);
@@ -252,7 +261,8 @@ function failWarp(
   setTimeout(() => {
     // A warp of its own since, or the map arrived some other way: that one
     // owns the scene now.
-    if (world.mapIndex !== oldMap || sceneMap === map) return;
+    if (warpSerial !== failedSerial || world.scene.isDisposed ||
+        world.mapIndex !== oldMap || (sceneMap === map && !needsTerrain)) return;
     loadMapIntoScene(world, map, pos, attempt + 1);
   }, delay);
 }
@@ -265,7 +275,7 @@ function failWarp(
 export function reloadMapObjects(): Promise<void> {
   loadQueue = loadQueue.then(() => {
     const world = sceneWorld;
-    if (!world || !world.terrain || world.mapIndex !== sceneMap) return;
+    if (!world || world.scene.isDisposed || !world.terrain || needsTerrain || world.mapIndex !== sceneMap) return;
 
     // A copy: `world.remove` mutates the live query while it is iterated.
     for (const e of [...world.with('modelId', 'worldIndex')]) {
@@ -304,7 +314,10 @@ export function loadMapIntoScene(
     // Unexpected failures (a map entry's `create`, object creation) used to
     // be unhandled rejections that also left the loading screen up: same
     // recovery as a failed terrain build.
-    .catch(error => failWarp(world, map, sceneMap, error, pos, attempt));
+    .catch(error => {
+      if (serial === warpSerial && !world.scene.isDisposed)
+        failWarp(world, map, sceneMap, error, pos, attempt);
+    });
   return loadQueue;
 }
 
@@ -317,7 +330,7 @@ async function runLoad(
 ) {
   // Superseded while queued: the newest request does the whole job itself,
   // and already owns `world.mapIndex`.
-  if (serial !== warpSerial) return;
+  if (serial !== warpSerial || world.scene.isDisposed) return;
 
   const oldMap = sceneMap;
 
@@ -325,7 +338,7 @@ async function runLoad(
   // clones for the objects it is about to create.
   setShadowWorld(map);
 
-  if (oldMap !== map) {
+  if (oldMap !== map || needsTerrain) {
     // Download and parse first, while the old map is still whole: every
     // failure that can be recovered from happens here.
     if (sharedModelsEnabled && gameVersion.data.assets === './game-assets/') {
@@ -335,18 +348,21 @@ async function runLoad(
     try {
       prepared = await prepareTerrain(world.scene, map);
     } catch (error) {
-      if (serial === warpSerial) failWarp(world, map, oldMap, error, pos, attempt);
+      if (serial === warpSerial && !world.scene.isDisposed) failWarp(world, map, oldMap, error, pos, attempt);
       return;
     }
 
     // Another warp was requested while this one downloaded; it owns the
     // scene now.
-    if (serial !== warpSerial) {
+    if (serial !== warpSerial || world.scene.isDisposed) {
       disposePreparedTerrain(prepared);
       return;
     }
 
     unloadMap(world, oldMap, map);
+    needsTerrain = true;
+    sceneWorld = null;
+    sceneObjects = [];
 
     // Weather is global - the proxy computes one sky for every client, and the
     // packet is not re-sent on warp - so `Store.weather` deliberately carries
@@ -386,14 +402,14 @@ async function runLoad(
     } catch (error) {
       // The old map is already gone; the client is at least out of the
       // loading screen and can be warped again.
-      failWarp(world, map, oldMap, error, pos, attempt);
+      if (serial === warpSerial && !world.scene.isDisposed) failWarp(world, map, oldMap, error, pos, attempt);
       return;
     }
 
     // Superseded during the terrain build: nothing of this map has reached
     // the world yet, so only the build's own mesh has to go. The newer load
     // starts from the already torn-down scene.
-    if (serial !== warpSerial) {
+    if (serial !== warpSerial || world.scene.isDisposed) {
       built.terrain.material?.dispose(true, true);
       built.terrain.dispose(false, true);
       return;
@@ -422,10 +438,7 @@ async function runLoad(
     world.getTerrainLayers = GetTerrainLayers;
     world.getTerrainLight = RequestTerrainLight;
 
-    // `CNewUIMiniMap::LoadImages` runs on map change. The 4 MB mini_map.ozt
-    // is only fetched into the HTTP cache here; the TGA decode (a long task
-    // on the warp's critical path) waits for the first TAB, and the maps
-    // left behind release theirs.
+    // Only warm a missing packed picture for an enabled corner minimap.
     evictWorldMinimaps(map);
     prefetchWorldMinimap(map);
 
@@ -442,7 +455,11 @@ async function runLoad(
       extraHeight: 0,
     };
 
-    await loadWorld(world);
+    // From this point teardown owns the newly installed terrain. A newer
+    // warp may already have assigned world.mapIndex when map setup returns.
+    sceneMap = map;
+    await withSceneObjects(map, objects, () => loadWorld(world));
+    if (world.scene.isDisposed || world.mapIndex !== map) return;
 
     const filteredObjects = objects;
 
@@ -452,6 +469,7 @@ async function runLoad(
     sceneWorld = world;
 
     if (!DISABLE_OBJECTS_LOADING) createObjects(world, filteredObjects);
+    needsTerrain = false;
   }
 
   sceneMap = map;
@@ -460,7 +478,7 @@ async function runLoad(
   // hero's position and the ready handshake, and tears this scene down once
   // its files are in. Saying the warp completed here would send the server's
   // `ClientReadyAfterMapChange` for the wrong map.
-  if (serial !== warpSerial) return;
+  if (serial !== warpSerial || world.scene.isDisposed) return;
 
   if (world.playerEntity) {
     world.playerEntity.worldIndex = map;

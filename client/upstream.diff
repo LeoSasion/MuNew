@@ -2159,7 +2159,7 @@ index 8ce789e5..d34eed35 100644
    for (let i = 0; i < 8; i++) {
      Vector3.TransformCoordinatesFromFloatsToRef(
 diff --git a/src/common/propBatches.ts b/src/common/propBatches.ts
-index d732c365..c9e251be 100644
+index d732c365..a75a3e0f 100644
 --- a/src/common/propBatches.ts
 +++ b/src/common/propBatches.ts
 @@ -1,4 +1,5 @@
@@ -2189,14 +2189,27 @@ index d732c365..c9e251be 100644
 +  projectedMargin,
    meshCasts,
    shadowStateVersion,
-@@ -108,6 +114,4 @@ const REPACK_ALL = devQuery('repackAll') === '1';
+@@ -53,4 +59,5 @@ import {
+ import { needsTerrainMask } from '../libs/mu/terrainOverlay';
+ import { SNOW_GROUND_MAPS } from '../weather/snowCover';
++import { PropRegions } from './propRegions';
+ import { setSceneHold } from './sceneGate';
+ import { devQuery } from './devSeams';
+@@ -61,4 +68,6 @@ import { ENUM_WORLD } from './types';
+ import {
+   batchExclusion,
++  CHUNK_TILES,
++  CHUNKS_PER_SIDE,
+   chunkOf,
+   extendByBox,
+@@ -108,6 +117,4 @@ const REPACK_ALL = devQuery('repackAll') === '1';
  const POSE_SAMPLES = 4;
 
 -/** Up to this many placements a type is one mesh for the whole map, unchunked. */
 -
  /** How often a snow map re-reads the roof mask. */
  const SNOW_POLL_SECONDS = 0.5;
-@@ -135,6 +139,68 @@ type Submesh = {
+@@ -135,6 +142,68 @@ type Submesh = {
    /** Belongs in the Classic blob (map-object rules: no keyed cards, no blend mesh). */
    readonly casts: boolean;
 +  readonly sameTransform: boolean;
@@ -2265,7 +2278,7 @@ index d732c365..c9e251be 100644
 +
  /**
   * One 32-tile square of the map, holding every chunk mesh that stands in it
-@@ -151,4 +217,7 @@ type Cell = {
+@@ -151,4 +220,7 @@ type Cell = {
    readonly centre: Vector3;
    radius: number;
 +  reachSquared: number;
@@ -2273,7 +2286,7 @@ index d732c365..c9e251be 100644
 +  maxY: number;
    /** World box of the meshes on the ground plane, for the ring test. */
    minX: number;
-@@ -161,4 +230,7 @@ type Cell = {
+@@ -161,4 +233,7 @@ type Cell = {
  type Chunk = {
    readonly key: number;
 +  // The original per-part spheres, reduced once at build time. Re-indexing
@@ -2281,7 +2294,7 @@ index d732c365..c9e251be 100644
 +  readonly extent: Float64Array;
    readonly placements: Placement[];
    readonly meshes: Mesh[];
-@@ -166,11 +238,6 @@ type Chunk = {
+@@ -166,11 +241,6 @@ type Chunk = {
    cell: Cell | null;
    readonly shadows: Mesh[];
 -  /** Which submesh each shadow mesh is the silhouette of. */
@@ -2294,34 +2307,41 @@ index d732c365..c9e251be 100644
 +  readonly lightBuffer: Buffer;
    /** Tile box of the placements, for the torch test. */
    minX: number;
-@@ -180,5 +247,5 @@ type Chunk = {
+@@ -180,5 +250,5 @@ type Chunk = {
    /** `?repackAll=1`: a light carrier stood here last frame, one more re-pack after it goes. */
    litLastFrame: boolean;
 -  /** Which placements the frame re-packs; null under `?repackAll=1`. */
 +  /** Which placements the frame re-packs; null for one-time packs or `?repackAll=1`. */
    readonly light: ChunkLight<Placement> | null;
  };
-@@ -230,5 +297,4 @@ const MIRROR = Matrix.Scaling(1, -1, 1);
+@@ -186,5 +256,5 @@ type Chunk = {
+ class PropType {
+   prototype: ModelObject | null = null;
+-  state: 'pending' | 'built' | 'fallback' = 'pending';
++  state: 'waiting' | 'pending' | 'built' | 'fallback' = 'pending';
+   /** No chunk of the type is in reach: its clip is paused. */
+   clipPaused = false;
+@@ -230,5 +300,4 @@ const MIRROR = Matrix.Scaling(1, -1, 1);
  const nodeM = Matrix.Identity();
  const instM = Matrix.Identity();
 -const bufM = Matrix.Identity();
  const sampled = { x: 0, y: 0, z: 0 };
 
-@@ -247,5 +313,5 @@ function typeSways(proto: ModelObject): boolean {
+@@ -247,5 +316,5 @@ function typeSways(proto: ModelObject): boolean {
  }
 
 -/** Vertex buffer kinds a mesh's thin instances put on its geometry; never shared. */
 +/** Per-mesh geometry views. Their backing light storage belongs to the chunk. */
  const INSTANCE_KINDS = new Set(['world0', 'world1', 'world2', 'world3', 'muInst']);
 
-@@ -282,5 +348,5 @@ function shareGeometry(src: Mesh, mesh: Mesh): void {
+@@ -282,5 +351,5 @@ function shareGeometry(src: Mesh, mesh: Mesh): void {
      if (!buffer) continue;
 
 -    const view = new VertexBuffer(engine, buffer.getWrapperBuffer(), kind, {
 +    const view = new VertexBuffer(engine, sharedStorage(buffer.getWrapperBuffer()), kind, {
        updatable: buffer.isUpdatable(),
        postponeInternalCreation: true,
-@@ -296,17 +362,26 @@ function shareGeometry(src: Mesh, mesh: Mesh): void {
+@@ -296,17 +365,26 @@ function shareGeometry(src: Mesh, mesh: Mesh): void {
      });
 
 +    // With deferred GPU creation Babylon never registered the original
@@ -2350,7 +2370,7 @@ index d732c365..c9e251be 100644
 +const sampleOrigin = Vector3.Zero();
  const placeMin = Vector3.Zero();
  const placeMax = Vector3.Zero();
-@@ -317,5 +392,11 @@ function resetBox(min: Vector3, max: Vector3): void {
+@@ -317,5 +395,30 @@ function resetBox(min: Vector3, max: Vector3): void {
  }
 
 +type GpuPoses = Awaited<ReturnType<typeof import('./gpuPoses').createGpuPoses>>;
@@ -2358,11 +2378,30 @@ index d732c365..c9e251be 100644
  class PropBatches {
 +  private poses?: GpuPoses;
 +  private readonly pending = new Set<PropType>();
++  private regions?: PropRegions<PropType>;
++  private allowWarm?: () => boolean;
++
++  enableRegions(allowWarm: () => boolean) {
++    if (!CELL_CULLING || this.regions || !this.world.playerEntity) return;
++    this.regions = new PropRegions(CHUNK_TILES, CHUNKS_PER_SIDE);
++    this.allowWarm = allowWarm;
++  }
++
++  private readonly startRegion = (pt: PropType) => {
++    pt.state = 'pending';
++    this.pending.add(pt);
++    try {
++      this.createPrototype(pt, pt.placements[0].entity);
++    } catch (error) {
++      console.error(`Prop batch ${pt.type}: cannot start prototype:`, error);
++      this.fallback(pt, 'prototype failed');
++    }
++  };
 +  // Outside Classic only types with a light carrier need a per-frame check.
 +  private readonly litTypes: PropType[] = [];
    readonly types = new Map<number, PropType>();
    /** Types kept per object, with the reason - for the dev summary and the overlay. */
-@@ -326,7 +407,15 @@ class PropBatches {
+@@ -326,7 +429,15 @@ class PropBatches {
 
    private readonly tableVerdicts = new Map<number, string | null>();
 -  private readonly cells = new Map<number, Cell>();
@@ -2379,7 +2418,7 @@ index d732c365..c9e251be 100644
 +  private lastRing = -1;
    private tier: LightingTier | null;
    /** The tier the packs of this build or update are made under, read once. */
-@@ -344,4 +433,13 @@ class PropBatches {
+@@ -344,4 +455,13 @@ class PropBatches {
    ) {
      this.root = new TransformNode('propBatches', world.scene);
 +    const engine = world.scene.getEngine();
@@ -2393,14 +2432,27 @@ index d732c365..c9e251be 100644
 +    }
      this.snow = SNOW_GROUND_MAPS.has(map);
      this.mask = needsTerrainMask(map);
-@@ -389,4 +487,6 @@ class PropBatches {
+@@ -389,5 +509,10 @@ class PropBatches {
        pt = new PropType(type, factory, lit, emitsLight);
        this.types.set(type, pt);
+-      this.createPrototype(pt, entity);
 +      if (lit) this.litTypes.push(pt);
-+      this.pending.add(pt);
-       this.createPrototype(pt, entity);
++      if (this.regions) pt.state = 'waiting';
++      else {
++        this.pending.add(pt);
++        this.createPrototype(pt, entity);
++      }
      }
-@@ -409,4 +509,8 @@ class PropBatches {
+
+@@ -403,4 +528,7 @@ class PropBatches {
+
+     entity.propBatch = { type, chunk };
++    if (pt.state === 'waiting') {
++      this.regions?.add(pt, chunk, transform.scale);
++    }
+
+     // Everything is added before any prototype resolves (createObjects is
+@@ -409,4 +537,8 @@ class PropBatches {
        this.disposeChunks(pt);
        pt.state = 'pending';
 +      // A late addition can precede another pending type. Preserve the
@@ -2409,23 +2461,33 @@ index d732c365..c9e251be 100644
 +      for (const item of this.types.values()) if (item.state === 'pending') this.pending.add(item);
      }
 
-@@ -449,7 +553,6 @@ class PropBatches {
+@@ -449,7 +581,16 @@ class PropBatches {
    /** Builds every type whose prototype has arrived. Called once a frame. */
    flush(): void {
 -    for (const pt of this.types.values()) {
 -      if (pt.state !== 'pending') continue;
 -
-+    if (!this.pending.size) return;
++    if (this.disposed || this.world.mapIndex !== this.map || this.world.scene.isDisposed) return;
++    if (!this.pending.size && !this.regions?.waiting) return;
++    if (this.regions) {
++      const wasBlocking = this.regions.blocking;
++      this.regions.pump(this.world.playerEntity?.transform.pos,
++        renderDistanceRanges(GameOptions.renderDistance).nearby, !!this.allowWarm?.(), this.startRegion);
++      if (!this.pending.size) {
++        if (wasBlocking) this.syncHold();
++        return;
++      }
++    }
 +    for (const pt of this.pending) {
        const proto = pt.prototype;
        if (!proto?.Ready || !proto.gltf) continue;
-@@ -496,4 +599,5 @@ class PropBatches {
+@@ -496,4 +637,5 @@ class PropBatches {
          max,
          casts: meshCasts(mesh, rules),
 +        sameTransform: submeshes.length > 0 && submeshes[submeshes.length - 1].meshToNode.equals(meshToNode),
        });
      }
-@@ -521,4 +625,9 @@ class PropBatches {
+@@ -521,4 +663,9 @@ class PropBatches {
 
      pt.submeshes = submeshes;
 +    const stationary = !typeSways(proto);
@@ -2435,7 +2497,7 @@ index d732c365..c9e251be 100644
 +    }
 
      // What `ModelObject.load` and `applyBlendMesh` would have read off
-@@ -548,9 +657,12 @@ class PropBatches {
+@@ -548,9 +695,13 @@ class PropBatches {
 
      for (const [key, placements] of byChunk) {
 -      pt.chunks.set(key, this.buildChunk(pt, key, placements, scene));
@@ -2444,12 +2506,13 @@ index d732c365..c9e251be 100644
 
      pt.state = 'built';
 +    this.pending.delete(pt);
++    this.regions?.finish(pt);
 +    this.registerClip(pt);
      this.cellsDirty = true;
 +    this.lightsDirty = true;
    }
 
-@@ -574,10 +686,16 @@ class PropBatches {
+@@ -574,10 +725,16 @@ class PropBatches {
        }
 
 +      // Force the palette on the first part after every frame jump. Rigid
@@ -2467,7 +2530,7 @@ index d732c365..c9e251be 100644
 +        prepared = rig;
        }
      }
-@@ -590,5 +708,6 @@ class PropBatches {
+@@ -590,5 +747,6 @@ class PropBatches {
      key: number,
      placements: Placement[],
 -    scene: World['scene']
@@ -2475,7 +2538,7 @@ index d732c365..c9e251be 100644
 +    stationary: boolean
    ): Chunk {
      const proto = pt.prototype!;
-@@ -597,9 +716,15 @@ class PropBatches {
+@@ -597,9 +755,15 @@ class PropBatches {
 
      const inst = new Float32Array(n * 4);
 -    const light = REPACK_ALL
@@ -2494,7 +2557,7 @@ index d732c365..c9e251be 100644
 +    const casters: number[] = [];
      const chunkMin = subs.map(() => new Vector3(Infinity, Infinity, Infinity));
      const chunkMax = subs.map(() => new Vector3(-Infinity, -Infinity, -Infinity));
-@@ -613,5 +738,10 @@ class PropBatches {
+@@ -613,5 +777,10 @@ class PropBatches {
      // steps. The per-object scan never saw those - a skinned mesh's box
      // collapses at its bone, and the batches measure the posed one.
 -    const paintsRoofs = this.mask && !typeSways(proto);
@@ -2506,7 +2569,7 @@ index d732c365..c9e251be 100644
 +      sub.casts ? new Float32Array(n * 6) : null) : null;
 
      let minX = Infinity;
-@@ -624,8 +754,6 @@ class PropBatches {
+@@ -624,8 +793,6 @@ class PropBatches {
      // The mask version is read before the roofs below are painted, so the
      // first re-pass refreshes the snow alpha the way the whole-chunk one did.
 -    if (light) {
@@ -2517,7 +2580,7 @@ index d732c365..c9e251be 100644
 +    light?.beginFull(this.lightFrame);
 
      for (let i = 0; i < n; i++) {
-@@ -636,19 +764,42 @@ class PropBatches {
+@@ -636,19 +803,42 @@ class PropBatches {
        else this.packLight(p, inst, i * 4);
 
 -      resetBox(placeMin, placeMax);
@@ -2567,7 +2630,7 @@ index d732c365..c9e251be 100644
 +        }
 
          const height = boxMax.y - boxMin.y;
-@@ -684,7 +835,5 @@ class PropBatches {
+@@ -684,7 +874,5 @@ class PropBatches {
            footprint <= ModelObject.BLOB_SHADOW_MAX_FOOTPRINT
          ) {
 -          for (let j = 0; j < subs.length; j++) {
@@ -2576,7 +2639,7 @@ index d732c365..c9e251be 100644
 +          casters.push(i);
          }
        }
-@@ -700,51 +849,122 @@ class PropBatches {
+@@ -700,51 +888,122 @@ class PropBatches {
      light?.endFull();
 
 +    const extent = new Float64Array([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]);
@@ -2735,7 +2798,7 @@ index d732c365..c9e251be 100644
 +        placementBounds: bounds,
          diffuseTexture: src.metadata?.diffuseTexture,
        };
-@@ -758,29 +978,23 @@ class PropBatches {
+@@ -758,29 +1017,23 @@ class PropBatches {
        shadow.thinInstanceSetBuffer('matrix', data, 16, true);
 
 -      const reach = casterHeight[j] * SHADOW_REACH_PER_TILE + SHADOW_REACH_MARGIN;
@@ -2774,7 +2837,7 @@ index d732c365..c9e251be 100644
 +      inst, lightBuffer,
        minX,
        minZ,
-@@ -797,13 +1011,14 @@ class PropBatches {
+@@ -797,13 +1050,14 @@ class PropBatches {
     * copy and re-upload per chunk were most of a map load's long frames.
     */
 -  private cloneSubmesh(src: Mesh, name: string): Mesh {
@@ -2792,7 +2855,7 @@ index d732c365..c9e251be 100644
 +    else shareGeometry(src, mesh);
 
      mesh.renderingGroupId = src.renderingGroupId;
-@@ -825,9 +1040,10 @@ class PropBatches {
+@@ -825,9 +1079,10 @@ class PropBatches {
      // prop drew inside out.
      mesh.scaling.copyFrom(MIRROR_SCALING);
 -    // Computed now and then frozen: a chunk never moves, and the per-frame
@@ -2807,7 +2870,7 @@ index d732c365..c9e251be 100644
 +    if (world.equals(MIRROR)) world.copyFrom(MIRROR);
 
      mesh.skeleton = src.skeleton;
-@@ -885,14 +1101,6 @@ class PropBatches {
+@@ -885,14 +1140,6 @@ class PropBatches {
 
    private packLight(p: Placement, inst: Float32Array, o: number): void {
 -    // A placement with a light carrier in range takes the carrier's light:
@@ -2824,7 +2887,7 @@ index d732c365..c9e251be 100644
 +    this.packInto(p, host?.Ready === true ? host : null, inst, o);
    }
 
-@@ -908,14 +1116,12 @@ class PropBatches {
+@@ -908,14 +1155,12 @@ class PropBatches {
    }
 
 -  /**
@@ -2843,7 +2906,7 @@ index d732c365..c9e251be 100644
 +    const tier = REPACK_ALL ? lightingTier() : this.packTier;
      const { x, z } = p.pos;
      let light: IVector3Like;
-@@ -923,9 +1129,7 @@ class PropBatches {
+@@ -923,9 +1168,7 @@ class PropBatches {
      if (host) {
        light = host.Light;
 -    } else if (
@@ -2856,7 +2919,7 @@ index d732c365..c9e251be 100644
 +      : requestTerrainLight(x, z, sampled))) {
        light = sampled;
      } else {
-@@ -933,10 +1137,17 @@ class PropBatches {
+@@ -933,10 +1176,17 @@ class PropBatches {
      }
 
 -    packBodyLightFor(tier, light.x, light.y, light.z, out, 0);
@@ -2877,7 +2940,7 @@ index d732c365..c9e251be 100644
 +    this.world.scene.getEngine().updateDynamicVertexBuffer(gpu, data, data.byteOffset);
    }
 
-@@ -955,19 +1166,28 @@ class PropBatches {
+@@ -955,19 +1205,28 @@ class PropBatches {
     */
    private repackChanged(tier: LightingTier | null): void {
 +    const frame = this.lightFrame;
@@ -2917,7 +2980,7 @@ index d732c365..c9e251be 100644
 +      if (chunk.light!.update(this.lightFrame, chunk)) this.uploadLight(chunk);
      }
    }
-@@ -1049,13 +1269,23 @@ class PropBatches {
+@@ -1049,13 +1308,23 @@ class PropBatches {
    /** Every built type back to pending: the next flush rebuilds the chunks. */
    private rebuild(): void {
 +    this.pending.clear();
@@ -2944,13 +3007,13 @@ index d732c365..c9e251be 100644
 +    this.poses?.remove(pt);
      for (const chunk of pt.chunks.values()) {
        for (const mesh of chunk.meshes) mesh.dispose(false, false);
-@@ -1064,4 +1294,5 @@ class PropBatches {
+@@ -1064,4 +1333,5 @@ class PropBatches {
      pt.chunks.clear();
      this.cellsDirty = true;
 +    this.lightsDirty = true;
    }
 
-@@ -1070,12 +1301,14 @@ class PropBatches {
+@@ -1070,12 +1340,14 @@ class PropBatches {
    /** The cells from the built chunks. */
    private indexCells(): void {
 -    this.cells.clear();
@@ -2967,7 +3030,7 @@ index d732c365..c9e251be 100644
 +        let cell = byKey[chunk.key];
 
          if (!cell) {
-@@ -1084,14 +1317,20 @@ class PropBatches {
+@@ -1084,14 +1356,20 @@ class PropBatches {
              shadows: [],
              centre: new Vector3(),
 -            radius: 0,
@@ -2994,7 +3057,7 @@ index d732c365..c9e251be 100644
 +        cell.maxZ = Math.max(cell.maxZ, e[5]);
          chunk.cell = cell;
          cell.meshes.push(...chunk.meshes);
-@@ -1101,32 +1340,10 @@ class PropBatches {
+@@ -1101,32 +1379,10 @@ class PropBatches {
 
      // The sphere of each cell: the box of its meshes' world spheres.
 -    for (const cell of this.cells.values()) {
@@ -3032,7 +3095,7 @@ index d732c365..c9e251be 100644
 +      cell.reachSquared = (CSM_CASTER_REACH + cell.radius) ** 2;
      }
    }
-@@ -1148,14 +1365,24 @@ class PropBatches {
+@@ -1148,14 +1404,24 @@ class PropBatches {
 
      if (!camera || !planes) return;
 -    if (this.cellsDirty) this.indexCells();
@@ -3061,14 +3124,14 @@ index d732c365..c9e251be 100644
 +      const cell = cells[k], c = cell.centre;
        let on = true;
 
-@@ -1163,5 +1390,5 @@ class PropBatches {
+@@ -1163,5 +1429,5 @@ class PropBatches {
          const gx = Math.max(cell.minX - hero.x, 0, hero.x - cell.maxX);
          const gz = Math.max(cell.minZ - hero.z, 0, hero.z - cell.maxZ);
 -        on = gx * gx + gz * gz <= ring * ring;
 +        on = gx * gx + gz * gz <= ringSquared;
        }
 
-@@ -1170,12 +1397,10 @@ class PropBatches {
+@@ -1170,12 +1436,10 @@ class PropBatches {
          const dy = c.y - eye.y;
          const dz = c.z - eye.z;
 -        const reach = CSM_CASTER_REACH + r;
@@ -3083,14 +3146,14 @@ index d732c365..c9e251be 100644
 +            if (planes[i].dotCoordinate(c) <= -cell.radius) {
                on = false;
                break;
-@@ -1185,5 +1410,5 @@ class PropBatches {
+@@ -1185,5 +1449,5 @@ class PropBatches {
        }
 
 -      if (on === cell.enabled) continue;
 +      if (!reindexed && on === cell.enabled) continue;
 
        cell.enabled = on;
-@@ -1195,11 +1420,12 @@ class PropBatches {
+@@ -1195,11 +1459,12 @@ class PropBatches {
      }
 
 -    if (changed) this.syncTypeClips();
@@ -3107,13 +3170,14 @@ index d732c365..c9e251be 100644
 +    for (const pt of this.clips) {
        let inReach = false;
        for (const chunk of pt.chunks.values()) {
-@@ -1230,4 +1456,5 @@ class PropBatches {
+@@ -1230,4 +1495,6 @@ class PropBatches {
     */
    private fallback(pt: PropType, reason: string): void {
 +    this.pending.delete(pt);
++    this.regions?.finish(pt);
      pt.state = 'fallback';
      this.excluded.set(pt.type, reason);
-@@ -1253,13 +1480,7 @@ class PropBatches {
+@@ -1253,17 +1520,13 @@ class PropBatches {
    }
 
 -  private pendingCount(): number {
@@ -3127,44 +3191,70 @@ index d732c365..c9e251be 100644
 -    const pending = this.pendingCount();
 +    const pending = this.pending.size;
 
-     setSceneHold(SCENE_HOLD, pending > 0);
-@@ -1292,5 +1513,5 @@ class PropBatches {
+-    setSceneHold(SCENE_HOLD, pending > 0);
++    // Tier rebuilds use the normal pending set. Background prototypes may
++    // become foreground when the player moves, without another init call.
++    setSceneHold(SCENE_HOLD, !!this.regions?.blocking || pending > (this.regions?.active ?? 0));
+
+-    if (pending === 0 && !this.summarised && this.types.size > 0) {
++    if (pending === 0 && !this.regions?.blocking && !this.summarised && this.types.size > 0) {
+       this.summarised = true;
+       if (import.meta.env.DEV) {
+@@ -1292,5 +1555,5 @@ class PropBatches {
        if (pt.state !== 'built') continue;
        types++;
 -      if (pt.clipPaused) clipsPaused++;
 +      const before = meshesOn;
        for (const chunk of pt.chunks.values()) {
          meshes += chunk.meshes.length;
-@@ -1299,4 +1520,5 @@ class PropBatches {
+@@ -1299,4 +1562,5 @@ class PropBatches {
          instances += chunk.placements.length;
        }
 +      if (meshesOn === before) clipsPaused++;
      }
 
-@@ -1308,5 +1530,5 @@ class PropBatches {
+@@ -1308,5 +1572,6 @@ class PropBatches {
        instances,
        clipsPaused,
 -      pending: this.pendingCount(),
 +      pending: this.pending.size,
++      deferred: this.regions?.waiting ?? 0,
        excluded: this.excluded,
      };
-@@ -1315,4 +1537,6 @@ class PropBatches {
+@@ -1315,4 +1580,6 @@ class PropBatches {
    dispose(): void {
      this.disposed = true;
 +    this.poses?.dispose();
 +    this.poses = undefined;
 
      for (const pt of this.types.values()) {
-@@ -1322,5 +1546,9 @@ class PropBatches {
+@@ -1322,5 +1589,10 @@ class PropBatches {
      }
 
 +    this.activeLights.length = 0;
 +    this.cells.length = this.clips.length = 0;
++    this.regions?.clear();
      this.types.clear();
 +    this.litTypes.length = 0;
 +    this.pending.clear();
      this.root.dispose();
      setSceneHold(SCENE_HOLD, false);
+@@ -1338,4 +1610,5 @@ export type PropBatchStats = {
+   clipsPaused: number;
+   pending: number;
++  deferred: number;
+   excluded: ReadonlyMap<number, string>;
+ };
+@@ -1390,4 +1663,9 @@ export function addPropToBatch(
+ }
+
++/** Only the bulk map loader opts in; character backdrops have no hero. */
++export function streamMapProps(world: World, allowWarm: () => boolean): void {
++  batchesFor(world).enableRegions(allowWarm);
++}
++
+ /** Once a frame, before the render: build what has arrived. */
+ export function flushPropBatches(world: World): void {
 diff --git a/src/common/staticClips.test.ts b/src/common/staticClips.test.ts
 index 53e47ebd..be853441 100644
 --- a/src/common/staticClips.test.ts
@@ -5100,7 +5190,7 @@ index 2b5aabc1..52adebd2 100644
 
    const keyboardInput = world.keyboardInput;
 diff --git a/src/ecs/systems/loginSceneSystem.ts b/src/ecs/systems/loginSceneSystem.ts
-index 1aaab30a..04815cc6 100644
+index 1aaab30a..dfca9a59 100644
 --- a/src/ecs/systems/loginSceneSystem.ts
 +++ b/src/ecs/systems/loginSceneSystem.ts
 @@ -4,4 +4,5 @@ import { Store, UIState } from '../../store';
@@ -5109,13 +5199,49 @@ index 1aaab30a..04815cc6 100644
 +import { onWorldEvent } from '../worldEvents';
  import { Vector3, type ArcRotateCamera } from '../../libs/babylon/exports';
  import {
-@@ -270,5 +271,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+@@ -231,4 +232,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+    */
+   let warmedCharacters: ENUM_WORLD | null = null;
++  let warmSerial = 0;
+
+   let waypoints: readonly CameraWaypoint[] | null = null;
+@@ -270,5 +272,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
    };
 
 -  EventBus.on('warpCompleted', resetTour);
 +  onWorldEvent(world, 'warpCompleted', resetTour);
 
    const tourPoint = { x: 0, y: 0, level: 8, accel: 0 };
+@@ -338,4 +340,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+
+       if (phase === null) {
++        if (requestedBackdrop !== null) warmSerial++;
+         requestedBackdrop = null;
+
+@@ -366,4 +369,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+
+       if (requestedBackdrop !== backdrop) {
++        warmSerial++;
+         requestedBackdrop = backdrop;
+         warmedCharacters = null;
+@@ -386,10 +390,15 @@ export const LoginSceneSystem: ISystemFactory = world => {
+           warmedCharacters = plan!.characters;
+           pregameLoad.setCharacters(0);
++          const ticket = warmSerial;
++          const current = () => ticket === warmSerial && !world.scene.isDisposed &&
++            world.mapIndex === backdrop && phaseFor(Store.uiState) === 'login';
++          const finish = () => { if (current()) pregameLoad.setCharacters(1); };
+           void warmWorldObjects(
+             plan!.characters,
+             world,
+             LOGIN_SCENE_ABSENT_MODELS[plan!.characters],
+-            done => pregameLoad.setCharacters(done)
+-          ).then(() => pregameLoad.setCharacters(1));
++            done => pregameLoad.setCharacters(done),
++            current
++          ).then(finish, finish);
+         }
+       }
 diff --git a/src/ecs/systems/mapDoorSystem.test.ts b/src/ecs/systems/mapDoorSystem.test.ts
 index 11fdf15f..a6467d39 100644
 --- a/src/ecs/systems/mapDoorSystem.test.ts
@@ -7721,32 +7847,53 @@ index 460281a2..32f8096e 100644
      );
    }
 diff --git a/src/libs/mu/minimap.ts b/src/libs/mu/minimap.ts
-index a9ca3fcd..990633c5 100644
+index a9ca3fcd..433a8a78 100644
 --- a/src/libs/mu/minimap.ts
 +++ b/src/libs/mu/minimap.ts
-@@ -8,5 +8,5 @@ import {
+@@ -7,6 +7,8 @@ import {
+ } from '../../common/minimapData';
  import { i18n, onLanguageChanged } from '../../i18n';
- import { resolveDataUrl } from './dataFolder';
+-import { resolveDataUrl } from './dataFolder';
 -import { clearSpriteCache, loadMuSprite, type MuSprite } from './sprites';
++import { GameOptions } from '../../common/gameOptions';
++import { hasDataFile, resolveDataUrl } from './dataFolder';
++import { minimapWarmer } from './spriteDemand';
 +import { clearSpriteCache, loadMuSprite, packedSpriteUrl, type MuSprite } from './sprites';
  import { fetchAssetBytes, prefetchAsset } from '../../common/compressedAssets';
 
-@@ -73,5 +73,5 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+@@ -19,8 +21,6 @@ import { fetchAssetBytes, prefetchAsset } from '../../common/compressedAssets';
+  * whose names are Shift-JIS; it is the fallback when no localised file exists.
+  *
+- * Loading is in two steps: `prefetchWorldMinimap` on warp warms the browser's
+- * HTTP cache for the 4 MB picture (no decode, nothing held), and
+- * `loadWorldMinimap` decodes it on the first TAB. One decoded map is kept -
+- * the current one - `evictWorldMinimaps` on warp drops the others.
++ * Only a visible corner panel merits a warm on warp. The full map can
++ * still request the picture on TAB. Keep one decoded image at a time.
+  */
+
+@@ -72,6 +72,6 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+
    if (!pending) {
-     pending = readWorldMinimap(map).catch(err => {
+-    pending = readWorldMinimap(map).catch(err => {
 -      cache.delete(map);
++    pending = readWorldMinimap(map, () => cache.get(map) === pending).catch(err => {
 +      if (cache.get(map) === pending) cache.delete(map);
        throw err;
      });
-@@ -85,15 +85,18 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+@@ -82,18 +82,21 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+ }
+
+-/** Warm the HTTP cache for the picture; the TGA decode waits for the first TAB. */
++const warmer = minimapWarmer(packedSpriteUrl, path => prefetchAsset(resolveDataUrl(path)));
++
++/** Do not warm a 4 MiB fallback when the corner panel is turned off. */
  export function prefetchWorldMinimap(map: ENUM_WORLD): void {
-   if (cache.has(map)) return;
+-  if (cache.has(map)) return;
 -  void prefetchAsset(resolveDataUrl(minimapImagePath(map)));
 +  const path = minimapImagePath(map);
-+  // The browser loads packed images directly. Never prefetch an unused 4 MiB TGA.
-+  void packedSpriteUrl(path).then(url => {
-+    if (!url && !cache.has(map)) void prefetchAsset(resolveDataUrl(path));
-+  });
++  if (!hasDataFile(path)) return;
++  void warmer.start(path, () => GameOptions.minimapCorner && !cache.has(map)).catch(() => {});
  }
 
  /** Drop every decoded minimap but `keep`'s (their blob URLs with them). */
@@ -7757,6 +7904,7 @@ index a9ca3fcd..990633c5 100644
 -    const key = minimapImagePath(map).toLowerCase();
 -    clearSpriteCache(path => path === key);
 -  }
++  warmer.reset();
 +  for (const map of cache.keys()) if (map !== keep) cache.delete(map);
 +  // A language switch clears marker data but leaves the image cache intact.
 +  // Also preserve a shared picture when two instance maps use the same world.
@@ -7764,58 +7912,111 @@ index a9ca3fcd..990633c5 100644
 +  clearSpriteCache(path => path !== current && /^world\d+\/mini_map\.ozt$/.test(path));
  }
 
+@@ -107,7 +110,8 @@ async function fetchDataBytes(path: string): Promise<Uint8Array | null> {
+ }
+
+-async function readWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null> {
++async function readWorldMinimap(map: ENUM_WORLD, current: () => boolean): Promise<WorldMinimap | null> {
+   const worldNum = assetWorldNum(map);
+
++  if (!hasDataFile(minimapImagePath(map))) return null;
+   let image: MuSprite;
+   try {
+@@ -117,5 +121,7 @@ async function readWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null> {
+   }
+
+-  return { image, markers: await readMarkers(worldNum) };
++  if (!current()) return null;
++  const markers = await readMarkers(worldNum, current);
++  return current() ? { image, markers } : null;
+ }
+
+@@ -138,10 +144,12 @@ function translatePortalName(name: string): string {
+ }
+
+-async function readMarkers(worldNum: number): Promise<MinimapMarker[]> {
++async function readMarkers(worldNum: number, current: () => boolean): Promise<MinimapMarker[]> {
+   const legacy = await fetchDataBytes(`World${worldNum}/Minimap.bmd`);
++  if (!current()) return [];
+   const legacyMarkers = legacy ? parseMinimapData(legacy, 'shift_jis') : [];
+
+   for (const { path, encoding } of markerFiles(worldNum)) {
+     const bytes = await fetchDataBytes(path);
++    if (!current()) return [];
+     if (!bytes) continue;
+
 diff --git a/src/libs/mu/prefetchWorld.ts b/src/libs/mu/prefetchWorld.ts
-index e2508f2e..ff64b9fa 100644
+index e2508f2e..318850ff 100644
 --- a/src/libs/mu/prefetchWorld.ts
 +++ b/src/libs/mu/prefetchWorld.ts
-@@ -1,2 +1,3 @@
+@@ -1,2 +1,4 @@
++import { terrainPrefetch } from './terrainPrefetch';
 +import { sharedTerrainImage } from './sharedTerrain';
  import { ENUM_WORLD } from '../../common';
  import { downloadDataBytesBuffer } from '../../common/utils';
-@@ -14,9 +15,10 @@ const pending = new Map<string, Promise<Uint8Array>>();
+@@ -4,30 +6,18 @@ import { getTilesList } from '../../common/terrain/getTilesList';
+ import { assetWorldNum } from '../../common/worldAssets';
 
- /** Fetch a `Data/` file through the shared cache (`World4/EncTerrain4.att`). */
+-/**
+- * One in-memory promise per terrain file URL, shared by `prefetchWorldTerrain`
+- * and `getTerrainData`: a prefetch started on the gate trigger / warp request
+- * is the very same promise the loader later awaits, so the download is never
+- * paid twice. Entries are consumed (deleted) by the loader, which keeps the
+- * map bounded to whatever was prefetched but never loaded.
+- */
+-const pending = new Map<string, Promise<Uint8Array>>();
+-
+-/** Fetch a `Data/` file through the shared cache (`World4/EncTerrain4.att`). */
 -export function fetchTerrainFile(url: string): Promise<Uint8Array> {
-+export function fetchTerrainFile(url: string, files?: ReadonlySet<string>): Promise<Uint8Array> {
-   let p = pending.get(url);
-   if (!p) {
+-  let p = pending.get(url);
+-  if (!p) {
 -    p = downloadDataBytesBuffer(url);
 -    p.catch(() => pending.delete(url));
-+    const shared = files && sharedTerrainImage(url, files);
-+    p = shared ? shared.then(bytes => bytes ?? downloadDataBytesBuffer(url)) : downloadDataBytesBuffer(url);
-+    p.catch(() => { if (pending.get(url) === p) pending.delete(url); });
-     pending.set(url, p);
+-    pending.set(url, p);
++const terrain = terrainPrefetch(async (url, files) => {
++  const shared = files && sharedTerrainImage(url, files);
++  if (shared) {
++    const bytes = await shared;
++    if (bytes) return bytes;
    }
-@@ -25,6 +27,6 @@ export function fetchTerrainFile(url: string): Promise<Uint8Array> {
+-  return p;
+-}
++  return downloadDataBytesBuffer(url);
++});
 
- /** Same as `fetchTerrainFile`, but the entry leaves the cache with the caller. */
+-/** Same as `fetchTerrainFile`, but the entry leaves the cache with the caller. */
 -export function consumeTerrainFile(url: string): Promise<Uint8Array> {
 -  const p = fetchTerrainFile(url);
-+export function consumeTerrainFile(url: string, files?: ReadonlySet<string>): Promise<Uint8Array> {
-+  const p = fetchTerrainFile(url, files);
-   pending.delete(url);
-   return p;
-@@ -47,6 +49,7 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
+-  pending.delete(url);
+-  return p;
+-}
++/** Shared reads for the scenery warmer and grass cards. */
++export const fetchTerrainFile = terrain.fetch;
++
++/** Take ownership of the bytes, including any queued or in-flight hint. */
++export const consumeTerrainFile = terrain.consume;
+
+ /** The five terrain files and the tile textures of one world, in load order. */
+@@ -47,6 +37,4 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
 
  export function prefetchWorldTerrain(map: ENUM_WORLD): void {
 -  for (const file of terrainFilesFor(map)) {
 -    fetchTerrainFile(file).catch(() => {});
-+  const files = new Set(terrainFilesFor(map));
-+  for (const file of files) {
-+    fetchTerrainFile(file, files).catch(() => {});
-   }
+-  }
++  terrain.hint(map, terrainFilesFor);
  }
 diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
-index f541bcb8..2cab5ac5 100644
+index f541bcb8..86e5c220 100644
 --- a/src/libs/mu/preloadSprites.ts
 +++ b/src/libs/mu/preloadSprites.ts
-@@ -1,4 +1,4 @@
+@@ -1,4 +1,5 @@
++import { panelSheets } from './spriteDemand';
  import { clearSpriteCache, loadInterfaceSprite } from './sprites';
 -import { loadVersionUi } from '../../version';
 +import { gameVersion, loadVersionUi } from '../../version';
 
  /**
-@@ -15,11 +15,32 @@ import { loadVersionUi } from '../../version';
+@@ -15,11 +16,32 @@ import { loadVersionUi } from '../../version';
  let pending: Promise<void> | null = null;
 
 +// A direct offline boot goes straight to World. The normal picker can still
@@ -7850,7 +8051,7 @@ index f541bcb8..2cab5ac5 100644
 +    }
      const total = files.length;
      let done = 0;
-@@ -38,26 +59,83 @@ export function preloadPregameSprites(
+@@ -38,26 +60,84 @@ export function preloadPregameSprites(
 
  let worldPending: Promise<void> | null = null;
 -let worldKeys: ReadonlySet<string> = new Set();
@@ -7890,7 +8091,8 @@ index f541bcb8..2cab5ac5 100644
 +// SkillIcon, the pet command window and BuffBar select a sheet per cell.
 +// MuSpriteFrame loads that sheet on demand. Keep the always-visible hotbar
 +// frames, including the two skill boxes, in the normal preload.
-+const conditionalIcons = new Set([
++const onDemand = new Set([
++  ...panelSheets,
 +  'newui_skill.OZJ', 'newui_skill2.OZJ', 'newui_skill3.OZJ',
 +  'newui_non_skill.OZJ', 'newui_non_skill2.OZJ', 'newui_non_skill3.OZJ',
 +  'newui_command.OZJ', 'newui_non_command.OZJ',
@@ -7929,7 +8131,7 @@ index f541bcb8..2cab5ac5 100644
 +  // The HUD can mount and unmount before the version module resolves.
 +  const season6 = gameVersion.id === 'season6';
 +  if (season6) {
-+    for (const file of conditionalIcons) worldKeys.add(`interface/${file}`.toLowerCase());
++    for (const file of onDemand) worldKeys.add(`interface/${file}`.toLowerCase());
 +  }
 +  const request = loadVersionUi().then(async ({ preload }) => {
 +    if (worldPending !== request) return;
@@ -7940,7 +8142,7 @@ index f541bcb8..2cab5ac5 100644
 +    // Include on-demand sprites in logout cleanup even if no window opens.
 +    for (const file of files) worldKeys.add(`interface/${file}`.toLowerCase());
 +    await Promise.all(files
-+      .filter(file => !season6 || !conditionalIcons.has(file))
++      .filter(file => !season6 || !onDemand.has(file))
 +      .filter(file => !windowOnly.has(file) && (masterNeeded || !masterIcons.includes(file)))
 +      .map(warm));
    });
@@ -7950,7 +8152,7 @@ index f541bcb8..2cab5ac5 100644
 +  return request;
  }
 
-@@ -69,4 +147,6 @@ export function preloadWorldSprites(): Promise<void> {
+@@ -69,4 +149,6 @@ export function preloadWorldSprites(): Promise<void> {
  export function clearWorldSprites(): void {
    clearSpriteCache(key => worldKeys.has(key));
 +  worldKeys.clear();
@@ -9050,6 +9252,42 @@ index 7af39b62..18570b26 100644
 +  liveArrays.set(texture, { texture, tiles: nativeSize ? null : tiles, size, linear });
    texture.onDisposeObservable.add(() => liveArrays.delete(texture));
 
+diff --git a/src/libs/mu/warmWorld.ts b/src/libs/mu/warmWorld.ts
+index e626b3fd..9582a2ba 100644
+--- a/src/libs/mu/warmWorld.ts
++++ b/src/libs/mu/warmWorld.ts
+@@ -1,2 +1,3 @@
++import { warmSceneModels } from './sceneLoading';
+ import type { World } from '../../ecs/world';
+ import type { ENUM_WORLD } from '../../common';
+@@ -40,5 +41,6 @@ export function warmWorldObjects(
+   absent: readonly number[] = [],
+   /** 0..1, as the object list and then each model arrive. */
+-  onProgress?: (fraction: number) => void
++  onProgress?: (fraction: number) => void,
++  current: () => boolean = () => !world.scene.isDisposed
+ ): Promise<void> {
+   const file = terrainFilesFor(map).find(f => f.endsWith('.obj'));
+@@ -49,17 +51,9 @@ export function warmWorldObjects(
+   return fetchTerrainFile(file).then(
+     bytes => {
++      if (!current()) return;
+       const files = [...objectTypesIn(bytes)]
+         .filter(type => !absent.includes(type) && !isEffectOnlyObject(map, type))
+         .map(type => `${dir}Object${(type + 1).toString().padStart(2, '0')}.glb`);
+-      let done = 0;
+-
+-      // The object list itself is the first step.
+-      onProgress?.(1 / (files.length + 1));
+-
+-      return Promise.all(
+-        files.map(path =>
+-          warmGLTF(path, world).then(() => onProgress?.(++done / files.length))
+-        )
+-      ).then(() => undefined);
++      return warmSceneModels(files, path => warmGLTF(path, world), current, onProgress);
+     },
+     () => undefined
 diff --git a/src/libs/pathfinding.test.ts b/src/libs/pathfinding.test.ts
 index b30009f7..42f2142f 100644
 --- a/src/libs/pathfinding.test.ts
@@ -9309,6 +9547,34 @@ index ff625a5c..c7e072bb 100644
 +  ]);
    await import('./boot');
  }
+diff --git a/src/maps/rooms.ts b/src/maps/rooms.ts
+index 6f77bfab..99e0c8bb 100644
+--- a/src/maps/rooms.ts
++++ b/src/maps/rooms.ts
+@@ -1,2 +1,3 @@
++import { roomObjects } from '../libs/mu/sceneLoading';
+ import type { ENUM_WORLD } from '../common/types';
+ import { parseTerrainObjects } from '../common/terrain/parseTerrainObjects';
+@@ -11,15 +12,11 @@ export { enumerateRooms, sameRoom } from './roomEnumeration';
+ export type { RoomFrame, RoomRecord, RoomSpec } from './roomEnumeration';
+
+-/**
+- * The map's object records in tiles, from the same file the terrain loader
+- * reads (a cache hit by the time a map's `create` runs).
+- */
++/** Outside map setup, standalone callers still have the file-based path. */
+ export async function loadRoomRecords(map: ENUM_WORLD): Promise<RoomRecord[]> {
+   const worldNum = assetWorldNum(map);
+-  const bytes = await downloadDataBytesBuffer(
++  const records = roomObjects(map) ?? parseTerrainObjects(await downloadDataBytesBuffer(
+     `World${worldNum}/EncTerrain${worldNum}.obj`
+-  );
+-
+-  return parseTerrainObjects(bytes).map(o => ({
++  ));
++  return records.map(o => ({
+     id: o.id,
+     x: o.pos.x / 100,
 diff --git a/src/scenes/csmCache.test.ts b/src/scenes/csmCache.test.ts
 index aab7ea79..3140ae4a 100644
 --- a/src/scenes/csmCache.test.ts

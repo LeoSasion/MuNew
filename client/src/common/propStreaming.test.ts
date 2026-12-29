@@ -11,7 +11,7 @@ import * as bounds from './shadowBounds';
 import * as lightField from './terrainDynamicLight';
 import { packBodyLightFor } from './itemMaterial';
 import {
-  addPropToBatch, disposePropBatches, flushPropBatches, propBatchStats, updatePropBatches,
+  addPropToBatch, disposePropBatches, flushPropBatches, propBatchStats, streamMapProps, updatePropBatches,
 } from './propBatches';
 
 vi.mock('./gameOptions', () => ({ GameOptions: { renderDistance: 0, lightingQuality: 1 } }));
@@ -56,7 +56,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function add(modelId: number, wait?: Promise<void>) {
+function add(modelId: number, wait?: Promise<void>, x = 0) {
   class Prop {
     node = new Mesh('root', scene);
     gltf = { mesh: this.node, animationGroups: [] };
@@ -69,9 +69,37 @@ function add(modelId: number, wait?: Promise<void>) {
     updateLocation() {}
     dispose() { this.node.dispose(); }
   }
-  const transform = { pos: Vector3.Zero(), rot: Vector3.Zero(), scale: 1 };
+  const transform = { pos: new Vector3(x, 0, 0), rot: Vector3.Zero(), scale: 1 };
   addPropToBatch(world, { modelId, transform }, Prop as unknown as typeof ModelObject);
 }
+
+it('defers distant batches until the hero moves and promotes an in-flight warm without reloading', async () => {
+  let warm = false;
+  let finish!: () => void;
+  const delay = new Promise<void>(resolve => { finish = resolve; });
+  streamMapProps(world, () => warm);
+  add(1);
+  add(2, delay, 70);
+  add(3, undefined, 210);
+  expect(sceneHeld()).toBe(true);
+  frame();
+  expect(propBatchStats()).toMatchObject({ instances: 1, pending: 0, deferred: 2 });
+  expect(sceneHeld()).toBe(false);
+  warm = true;
+  frame();
+  expect(propBatchStats()).toMatchObject({ pending: 1, deferred: 1 });
+  expect(sceneHeld()).toBe(false);
+  hero.x = 70;
+  frame();
+  expect(sceneHeld()).toBe(true);
+  finish();
+  await delay;
+  frame();
+  expect(sceneHeld()).toBe(false);
+  hero.x = 210;
+  frame();
+  expect(propBatchStats()).toMatchObject({ instances: 3, pending: 0, deferred: 0 });
+});
 
 it('releases the gate exactly when all types finish, including late placements and rebuilds', () => {
   add(1);

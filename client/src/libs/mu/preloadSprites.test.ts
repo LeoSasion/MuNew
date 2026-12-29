@@ -83,6 +83,23 @@ it.each([
   expect(decode).toHaveBeenCalledTimes(total - raw + Number(skip));
 });
 
+it.each(['season6', 'v097d'])('defers closed panels only on S6 and drops their sheets on logout (%s)', async id => {
+  gameVersion.id = id;
+  const sheet = 'newui_item_gloves.OZT';
+  lists.worldSprites.push(sheet);
+  setup([sheet]);
+  const sprites = await import('./sprites');
+  const preload = await import('./preloadSprites');
+  await preload.preloadWorldSprites();
+  expect(sprites.peekInterfaceSprite(sheet) === null).toBe(id === 'season6');
+  const first = sprites.loadInterfaceSprite(sheet);
+  expect(sprites.loadInterfaceSprite(sheet)).toBe(first);
+  await first;
+  expect(sprites.peekInterfaceSprite(sheet)).not.toBeNull();
+  preload.clearWorldSprites();
+  expect(sprites.peekInterfaceSprite(sheet)).toBeNull();
+});
+
 it('keeps a pregame sheet if a world layout also starts using it', async () => {
   lists.pregameSprites = ['cha_id.OZT'];
   lists.worldSprites = ['CHA_ID.OZT'];

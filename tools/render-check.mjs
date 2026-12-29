@@ -14,7 +14,10 @@ function localURL(address) {
   return url;
 }
 if (!/^[012]$/.test(tier)) throw Error('Quality must be 0, 1 or 2');
-const current = localURL(origin), old = baseline && localURL(baseline);
+const compareStream = process.env.MU_COMPARE_STREAM === '1';
+if (compareStream && baseline) throw Error('Use one local preview for the stream comparison');
+const current = localURL(origin);
+const old = compareStream ? localURL(origin) : baseline && localURL(baseline);
 const sharedModels = process.env.MU_SHARED_MODELS === '1';
 const sharedGear = process.env.MU_SHARED_GEAR === '1';
 const sharedTerrain = process.env.MU_SHARED_TERRAIN === '1';
@@ -33,13 +36,16 @@ const orders = old ? [
 for (const [round, order] of orders.entries()) {
   for (const mode of order) {
     const wanted = mode === 'compute' ? 'webgpu' : mode.replace(/^old-/, '');
-    const url = mode.startsWith('old-') ? old : current;
+    const control = mode.startsWith('old-');
+    const url = control ? old : current;
     url.search = '?renderer=' + wanted + (mode === 'compute' ? '&gpuBones=1&gpuBatch=1' : '');
-    const useSharedModels = sharedModels && !mode.startsWith('old-');
+    // Keep the same build and optional caches, changing only the scenery policy.
+    if (compareStream) url.searchParams.set('streamProps', control ? '0' : '1');
+    const useSharedModels = sharedModels && (compareStream || !control);
     if (useSharedModels) url.searchParams.set('sharedModels', '1');
-    const useSharedGear = sharedGear && !mode.startsWith('old-');
+    const useSharedGear = sharedGear && (compareStream || !control);
     if (useSharedGear) url.searchParams.set('sharedGear', '1');
-    const useSharedTerrain = sharedTerrain && !mode.startsWith('old-');
+    const useSharedTerrain = sharedTerrain && (compareStream || !control);
     if (useSharedTerrain) url.searchParams.set('sharedTerrain', '1');
     const browser = await chromium.launch({ channel: 'chrome', headless: false });
     try {
@@ -57,6 +63,8 @@ for (const [round, order] of orders.entries()) {
         }));
       }, Number(tier));
       const stopStartup = observeStartup(page.context());
+      // The second cumulative sample counts requests shifted past hero ready.
+      const stopAfterWarm = compareStream ? observeStartup(page.context()) : undefined;
       await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.__store?.isOffline && !__store.sceneLoading &&
         !__store.spritesLoading && window.__world?.playerEntity?.modelObject?.Ready,
@@ -64,6 +72,7 @@ for (const [round, order] of orders.entries()) {
       const heroMs = await page.evaluate(() => performance.now());
       const readStartup = stopStartup();
       await page.waitForTimeout(old ? 4700 : 3000);
+      const readAfterWarm = stopAfterWarm?.();
       const measure = moving => page.evaluate(moving => new Promise(resolve => {
         const scene = window.__scene, engine = scene.getEngine(), canvas = engine.getRenderingCanvas();
         const info = engine._adapter?.info;
@@ -111,7 +120,12 @@ for (const [round, order] of orders.entries()) {
         (mode !== 'compute' || (sample.poses?.dispatches > 0 && sample.grass?.dispatches > 0 &&
           !sample.poses.failed && !sample.grass.failed));
       const startup = await readStartup();
-      const row = { tier, round, mode, browser: browser.version(), valid, heroMs, sharedModels: useSharedModels, sharedTerrain: useSharedTerrain, sharedGear: useSharedGear, startup, ...summary, errors };
+      const row = {
+        tier, round, mode, browser: browser.version(), valid, heroMs,
+        streamProps: compareStream ? !control : undefined,
+        sharedModels: useSharedModels, sharedTerrain: useSharedTerrain, sharedGear: useSharedGear,
+        startup, afterWarm: await readAfterWarm?.(), ...summary, errors,
+      };
       console.log(row, sweep?.fps);
       if (!valid) process.exitCode = 1;
       records.push({ ...row, frames, sweep });
