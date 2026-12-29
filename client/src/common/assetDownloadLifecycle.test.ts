@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const language = vi.hoisted(() => ({ folder: 'Chi' }));
+vi.mock('../i18n', () => ({ i18n: { dataPack: language } }));
 vi.mock('../version', () => ({gameVersion: {data: {assets: './game-assets/'}}}));
 vi.mock('../libs/mu/dataFolder', () => ({resolveDataUrl: (name: string) => name}));
 vi.mock('./compressedAssets', () => ({
@@ -28,6 +30,34 @@ afterEach(async()=>{
 });
 
 describe('download lifecycle',()=>{
+  it('locks the current language with Core, keeping manually selected languages', async () => {
+    setup(1);
+    const make = (folder: string) => ({
+      ...store.index!.groups[0], id: 'language:' + folder, kind: 'language' as const,
+      dirs: [['./Data/Local/' + folder + '/', [['item.bmd', 10, 4]]]] as [string, [string, number, number][]][],
+    });
+    const chi = make('Chi'), ger = make('Ger'), pol = make('Pol');
+    store.index = { ...store.index!, variants: [], groups: [...store.index!.groups, chi, ger, pol] };
+    const fetch = vi.fn(async () => new Response('test'));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      store.toggle(chi);
+      expect(store.chosen.has(chi.id)).toBe(false);
+      expect(store.isChosen(chi)).toBe(true);
+      store.toggle(pol);
+      language.folder = 'Ger';
+      expect(store.isChosen(chi)).toBe(false);
+      expect(store.isChosen(ger)).toBe(true);
+      expect(store.selectedTransfer).toBe(30);
+      await startDownload();
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect([...store.cached]).toEqual(['core', ger.id, pol.id]);
+    } finally {
+      language.folder = 'Chi';
+      if (store.chosen.has(pol.id)) store.toggle(pol);
+    }
+  });
+
   it('coalesces starts and URLs, limits concurrency and retries only failed files',async()=>{
     const {cache}=setup(1024);
     let active=0,peak=0,retry=false;

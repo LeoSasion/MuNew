@@ -131,3 +131,16 @@ test('refuses oversized catalogs before parsing', async t => {
   assert.deepEqual(await load(), misses);
   assert.equal(fetch.mock.calls.length, 1);
 });
+
+test('a predownloaded set serves a single swap entirely from CacheStorage', async t => {
+  const { calls, data, sharedGear } = await setup(t);
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async (url, options) => {
+    assert.equal(options.cacheName, 'mu-assets-v1');
+    if (url === './munew-gear/Class.json') return new Response(JSON.stringify({ '01': data.entry }));
+    if (url === './munew-gear/' + data.entry[0] + '.bin') return new Response(gzipSync(data.raw));
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  assert.ok(data.originals[1].equals(await sharedGear(paths[1])));
+  assert.deepEqual(calls, []);
+});

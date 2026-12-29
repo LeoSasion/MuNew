@@ -84,13 +84,18 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
       typeof sha !== 'string' || !/^[a-f0-9]{64}$/.test(sha) ||
       ![total, size, head, tail, worlds].every(Number.isSafeInteger) ||
       worlds < 1 || size < 28 || total > limit || head < 0 || head + first > tail || tail + size - first > total) return;
-  // Custom slot lists may use only a subset of this map's art. Don't pull
-  // in an unrelated layer merely because it was packed with a required one.
-  for (const [name, tile] of Object.entries(files)) {
-    if (tile[0] === key && !requested.has(world + '/' + name)) return;
+  // A partial set may read an already downloaded pack, never fetch one.
+  const partial = Object.entries(files).some(([name, tile]) =>
+    tile[0] === key && !requested.has(world + '/' + name));
+  let pending: Promise<Uint8Array>;
+  if (partial) {
+    if (!globalThis.navigator?.serviceWorker?.controller || !globalThis.caches) return;
+    const saved = await caches.match(root + key + '.bin', { cacheName: 'mu-assets-v1' });
+    if (!saved) return;
+    pending = decodeSized(saved, total, true);
+  } else {
+    pending = pack(key, total, worlds);
   }
-
-  const pending = pack(key, total, worlds);
   const data = await pending;
   if (data.length !== total) return;
   const out = new Uint8Array(size);

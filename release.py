@@ -120,8 +120,9 @@ def pack(root, archive):
     check(len(index) <= MAX_INDEX, 'Release index too large')
     handle = archive.open('xb')
     try:
-        with handle, zipfile.ZipFile(handle, 'w', compression=zipfile.ZIP_DEFLATED) as bundle:
-            bundle.writestr(zipfile.ZipInfo('index.json'), index, compress_type=zipfile.ZIP_DEFLATED)
+        with handle, zipfile.ZipFile(handle, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+            bundle.writestr(zipfile.ZipInfo('index.json'), index, compress_type=zipfile.ZIP_DEFLATED,
+                            compresslevel=9)
             # A single data stream avoids tens of thousands of ZIP headers.
             with bundle.open('data', 'w', force_zip64=True) as payload:
                 for row in rows:

@@ -155,3 +155,13 @@ test('evicts private packs first when crossing the 8 MiB budget', async t => {
   assert.ok(bytes.equals(await read(2)));
   assert.equal(calls.length, 11);
 });
+
+test('a partial tile list can use a pack already in CacheStorage', async t => {
+  const { sharedTerrainImage: load, calls } = await setup(t);
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => url === './munew-terrain/' + key + '.bin'
+    ? new Response(gzipSync(raw)) : undefined };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  assert.ok(tile.equals(await load(path, new Set([path]))));
+  assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+});

@@ -19,6 +19,7 @@ WORK = ROOT / "runtime" / "client"
 UPSTREAM = "https://github.com/Ignies/OpenMu-Client-Babylon.git"
 REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
+BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
 
 
@@ -40,13 +41,15 @@ def overlay(directory):
     for line in stats.splitlines():
         name = line.split("\t")[2]
         target = directory / name
-        if (name != "vite.config.ts" and not name.startswith("src/")) or ".." in Path(name).parts:
+        if (name not in BUILD_FILES and not name.startswith("src/")) or ".." in Path(name).parts:
             raise SystemExit(f"Unexpected patch target {name}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(subprocess.check_output(["git", "-C", WORK, "show", f"{REV}:{name}"]))
         files[name] = target
     subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=directory, check=True)
     files.update({p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")})
+    files["tools/trimDist.mjs"] = SOURCE / "tools/trimDist.mjs"
+    files["tools/downloadCatalog.ts"] = SOURCE / "tools/downloadCatalog.ts"
     return files
 
 
@@ -77,7 +80,7 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
         patterns.append("!/src/libs/mu/unpackTerrainLight.ts")
         if not assets:
             # Keep only the pinned Basis decoder under public for offline KTX2 tests.
-            patterns += ["!/Data*/", "!/public/*", "/public/js/", "!/public/js/*",
+            patterns += ["!/Data*/", "!/public/*", "/public/sw.js", "/public/js/", "!/public/js/*",
                          "/public/js/basisTranscoder/1/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:

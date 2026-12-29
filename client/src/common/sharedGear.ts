@@ -35,13 +35,15 @@ async function read(path: string) {
   return response;
 }
 
+async function parseIndex(response: Response): Promise<Catalog> {
+  const bytes = await readBounded(response, 64 * 1024);
+  return { sets: JSON.parse(new TextDecoder().decode(bytes)), bytes: bytes.length };
+}
+
 function catalog(family: string) {
   let pending = catalogs.get(family);
   if (!pending) {
-    pending = read(family + '.json').then(async response => {
-      const bytes = await readBounded(response, 64 * 1024);
-      return { sets: JSON.parse(new TextDecoder().decode(bytes)), bytes: bytes.length };
-    });
+    pending = read(family + '.json').then(parseIndex);
     catalogs.set(family, pending);
     pending.catch(() => catalogs.delete(family));
   }
@@ -118,18 +120,21 @@ async function restore(data: Uint8Array, names: Requests) {
 }
 
 async function load(family: string, number: string, names: Requests) {
-  // A single swap never fetches a catalog. Keep service-worker hits on
-  // the normal path and compare only the remaining requested slots.
-  if (names.size < 2) return;
-  if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
-    const options = { cacheName: 'mu-assets-v1' };
+  // A warm set can also serve a single slot without a network request.
+  // Never fetch a catalog or a whole set over the network for one swap.
+  const options = { cacheName: 'mu-assets-v1' };
+  const local = !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
+  if (local) {
     await Promise.all([...names.keys()].map(async name => {
       if (await caches.match(player + name + '.gz', options) ||
           await caches.match(player + name, options)) names.delete(name);
     }));
   }
-  if (names.size < 2) return;
-  const { sets, bytes } = await catalog(family);
+  if (!names.size) return;
+  const single = names.size === 1;
+  const saved = single && local && await caches.match(root + family + '.json', options);
+  if (single && !saved) return;
+  const { sets, bytes } = saved ? await parseIndex(saved) : await catalog(family);
   if (!sets[number]) return;
   const [key, size, packed, costs] = sets[number];
   check(typeof key === 'string' && /^[0-9a-f]{32}$/.test(key));
@@ -141,8 +146,12 @@ async function load(family: string, number: string, names: Requests) {
     positive(costs[slot]);
     separate += costs[slot];
   }
-  if (packed + bytes + 256 >= separate) return;
-  const bytesOnDisk = await decodeSized(await read(key + '.bin'), packed, false);
+  const cacheOnly = single || packed + bytes + 256 >= separate;
+  const response = cacheOnly
+    ? local && await caches.match(root + key + '.bin', options)
+    : await read(key + '.bin');
+  if (!response) return;
+  const bytesOnDisk = await decodeSized(response, packed, false);
   check((await sha256Hex(bytesOnDisk)).slice(0, 32) === key);
   const data = await decodeSized(new Response(bytesOnDisk as BodyInit), size, true);
   return restore(data, names);
