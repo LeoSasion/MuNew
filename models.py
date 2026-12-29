@@ -104,28 +104,39 @@ def checked_model(path, sha):
     return raw
 
 
-def bundle(paths, candidates, uses, common):
-    """Pack just the gaps between images. The catalog retains original offsets."""
+def bundle(paths, candidates, uses, common, *, views=None):
+    """Pack gaps between shared parts, keeping their original GLB offsets."""
     payload = bytearray()
     offsets = {}
     refs = Counter()
+    parts = {}
     for path in paths:
         _, data, entry, _ = candidates[path]
         offsets[path] = len(payload)
         body = gzip.decompress(data)
         start = 0
-        for at, n, key in entry.parts:
+        parts[path] = sorted(entry.parts + views[path]) if views else entry.parts
+        for at, n, key in parts[path]:
             payload += body[start:at]
             start = at + n
             refs[key] += 1
         payload += body[start:]
 
-    # A texture needed by every member and nowhere else can travel once
-    # in the same response, without losing cross-map reuse or fetching extras.
-    body_size = len(payload)
+    # Existing inline slots also support exact binary views. Count the
+    # shared copy towards the single-model cold-read budget below.
     local = {}
     first = candidates[paths[0]].entry
     raw = None
+    if views:
+        raw = checked_model(paths[0], first.sha)
+        for at, n, key in views[paths[0]]:
+            if key not in local:
+                local[key] = len(payload)
+                payload += raw[at:at+n]
+
+    # A texture needed by every member and nowhere else can travel once
+    # in the same response, without losing cross-map reuse or fetching extras.
+    body_size = len(payload)
     for at, n, key in first.parts:
         if key in common and key not in local and refs[key] == uses[key]:
             if raw is None:
@@ -135,15 +146,22 @@ def bundle(paths, candidates, uses, common):
 
     data = gzip.compress(payload, compresslevel=9, mtime=0)
     body_cost = len(data) - (len(payload) - body_size)
-    if body_cost - min(len(candidates[p].data) for p in paths) > MAX_EXTRA:
-        return
     name = digest(data)[:32]
     entries = {}
     delta = body_cost
     for path in paths:
-        _, single, (sha, _, size, parts), overhead = candidates[path]
+        _, single, (sha, _, size, _), overhead = candidates[path]
+        if views:
+            # An unbundled model may already have a smaller geometry codec.
+            source = raw if path == paths[0] else checked_model(path, sha)
+            better = packed_model(path, source, candidates[path])
+            if better:
+                _, single, packed = better
+                overhead = entry_cost(path, packed)
+        if body_cost - len(single) > MAX_EXTRA:
+            return
         entry = Recipe(sha, [name, offsets[path], len(payload)], size,
-                       [(at, n, local.get(k, k)) for at, n, k in parts])
+                       [(at, n, local.get(k, k)) for at, n, k in parts[path]])
         entries[path] = entry
         delta += entry_cost(path, entry) - overhead - len(single)
     if delta <= 0:
@@ -194,9 +212,47 @@ def groups(candidates, uses):
             used.update(batch)
             yield best
 
+    # Do not steal members from viable small bundles or identical bodies.
+    for key, data, entries in shared_views(candidates, uses, used, bodies):
+        used.update(entries)
+        yield key, data, entries
+
     for path, (_, data, entry, _) in candidates.items():
         if path not in used:
             yield entry.body, data, {path: entry}
+
+
+def shared_views(candidates, uses, used, bodies):
+    """Pair remaining models that share textures and a large binary view."""
+    pending = {}
+    for path, (_, data, entry, _) in candidates.items():
+        if path in used or bodies[entry.body] > 1 or entry.size > MAX_BUNDLE:
+            continue
+        # Validate against all slots, including the smaller image views.
+        body = gzip.decompress(data)
+        slots = {at for at, _, _ in entry.parts}
+        spans = [(at, n, digest(body[at:at+n]))
+                 for at, n in glb_ranges(body, textures_only=False)
+                 if n >= 4096 and at not in slots]
+        if not spans:
+            continue
+        # Pair by largest remaining view instead of trying every pair.
+        largest = max(spans, key=lambda span: span[1])[2]
+        keys = frozenset(k for _, _, k in entry.parts)
+        marker = path.parent, keys, largest
+        if marker not in pending:
+            pending[marker] = path, spans
+            continue
+        other, previous = pending.pop(marker)
+        if candidates[other].entry.size + entry.size > MAX_BUNDLE:
+            continue
+        shared = {v for _, _, v in previous} & {v for _, _, v in spans}
+        views = {other: [v for v in previous if v[2] in shared], path: [v for v in spans if v[2] in shared]}
+        if any(len(v) + len(candidates[p].entry.parts) > MAX_IMAGES for p, v in views.items()):
+            continue
+        result = bundle((other, path), candidates, uses, keys, views=views)
+        if result:
+            yield result
 
 
 def encode_catalog(entries):

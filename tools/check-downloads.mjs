@@ -12,12 +12,14 @@ const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
   allowPositionals: true,
   options: {
     dist: { type: 'string', default: fileURLToPath(new URL('../runtime/client/dist/', import.meta.url)) },
-    from: { type: 'string' }, monsters: { type: 'boolean' }, 'all-maps': { type: 'boolean' },
+    origin: { type: 'string' }, from: { type: 'string' },
+    monsters: { type: 'boolean' }, 'all-maps': { type: 'boolean' },
     'no-range': { type: 'boolean' }, v097d: { type: 'boolean' },
   },
 });
 
-function build(directory) {
+const transport = globalThis.fetch;
+function build(directory, origin) {
   const root = pathToFileURL(resolve(directory) + sep);
   const read = name => {
     const path = new URL(name, root);
@@ -27,10 +29,18 @@ function build(directory) {
   const raw = read(values.v097d ? 'assets-index-v097d.json' : 'assets-index.json');
   const index = JSON.parse(raw);
   assert.ok(index.variants, 'Rebuild the client before running this check');
-  return { index, read, indexBytes: raw.length };
+  // When a preview is specified, exercise its real HTTP responses while
+  // retaining the original local files as an independent byte reference.
+  const base = origin && new URL(origin.endsWith('/') ? origin : origin + '/');
+  const request = base && (async (name, options) => {
+    const url = new URL(name, base);
+    assert.ok(url.href.startsWith(base.href), 'Path outside preview');
+    return transport(url, { ...options, redirect: 'error' });
+  });
+  return { index, read, request, indexBytes: raw.length };
 }
 
-const current = build(values.dist);
+const current = build(values.dist, values.origin);
 const before = values.from && build(values.from);
 const selected = new Set(['core']);
 if (language !== 'Eng') selected.add('language:' + language);
@@ -41,15 +51,31 @@ for (const id of selected) {
 }
 if (before) assert.ok(current.index.groups.every(g => g.updates), 'Rebuild the new version with update indexes');
 
-async function run({ index, read, indexBytes }, shared, stored, cold) {
+async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   const prefs = preferences(index.sidecars, true, true);
   prefs.gear = prefs.terrain = prefs.models = shared;
   const indexUrl = values.v097d ? './assets-index-v097d.json' : './assets-index.json';
+  if (request) {
+    const res = await request(indexUrl);
+    assert.equal(res.status, 200);
+    assert.ok(read(indexUrl).equals(Buffer.from(await res.arrayBuffer())), 'Mismatched preview index');
+  }
   let requests = 0, bytes = 0, rangeBytes = 0, ranges = 0, revisionBytes = 0;
   globalThis.fetch = async (path, options) => {
-    const data = read(path);
     requests++;
     const range = options.headers?.Range;
+    if (request) {
+      const res = await request(path, range && values['no-range'] ? { ...options, headers: {} } : options);
+      const buffer = Buffer.from(await res.arrayBuffer());
+      bytes += buffer.length;
+      if (path.includes('/updates-')) revisionBytes += buffer.length;
+      if (res.status === 206) {
+        ranges++;
+        rangeBytes += buffer.length;
+      }
+      return new Response(buffer, { status: res.status, headers: res.headers });
+    }
+    const data = read(path);
     if (range && !values['no-range']) {
       const [a, b] = range.slice(6).split('-').map(Number);
       assert.ok(a >= 0 && b >= a && b < data.length);

@@ -14,16 +14,16 @@ import models
 import prepare
 
 
-def glb(*images, label='test'):
+def glb(*images, label='test', buffers=()):
     data = bytearray(b'PROP')
     views = []
-    for image in images:
+    for image in (*images, *buffers):
         views.append({'buffer': 0, 'byteOffset': len(data), 'byteLength': len(image)})
         data += image
         data += b'\0' * (-len(data) % 4)
     doc = {'asset': {'version': '2.0', 'generator': label},
            'buffers': [{'byteLength': len(data)}], 'bufferViews': views,
-           'images': [{'bufferView': i, 'mimeType': 'image/webp'} for i in range(len(views))]}
+           'images': [{'bufferView': i, 'mimeType': 'image/webp'} for i in range(len(images))]}
     header = json.dumps(doc).encode()
     header += b' ' * (-len(header) % 4)
     return (struct.pack('<4sIII4s', b'glTF', 2, 28 + len(header) + len(data), len(header), b'JSON')
@@ -98,6 +98,55 @@ class ModelTests(unittest.TestCase):
         models.pack_models(self.client)
         self.assertFalse((self.dest / (name + '.bin')).exists())
         self.assertIsInstance(self.entry(self.first)[1], str)
+
+    def test_pairs_large_shared_views_in_existing_numeric_slots(self):
+        other = self.first.with_name('leaf.glb')
+        # The map next door still uses this image, so it must stay external.
+        texture = noise(0)
+        common = [noise(5), noise(6)[:-200]]
+        self.first.write_bytes(glb(texture, buffers=[*common, noise(7)[:2048]]))
+        other.write_bytes(glb(texture, label='leaf', buffers=[*reversed(common), noise(8)[:2048]]))
+        models.pack_models(self.client)
+        self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
+        self.assertEqual(len(list(self.dest.glob('*.bin'))), 2)
+        self.assertIsInstance(self.entry(self.second)[1], str)
+        key = self.entry(self.first)[1][0]
+        payload = gzip.decompress((self.dest / (key + '.bin')).read_bytes())
+        for block in common:
+            self.assertEqual(payload.count(block), 1)
+        for path in (self.first, other):
+            sha, (body, cursor, size), total, parts = self.entry(path)
+            self.assertEqual((body, size), (key, len(payload)))
+            self.assertEqual([type(k) for _, _, k in parts], [str, int, int])
+            restored = bytearray()
+            for at, n, ref in parts:
+                gap = at - len(restored)
+                restored += payload[cursor:cursor+gap]
+                cursor += gap
+                restored += (payload[ref:ref+n] if isinstance(ref, int)
+                             else (self.dest / (ref + '.img')).read_bytes())
+            restored += payload[cursor:cursor+total-len(restored)]
+            self.assertEqual(restored, path.read_bytes())
+            self.assertEqual(models.digest(restored), sha)
+        # An expensive neighbour must not invalidate a cheap single read.
+        with patch.object(models, 'MAX_EXTRA', 0):
+            models.pack_models(self.client)
+            self.assertIsInstance(self.entry(other)[1], str)
+
+    def test_large_views_do_not_merge_across_maps_or_overflow_slot_limit(self):
+        buffers = [noise(4), noise(5)]
+        for path in (self.first, self.second):
+            path.write_bytes(glb(noise(1), label=path.name, buffers=buffers))
+        models.pack_models(self.client)
+        self.assertIsInstance(self.entry(self.first)[1], str)
+        other = self.first.with_name('nearby.glb')
+        self.second.rename(other)
+        with patch.object(models, 'MAX_IMAGES', 2):
+            models.pack_models(self.client)
+            self.assertIsInstance(self.entry(self.first)[1], str)
+        models.pack_models(self.client)
+        self.assertEqual(self.entry(self.first)[1][0], self.entry(other)[1][0])
+        self.assertEqual(len(self.entry(other)[3]), 3)
 
     def test_respects_bundle_size_and_cold_read_limits(self):
         third = self.first.with_name('leaf.glb')

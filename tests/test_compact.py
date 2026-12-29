@@ -1,0 +1,187 @@
+"""Reversible deployments and the read-only HTTP adapter, with synthetic data."""
+import gzip
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+from unittest.mock import patch
+from wsgiref.util import setup_testing_defaults
+from wsgiref.validate import validator
+
+import compact
+import compact_http
+from release import inventory
+from tests.test_models import glb
+
+
+class CompactTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.root, self.out, self.full = base / 'dist', base / 'compact', base / 'full'
+        (self.root / 'empty').mkdir(parents=True)
+        (self.root / 'game-assets/Monster').mkdir(parents=True)
+        self.model = 'game-assets/Monster/测试 1.glb'
+        self.image = random.Random(105).randbytes(48001)
+        raw = glb(b'small', self.image, b'tail after image', label='model')
+        for name, data in {
+            'index.html': b'<!doctype html>test',
+            'sw.js': b'// service worker',
+            'empty.txt': b'',
+            'zero.bin': b'',
+            'copy.glb': raw,
+            self.model: raw,
+            self.model + '.gz': gzip.compress(raw, compresslevel=2, mtime=105),
+            'item.img': self.image,
+            'tile.ozt': b'head' + self.image + b'pixel',
+            'tile.ozt.gz': gzip.compress(b'head' + self.image + b'pixel', mtime=0),
+            'tile.tga': self.image + b'pixel',
+            'data.obj': b'custom data',
+            'data.obj.gz': gzip.compress(b'other bytes', mtime=0),
+            'data.att': b'map',
+            'data.att.gz': b'not gzip',
+        }.items():
+            (self.root / name).write_bytes(data)
+
+    def build(self):
+        compact.pack(self.root, self.out)
+        self.dirs, self.assets = compact.load(self.out)
+        self.app = validator(compact_http.application(self.assets))
+
+    def request(self, name, method='GET', **env):
+        result = []
+        path = ('/' + name).encode('utf8').decode('latin1')
+        request = dict(REQUEST_METHOD=method, PATH_INFO=path, SCRIPT_NAME='', QUERY_STRING='', **env)
+        setup_testing_defaults(request)
+        response = self.app(request, lambda status, headers: result.extend((int(status[:3]), dict(headers))))
+        try:
+            return result[0], result[1], b''.join(response)
+        finally:
+            response.close()
+
+    def test_roundtrip_preserves_payloads_empty_dirs_and_stale_sidecars(self):
+        original = inventory(self.root)
+        self.build()
+        self.assertTrue(self.assets['item.img'].section)
+        self.assertEqual(self.assets[self.model].path, self.assets['copy.glb'].path)
+        self.assertTrue(self.assets['tile.tga'].compressed)
+        for name in ['copy.glb', self.model, 'item.img', 'tile.ozt', 'tile.tga']:
+            self.assertFalse((self.out / 'files' / name).exists())
+        for name in ['data.obj', 'data.obj.gz', 'data.att', 'data.att.gz', self.model + '.gz']:
+            self.assertTrue((self.out / 'files' / name).is_file())
+        compact.unpack(self.out, self.full)
+        self.assertEqual(inventory(self.full), original)
+        self.assertEqual(inventory(self.root), original)
+        self.assertLess(sum(n for n, _ in inventory(self.out)[0].values()),
+                        sum(n for n, _ in original[0].values()))
+        (self.full / 'copy.glb').write_bytes(b'user edit')
+        self.assertEqual((self.full / self.model).read_bytes(), (self.root / self.model).read_bytes())
+
+    def test_nested_gzip_keeps_a_physical_fallback(self):
+        (self.root / 'a.gz').write_bytes(gzip.compress((self.root / (self.model + '.gz')).read_bytes()))
+        (self.root / 'a').write_bytes((self.root / (self.model + '.gz')).read_bytes())
+        self.build()
+        self.assertFalse(self.assets[self.model].compressed)
+        compact.unpack(self.out, self.full)
+        self.assertEqual(inventory(self.full), inventory(self.root))
+
+    def test_skip_distant_image_in_a_gzip_backed_model(self):
+        with patch.object(compact, 'MAX_IMAGE_END', 256):
+            self.build()
+        self.assertTrue((self.out / 'files/item.img').exists())
+        compact.unpack(self.out, self.full)
+        self.assertEqual(inventory(self.full), inventory(self.root))
+
+    def test_every_url_head_etag_and_no_transport_encoding(self):
+        self.build()
+        for name, (size, sha) in inventory(self.root)[0].items():
+            with self.subTest(name=name):
+                status, headers, body = self.request(name, HTTP_ACCEPT_ENCODING='gzip')
+                self.assertEqual(status, 200)
+                self.assertEqual(int(headers['Content-Length']), size)
+                self.assertEqual(headers['ETag'], f'"{sha}"')
+                self.assertNotIn('Content-Encoding', headers)
+                self.assertEqual(body, (self.root / name).read_bytes())
+                self.assertEqual(self.request(name, 'HEAD'), (200, headers, b''))
+                code, meta, data = self.request(name, HTTP_IF_NONE_MATCH=headers['ETag'])
+                self.assertEqual((code, meta['Content-Length'], data), (304, str(size), b''))
+        self.assertEqual(self.request('sw.js')[1]['Content-Type'], 'text/javascript')
+        self.assertEqual(self.request(self.model)[1]['Content-Type'], 'model/gltf-binary')
+        self.assertEqual(self.request(self.model + '.gz')[1]['Content-Type'], 'application/gzip')
+
+    def test_ranges_use_logical_offsets_and_raw_gzip_bytes(self):
+        self.build()
+        for name in (self.model, self.model + '.gz', 'tile.tga', 'item.img', 'copy.glb'):
+            raw = (self.root / name).read_bytes()
+            for header, start, stop in (('0-127', 0, 128), ('481-', 481, len(raw)),
+                                        ('-99', len(raw)-99, len(raw)), ('1023-999999', 1023, len(raw))):
+                status, headers, body = self.request(name, HTTP_RANGE='bytes=' + header)
+                self.assertEqual((status, body), (206, raw[start:stop]))
+                self.assertEqual(headers['Content-Length'], str(stop-start))
+                self.assertEqual(headers['Content-Range'], f'bytes {start}-{stop-1}/{len(raw)}')
+            self.assertEqual(self.request(name, HTTP_RANGE='bytes=10-12', HTTP_IF_RANGE='"old"')[2], raw)
+            self.assertEqual(self.request(name, HTTP_RANGE='bytes=1-2,4-7')[0], 200)
+            for header in ('bytes=9-0', 'bytes=-0', 'bytes=999999-'):
+                self.assertEqual(self.request(name, HTTP_RANGE=header)[0], 416)
+        self.assertEqual(self.request('empty.txt', HTTP_RANGE='bytes=0-')[0], 416)
+
+    def test_only_declared_urls_and_entry_routes_are_served(self):
+        self.build()
+        for route in ('', 'offline', 'online'):
+            self.assertEqual(self.request(route)[2], (self.root / 'index.html').read_bytes())
+        for missing in ('../index.html', compact.INDEX, 'files/index.html', 'game-assets', 'bad.glb', 'api'):
+            self.assertEqual(self.request(missing)[0], 404)
+        self.assertEqual(self.request(self.model, 'POST')[0], 405)
+
+    def test_unsafe_paths_corrupt_bytes_and_partial_destinations(self):
+        self.build()
+        with self.assertRaises(FileExistsError):
+            compact.pack(self.root, self.out)
+        with self.assertRaises(ValueError):
+            compact.unpack(self.out, self.out / 'other')
+        stored = self.out / 'files' / (self.model + '.gz')
+        data = stored.read_bytes()
+        stored.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaises(ValueError):
+            compact.unpack(self.out, self.full)
+        self.assertFalse(self.full.exists())
+        stored.unlink()
+        stored.symlink_to(self.root / (self.model + '.gz'))
+        with self.assertRaises(ValueError):
+            compact.load(self.out)
+        (self.root / 'link').symlink_to(self.root / 'data.obj')
+        with self.assertRaises(ValueError):
+            compact.pack(self.root, self.full)
+        self.assertFalse(self.full.exists())
+
+    def test_rejects_malformed_aliases_and_damaged_catalog(self):
+        self.build()
+        path = self.out / compact.INDEX
+        original = gzip.decompress(path.read_bytes())
+        for case in ('cycle', 'sha', 'offset', 'size', 'escape', 'duplicate', 'invalid_op', 'extra'):
+            doc = json.loads(original)
+            image = next(row for row in doc[2] if row[0] == 'item.img')
+            if case == 'cycle':
+                image[3][0][2] = 'item.img'
+            elif case == 'sha':
+                image[2] = '0' * 64
+            elif case == 'offset':
+                image[3][0][3] += 1
+            elif case == 'size':
+                image[1] = True
+            elif case == 'escape':
+                image[0] = '../outside.img'
+            elif case == 'duplicate':
+                doc[2].append(image)
+            elif case == 'invalid_op':
+                image[4] = 7
+            else:
+                doc[2].pop(0)
+            path.write_bytes(gzip.compress(json.dumps(doc).encode()))
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                compact.unpack(self.out, self.full)
+            self.assertFalse(self.full.exists())
+        with patch.object(compact, 'MAX_INDEX', 100), self.assertRaises(ValueError):
+            compact.load(self.out)
