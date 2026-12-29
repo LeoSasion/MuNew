@@ -138,6 +138,17 @@ async function patch(
   return new Blob(pieces, { type: old.type });
 }
 
+// Switching from original GLBs to shared models must not fetch a second
+// representation of an asset we can already verify in the worker cache.
+export async function currentAsset(
+  url: string, revisions: Revisions, cache: Cache, signal: AbortSignal
+) {
+  const rev = revisions.get(url);
+  if (!rev || signal.aborted) return false;
+  const hit = await cache.match(url);
+  return hit?.status === 200 && usable(hit) && await complete(await hit.blob(), rev, signal);
+}
+
 export async function updateAsset(
   url: string, rev: Revision, cache: Cache, signal: AbortSignal
 ) {

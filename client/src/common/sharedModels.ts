@@ -1,17 +1,10 @@
 import { decodeSized, matchesSha256 } from './sharedCache.ts';
+import { type Recipe, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 map cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
-const maxModel = 8 * 1024 * 1024;
-const keyPattern = /^[0-9a-f]{32}$/;
-const maxBundle = 256 * 1024;
-// A string body is a v96 standalone model with empty image slots. Bundles
-// omit those slots. Numeric image references address the same inflated bundle.
-type Bundle = [key: string, offset: number, total: number];
-type Part = [offset: number, length: number, image: string | number];
-type Recipe = [sha: string, body: string | Bundle, size: number, parts: Part[]];
-type Catalog = Record<string, Recipe>;
+type Catalog = Record<string, unknown>;
 
 export const sharedModelsEnabled = (() => {
   if (typeof location === 'undefined' || typeof DecompressionStream === 'undefined' ||
@@ -20,9 +13,9 @@ export const sharedModelsEnabled = (() => {
   return params.get('sharedModels') === '1' && !params.has('nogz');
 })();
 
-const catalogs = new Map<string, Promise<Catalog | null>>();
-const bundles = new Map<string, Promise<Uint8Array>>();
-const images = new Map<string, Promise<Uint8Array>>();
+const catalogs = new Map<string, Promise<Catalog | null> | null>();
+const bodies = chunkCache(6 * 1024 * 1024, true);
+const images = chunkCache(8 * 1024 * 1024, false);
 
 async function read(path: string) {
   const response = await fetch(root + path, {
@@ -35,28 +28,34 @@ async function read(path: string) {
 }
 
 async function decodeCatalog(response: Response): Promise<Catalog> {
-  const value = await response.json();
-  if (typeof value?.gzip !== 'string') return value;
-  const { size, gzip } = value;
-  if (!Number.isSafeInteger(size) || size < 1 || size > 1024 * 1024 || gzip.length > size)
-    throw Error('Invalid model catalog size');
-  const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
-  const json = await decodeSized(new Response(data), size, true);
-  return JSON.parse(new TextDecoder().decode(json));
+  let value = await response.json();
+  if (typeof value?.gzip === 'string') {
+    const { size, gzip } = value;
+    if (!Number.isSafeInteger(size) || size < 1 || size > 1024 * 1024 || gzip.length > size)
+      throw Error('Invalid model catalog size');
+    const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
+    const json = await decodeSized(new Response(data), size, true);
+    value = JSON.parse(new TextDecoder().decode(json));
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid model catalog');
+  return value;
 }
 
-function catalog(folder: string) {
-  let pending = catalogs.get(folder);
-  if (!pending) {
-    pending = read(folder + '.json').then(decodeCatalog).catch(() => null);
-    catalogs.set(folder, pending);
-  }
+function catalog(folder: string, entering = false) {
+  const hit = catalogs.get(folder);
+  if (hit || (hit === null && !entering)) return hit;
+  const pending = read(folder + '.json').then(decodeCatalog).catch(() => {
+    // Retry a missing cache on the next visit to this map.
+    catalogs.set(folder, null);
+    return null;
+  });
+  catalogs.set(folder, pending);
   return pending;
 }
 
 export function warmModelCatalog(world: number) {
   if (sharedModelsEnabled && Number.isSafeInteger(world) && world > 0)
-    void catalog('Object' + world);
+    void catalog('Object' + world, true);
 }
 
 // Bound both the cache and decompression. Stop at the declared size even
@@ -65,68 +64,69 @@ async function bytes(path: string, size: number, packed: boolean) {
   return decodeSized(await read(path), size, packed);
 }
 
-function cached(key: string, size: number, bundle: boolean) {
-  const cache = bundle ? bundles : images;
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const pending = bytes(key + (bundle ? '.bin' : '.img'), size, bundle);
-  // Keep up to 6 MiB of inflated bundles and 8 MiB of resolved textures.
-  if (cache.size >= (bundle ? 24 : 64)) cache.delete(cache.keys().next().value!);
-  cache.set(key, pending);
-  const drop = () => { if (cache.get(key) === pending) cache.delete(key); };
-  pending.then(() => { if (!bundle && size > 128 * 1024) drop(); }, drop);
-  return pending;
-}
+// A pending read still has consumers even when a burst of other chunks
+// exceeds the retention budget. Evict only completed, least-recently used data.
+function chunkCache(limit: number, packed: boolean) {
+  const pending = new Map<string, { size: number; bytes: Promise<Uint8Array> }>();
+  const ready = new Map<string, Uint8Array>();
+  let retained = 0;
 
-function valid([sha, body, size, parts]: Recipe) {
-  if (!Number.isSafeInteger(size) || size < 28 || size > maxModel ||
-      typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha) ||
-      !Array.isArray(parts) || parts.length < 1 || parts.length > 64) return false;
-  if (typeof body === 'string') {
-    if (!keyPattern.test(body)) return false;
-  } else if (!Array.isArray(body) || body.length !== 3 || typeof body[0] !== 'string' ||
-      !keyPattern.test(body[0]) || !Number.isSafeInteger(body[1]) || body[1] < 0 ||
-      !Number.isSafeInteger(body[2]) || body[2] > maxBundle || size > maxBundle) return false;
-
-  let end = 28, compact = size;
-  for (const [at, n, key] of parts) {
-    if (!Number.isSafeInteger(at) || at < end || !Number.isSafeInteger(n) || n < 1 || at + n > size)
-      return false;
-    if (typeof key === 'string') {
-      if (!keyPattern.test(key)) return false;
-    } else if (typeof body === 'string' || !Number.isSafeInteger(key) || key < 0 || key + n > body[2])
-      return false;
-    end = at + n;
-    compact -= n;
+  function drop(key: string, data: Uint8Array) {
+    // A late failure must not evict a newer, successful retry.
+    if (ready.get(key) !== data) return;
+    ready.delete(key);
+    retained -= data.byteLength;
   }
-  if (typeof body === 'string') return true;
-  const last = body[1] + compact;
-  return last <= body[2] && parts.every(([, , k]) => typeof k === 'string' || k >= last);
-}
 
-async function restore([sha, body, size, parts]: Recipe) {
-  const [source, ...tiles] = await Promise.all([
-    typeof body === 'string' ? bytes(body + '.bin', size, true) : cached(body[0], body[2], true),
-    ...parts.map(([, n, key]) => typeof key === 'string' ? cached(key, n, false) : undefined),
-  ] as const);
-  // The caller may mutate or transfer the result. Never expose the shared buffer.
-  const model = typeof body === 'string' ? source : new Uint8Array(size);
-  let cursor = typeof body === 'string' ? 0 : body[1];
-  let end = 0;
-  for (const [i, [at, n, key]] of parts.entries()) {
-    if (typeof body !== 'string') {
-      model.set(source.subarray(cursor, cursor + at - end), end);
-      cursor += at - end;
+  async function get(key: string, size: number) {
+    const hit = ready.get(key);
+    if (hit) {
+      if (hit.byteLength !== size) throw Error('Inconsistent model chunk length');
+      ready.delete(key);
+      ready.set(key, hit);
+      return hit;
     }
-    const image = typeof key === 'number' ? source.subarray(key, key + n) : tiles[i];
-    if (image?.length !== n) return;
-    model.set(image, at);
-    end = at + n;
+    const loading = pending.get(key);
+    if (loading) {
+      if (loading.size !== size) throw Error('Inconsistent model chunk length');
+      return loading.bytes;
+    }
+    const request = bytes(key + (packed ? '.bin' : '.img'), size, packed);
+    pending.set(key, { size, bytes: request });
+    try {
+      const data = await request;
+      if (size <= limit) {
+        // Also bound bookkeeping for catalogs with unusually small chunks.
+        while (retained + size > limit || ready.size >= 512) {
+          const [old, value] = ready.entries().next().value!;
+          drop(old, value);
+        }
+        ready.set(key, data);
+        retained += size;
+      }
+      return data;
+    } finally {
+      pending.delete(key);
+    }
   }
-  if (typeof body !== 'string') model.set(source.subarray(cursor, cursor + size - end), end);
-  if (await matchesSha256(model, sha)) return model;
-  if (typeof body !== 'string') bundles.delete(body[0]);
-  for (const [, , key] of parts) if (typeof key === 'string') images.delete(key);
+
+  return { get, drop };
+}
+
+async function restore(entry: Recipe) {
+  const [sha, body, size, parts] = entry;
+  const id = typeof body === 'string' ? body : body[0];
+  const [source, ...tiles] = await Promise.all([
+    bodies.get(id, typeof body === 'string' ? size : body[2]),
+    ...parts.map(([, n, key]) => typeof key === 'string' ? images.get(key, n) : undefined),
+  ] as const);
+  const model = restoreModel(entry, source, tiles);
+  if (model && await matchesSha256(model, sha)) return model;
+  bodies.drop(id, source);
+  for (const [i, [, , key]] of parts.entries()) {
+    const image = tiles[i];
+    if (typeof key === 'string' && image) images.drop(key, image);
+  }
 }
 
 export async function sharedModel(path: string): Promise<Uint8Array | undefined> {
@@ -134,7 +134,7 @@ export async function sharedModel(path: string): Promise<Uint8Array | undefined>
   if (!match || !sharedModelsEnabled) return;
   try {
     const entry = (await catalog(match[1]))?.[match[2]];
-    if (!Array.isArray(entry) || !valid(entry)) return;
+    if (!valid(entry)) return;
     // Preserve the download screen's warmed URLs when its worker is active.
     if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
       const options = { cacheName: 'mu-assets-v1' };

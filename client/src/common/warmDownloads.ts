@@ -1,6 +1,42 @@
-import type { AssetGroup, downloadPlan } from './downloadPlan.ts';
-import { discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
+import type { AssetGroup, AssetsIndex, downloadPlan, DownloadRow } from './downloadPlan.ts';
+import { currentAsset, discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
 import { decodeSized, sha256Hex } from './sharedCache.ts';
+
+// Only the opt-in model path needs these records. Validate every link
+// before attaching any of them to the fresh, unpublished picker index.
+export async function expandModels(index: AssetsIndex, indexUrl: string) {
+  if (!index.modelList || !index.variants) return false;
+  try {
+    const [key, packed, decoded] = index.modelList;
+    if (!/^[a-f0-9]{64}$/.test(key) || ![packed, decoded].every(n =>
+        Number.isSafeInteger(n) && n > 0 && n <= 16 * 1024 * 1024)) return false;
+    const path = indexUrl.slice(0, indexUrl.lastIndexOf('/') + 1) + 'models-index-' + key + '.bin';
+    const response = await fetch(path, { signal: AbortSignal.timeout(8000) });
+    if (response.status !== 200) return false;
+    const bytes = await decodeSized(response, packed, false);
+    if (await sha256Hex(bytes) !== key) return false;
+    const raw = await decodeSized(new Response(bytes as BodyInit), decoded, true);
+    const [first, extra, links] = JSON.parse(new TextDecoder().decode(raw));
+    if (first !== index.variants.length || !Array.isArray(extra) || !Array.isArray(links)) return false;
+    const entries = new Map<DownloadRow, number[]>();
+    for (const [g, d, r, ...ids] of links) {
+      if (![g, d, r].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+      const row = index.groups[g]?.dirs[d]?.[1][r];
+      if (!Array.isArray(row) || row.length > 3 || entries.has(row) || ids.length < 2 || ids.length > 66 ||
+          !ids.every(id => Number.isSafeInteger(id) && id >= first && id < first + extra.length))
+        return false;
+      entries.set(row, ids);
+    }
+    index.variants = index.variants.concat(extra);
+    for (const [row, ids] of entries) {
+      row[2] ??= 0;
+      row[3] = ids;
+    }
+    return true;
+  } catch {
+    return false; // Missing optional index: leave every original in place.
+  }
+}
 
 export async function expandIcons(
   groups: AssetGroup[], indexUrl: string, cache: Cache, signal: AbortSignal
@@ -79,7 +115,7 @@ export async function warmDownloads(
 
   async function store(url: string, size?: number, expected?: string): Promise<boolean> {
     if (signal.aborted) return false;
-    const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear)\/([a-f0-9]+)\./.exec(url)?.[1];
+    const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear|models)\/([a-f0-9]+)\./.exec(url)?.[1];
     async function valid(response: Response) {
       if (!response.ok || response.headers.get('content-type')?.includes('text/html')) return false;
       if (!key || !size) return true;
@@ -112,34 +148,70 @@ export async function warmDownloads(
     }
   }
 
+  // Check previous builds before dispatching shared chunks. A dependency
+  // remains necessary while even one uncached GLB on any map needs it.
+  const already = new Map<string, string>();
+  const needed = new Map<string, Set<string>>();
+  const catalogs = new Set<string>();
+  await workers(plan.models.values(), async model => {
+    const path = model.gzip ? model.url + '.gz' : model.url;
+    if (await currentAsset(path, revisions, cache, signal).catch(() => false)) {
+      already.set(model.url, path);
+      return;
+    }
+    catalogs.add(model.catalog);
+    for (const part of model.parts) {
+      let users = needed.get(part);
+      if (!users) needed.set(part, users = new Set());
+      users.add(model.catalog);
+    }
+  });
+
   await workers(plan.catalogs.values(), async ([url, bytes, , hash]) => {
-    if (!await store(url, bytes, hash)) missing.add(url);
+    if ((!url.startsWith('./munew-models/') || catalogs.has(url)) &&
+        !await store(url, bytes, hash)) missing.add(url);
     if (!signal.aborted) credit(bytes);
   });
 
-  await workers(plan.jobs.values(), async job => {
-    let ok = ![...job.catalogs].some(url => missing.has(url)) && await store(job.url, job.bytes, job.hash);
-    const kept = new Set<string>();
-    if (ok) kept.add(job.url);
-    else {
-      ok = true;
-      for (const { url, gzip } of job.originals.values()) {
-        if (signal.aborted) return;
-        if (gzip && job.url !== url + '.gz' && await store(url + '.gz')) kept.add(url + '.gz');
-        else if (job.url !== url && await store(url)) kept.add(url);
-        else ok = false;
+  // Clean only after the selected representation (or its fallback) is
+  // complete. Never race two missing chunks to replace the same original.
+  async function finish(original: { url: string; gzip: boolean; compressed?: boolean },
+    available: boolean, path?: string) {
+    const { url, gzip, compressed } = original;
+    if (signal.aborted) return false;
+    if (!available) {
+      if (gzip && path !== url + '.gz' && await store(url + '.gz')) path = url + '.gz';
+      else if (path !== url && await store(url)) path = url;
+      else return false;
+    }
+    if (revisions.has(url) && !signal.aborted) {
+      try {
+        if (path !== url) await discardStale(url, revisions, cache, signal);
+        if (compressed && path !== url + '.gz') await discardStale(url + '.gz', revisions, cache, signal);
+      } catch {
+        return false;
       }
     }
-    if (ok && revisions.size) {
-      try {
-        for (const { url, compressed } of job.originals.values()) {
-          if (!revisions.has(url) || signal.aborted) continue;
-          if (!kept.has(url)) await discardStale(url, revisions, cache, signal);
-          if (compressed && !kept.has(url + '.gz')) await discardStale(url + '.gz', revisions, cache, signal);
-        }
-      } catch {
-        ok = false;
-      }
+    return true;
+  }
+
+  const unavailable = new Set<string>();
+  const pending = new Set<string>();
+  await workers(plan.jobs.values(), async job => {
+    if (job.modelPart) {
+      const users = needed.get(job.url);
+      if (users && (![...users].some(url => !missing.has(url)) || !await store(job.url, job.bytes)))
+        unavailable.add(job.url);
+      if (unavailable.has(job.url) || (users && [...users].some(url => missing.has(url))))
+        pending.add(job.url);
+      else if (!signal.aborted) credit(job.bytes);
+      return;
+    }
+    const available = ![...job.catalogs].some(url => missing.has(url)) &&
+      await store(job.url, job.bytes, job.hash);
+    let ok = true;
+    for (const original of job.originals.values()) {
+      if (!await finish(original, available, job.url)) ok = false;
     }
     if (signal.aborted) return;
     if (ok) credit(job.bytes);
@@ -148,5 +220,18 @@ export async function warmDownloads(
       for (const group of job.groups) incomplete.add(group);
     }
   });
+
+  await workers(plan.models.values(), async model => {
+    const missingPart = model.parts.find(path => unavailable.has(path));
+    const previous = already.get(model.url);
+    const available = !!previous || (!missing.has(model.catalog) && !missingPart);
+    if (!await finish(model, available, previous) && !signal.aborted) {
+      incomplete.add(model.group);
+      failed.add(missingPart ?? model.parts[0]);
+    }
+  });
+  for (const path of pending) {
+    if (!signal.aborted && !failed.has(path)) credit(plan.jobs.get(path)!.bytes);
+  }
   return { failed, incomplete };
 }

@@ -2,8 +2,10 @@
 // A missing, stale or unsupported optional cache leaves that row alone.
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { restoreModel, valid } from '../src/common/modelRecipe.ts';
 import { dirname, join } from 'node:path';
-import type { AssetGroup, Variant } from '../src/common/downloadPlan';
+import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
 
 export const languages = new Map(Object.entries({
@@ -24,7 +26,19 @@ export function downloadCatalog(root: string) {
   function read(name: string) {
     if (!indexes.has(name)) {
       try {
-        const value = JSON.parse(readFileSync(join(root, name), 'utf8'));
+        const file = join(root, name);
+        if (!existsSync(file) || statSync(file).size > 16 * 1024 * 1024) {
+          indexes.set(name, null);
+          return;
+        }
+        let value = JSON.parse(readFileSync(file, 'utf8'));
+        if (name.startsWith('munew-models/') && typeof value?.gzip === 'string') {
+          if (!Number.isSafeInteger(value.size) || value.size < 1 ||
+              value.size > 1024 * 1024 || value.gzip.length > value.size) throw Error('Invalid catalog');
+          const raw = gunzipSync(Buffer.from(atob(value.gzip), 'binary'), { maxOutputLength: value.size });
+          if (raw.length !== value.size) throw Error('Invalid catalog length');
+          value = JSON.parse(raw.toString('utf8'));
+        }
         indexes.set(name, value && typeof value === 'object' ? value : null);
       } catch {
         indexes.set(name, null);
@@ -51,12 +65,53 @@ export function downloadCatalog(root: string) {
       const index = record(catalog);
       if (index === undefined) return;
       row.push(index);
-    } else {
+    } else if (!/^munew-models\/[a-f0-9]{32}\.(bin|img)$/.test(path)) {
       // Mutable catalog / rig names need a fingerprint for repeat downloads.
       row.push(null, hash.slice(0, 32));
     }
     ids.set(identity, variants.length);
     return variants.push(row) - 1;
+  }
+
+  // Each GLB needs a map catalog, a body and zero or more external
+  // images. Check the complete reconstruction before offering any of them.
+  // A stale cache must never displace a working original in the downloader.
+  function model(path: string, folder: string, name: string) {
+    const catalog = 'munew-models/' + folder + '.json';
+    const entry = read(catalog)?.[name];
+    if (!valid(entry)) return;
+    try {
+      const [sha, body, size, parts] = entry;
+      if (statSync(join(root, path)).size !== size) return;
+      const files = new Map<string, Buffer>();
+      function readChunk(key: string, ext: string, length?: number) {
+        const file = 'munew-models/' + key + ext;
+        const hit = files.get(file);
+        if (hit) return hit;
+        const actual = statSync(join(root, file)).size;
+        if (actual > 16 * 1024 * 1024 || (length !== undefined && length !== actual))
+          throw Error('Wrong chunk length');
+        const bytes = readFileSync(join(root, file));
+        if (!createHash('sha256').update(bytes).digest('hex').startsWith(key)) throw Error('Stale chunk');
+        files.set(file, bytes);
+        return bytes;
+      }
+      const source = gunzipSync(readChunk(typeof body === 'string' ? body : body[0], '.bin'),
+        { maxOutputLength: typeof body === 'string' ? size : body[2] });
+      const tiles = parts.map(([, n, key]) => typeof key === 'string' ? readChunk(key, '.img', n) : undefined);
+      const raw = restoreModel(entry, source, tiles);
+      if (!raw || createHash('sha256').update(raw).digest('hex') !== sha ||
+          !readFileSync(join(root, path)).equals(raw)) return;
+      const result: number[] = [];
+      for (const file of [catalog, ...files.keys()]) {
+        const id = record(file);
+        if (id === undefined) return;
+        result.push(id);
+      }
+      return result;
+    } catch {
+      return; // Optional cache not present, unreadable or invalid.
+    }
   }
 
   const hasRig = existsSync(join(root, player + 'player.glb')) && existsSync(join(root, rig));
@@ -85,7 +140,37 @@ export function downloadCatalog(root: string) {
         return record('munew-gear/' + item[0] + '.bin', catalog);
     }
   }
-  return { variants, replacement, skip: (path: string) => hasRig && path === rig };
+  // Keep the shared-model graph out of the default index. Its row
+  // positions are stable only after all ordinary groups have been sorted.
+  function modelList(out: string, groups: AssetGroup[]): AssetsIndex['modelList'] {
+    if (!existsSync(join(root, 'munew-models'))) return;
+    const first = variants.length;
+    const links: number[][] = [];
+    for (const [g, group] of groups.entries()) {
+      if (group.kind !== 'map') continue;
+      for (const [d, [dir, rows]] of group.dirs.entries()) {
+        const folder = /^\.\/(game-assets\/(Object[0-9]+)\/)$/.exec(dir);
+        if (!folder) continue;
+        for (const [r, [name]] of rows.entries()) {
+          if (!/^[^/\\?#]+\.glb$/.test(name)) continue;
+          const ids = model(folder[1] + name, folder[2], name);
+          if (ids) links.push([g, d, r, ...ids]);
+        }
+      }
+    }
+    const extra = variants.splice(first);
+    for (const [name, id] of ids) if (id >= first) ids.delete(name);
+    if (!links.length) return;
+    const raw = Buffer.from(JSON.stringify([first, extra, links]));
+    if (raw.length > 16 * 1024 * 1024) throw Error('Model index too large');
+    const packed = gzipSync(raw, { level: 9 });
+    const hash = createHash('sha256').update(packed).digest('hex');
+    const file = join(dirname(out), 'models-index-' + hash + '.bin');
+    if (!existsSync(file) || !readFileSync(file).equals(packed)) writeFileSync(file, packed);
+    return [hash, packed.length, raw.length];
+  }
+
+  return { variants, replacement, modelList, skip: (path: string) => hasRig && path === rig };
 }
 
 // Both versions use exactly the same item icon URLs. Keep the count and

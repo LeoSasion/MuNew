@@ -26,8 +26,8 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def images(raw):
-    """Absolute ranges of embedded images. Never rewrite glTF metadata."""
+def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE):
+    """Validate absolute, non-overlapping BIN ranges without rewriting glTF."""
     if not 28 <= len(raw) <= MAX_MODEL:
         return []
     magic, version, size, length, kind = struct.unpack_from('<4sIII4s', raw)
@@ -42,20 +42,27 @@ def images(raw):
     regions = set()
     try:
         doc = json.loads(raw[20:end])
-        for image in doc.get('images', []):
-            view_id = image.get('bufferView')
-            if view_id is None:
-                continue
-            if type(view_id) is not int or view_id < 0:
-                return []
-            view = doc['bufferViews'][view_id]
+        views = doc.get('bufferViews', [])
+        if textures_only:
+            ids = []
+            for image in doc.get('images', []):
+                view_id = image.get('bufferView')
+                if view_id is None:
+                    continue
+                if type(view_id) is not int or view_id < 0:
+                    return []
+                ids.append(view_id)
+        else:
+            ids = range(len(views))
+        for view_id in ids:
+            view = views[view_id]
             offset, count = view.get('byteOffset', 0), view['byteLength']
             if (view.get('buffer') != 0 or type(offset) is not int or type(count) is not int
                     or offset < 0 or count < 1 or offset + count > binary):
                 return []
-            if count >= MIN_TEXTURE:
+            if count >= minimum:
                 regions.add((start + offset, count))
-            if len(regions) > MAX_IMAGES:
+            if len(regions) > (MAX_IMAGES if textures_only else 1024):
                 return []
     except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
         return []
@@ -64,8 +71,14 @@ def images(raw):
         if offset < start:
             return []
         start = offset + count
-        result.append((offset, count, digest(raw[offset:start])[:32]))
+        result.append((offset, count))
     return result
+
+
+def images(raw):
+    """Only embedded images are eligible for separate HTTP requests."""
+    return [(offset, count, digest(memoryview(raw)[offset:offset+count])[:32])
+            for offset, count in glb_ranges(raw, minimum=MIN_TEXTURE)]
 
 
 class Recipe(NamedTuple):

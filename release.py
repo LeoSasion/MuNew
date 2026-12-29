@@ -11,6 +11,11 @@ import zlib
 
 FORMAT = 'munew-release-1'
 DELTA = 'munew-delta-1'
+RANGE_FORMAT = 'munew-release-2'
+RANGE_DELTA = 'munew-delta-2'
+SLICES = -2  # [target offset, length, prior model path, source offset]
+MAX_SLICES = 64
+MAX_SOURCES = 262144
 BLOCK = 128 * 1024
 MAX_INDEX = 64 * 1024 * 1024
 MAX_TREE = 16 * 1024 * 1024 * 1024
@@ -97,7 +102,7 @@ def recipes(root, files):
     # in an attempt to reproduce a particular encoder's output.
     def order(name):
         ext = Path(name).suffix.lower()
-        return (0 if ext == '.gz' else 1 if ext in WRAPPERS else 2), name
+        return (0 if ext == '.gz' else 1 if ext in WRAPPERS else 3 if ext == '.img' else 2), name
 
     refs = {}
     images = {sha for name, (_, sha) in files.items()
@@ -163,9 +168,88 @@ def split_rows(root, rows, blocks):
             row.append(keys)
 
 
+def share_model_ranges(root, rows):
+    """Reference embedded data in earlier GLBs, even gzip-backed originals."""
+    # Keep release.py usable alone for both unpacking and ordinary packing.
+    if not Path(__file__).with_name('models.py').is_file():
+        return False
+    raw_models = any(len(row) == 3 and row[0].lower().endswith('.glb') and row[1] >= 512 for row in rows)
+    if not raw_models and not any(len(row) == 3 and row[0].lower().endswith('.img') for row in rows):
+        return False
+    from models import glb_ranges, MAX_MODEL
+
+    # A local range reference costs much less than an HTTP request. Keep
+    # small repeated views here without increasing the runtime request count.
+    known = {}
+    changed = False
+    for row in rows:
+        name, size, sha = row[:3]
+        if size < 512 or size > MAX_MODEL:
+            continue
+        spans = []
+        if name.lower().endswith('.glb'):
+            raw = (root / name).read_bytes()
+            check(len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
+                  f'Model changed during packing: {name}')
+            found = {}
+            for at, length in glb_ranges(raw, textures_only=not raw_models, minimum=512):
+                key = hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
+                if key not in known:
+                    if len(known) + len(found) < MAX_SOURCES:
+                        found.setdefault(key, (name, at))
+                elif len(row) == 3 and len(spans) < MAX_SLICES:
+                    spans.append([at, length, *known[key]])
+            # Don't reference an unfinished file, even when a GLB repeats a view.
+            known.update(found)
+        elif len(row) == 3 and name.lower().endswith('.img') and sha in known:
+            spans.append([0, size, *known[sha]])
+        if spans and sum(span[1] for span in spans) > len(json.dumps(spans)) + 128:
+            row.extend([spans, SLICES])
+            changed = True
+    return changed
+
+
+def copy_ranges(payload, dst, size, spans, restored, target):
+    check(isinstance(spans, list) and 0 < len(spans) <= MAX_SLICES, 'Invalid slice count')
+    pos = 0
+    sha = hashlib.sha256()
+
+    def copy(src, left):
+        while left:
+            part = src.read(min(left, 1024 * 1024))
+            check(part, 'Truncated model or payload')
+            dst.write(part)
+            sha.update(part)
+            left -= len(part)
+
+    for span in spans:
+        check(isinstance(span, list) and len(span) == 4, 'Invalid model slice')
+        at, length, prior, start = span
+        check(type(at) is int and type(length) is int and type(start) is int and
+              pos <= at and length > 0 and at + length <= size and start >= 0, 'Invalid model range')
+        check(safe(prior) in restored and prior.lower().endswith('.glb') and
+              start + length <= restored[prior][0], 'Invalid model source')
+        copy(payload, at - pos)
+        with (target / prior).open('rb') as src:
+            src.seek(start)
+            copy(src, length)
+        pos = at + length
+    copy(payload, size - pos)
+    return sha.hexdigest()
+
+
 def write_row(root, row, payload):
     name, size, expected = row[:3]
     if len(row) == 5:
+        if row[4] == SLICES:
+            raw = (root / name).read_bytes()
+            check(len(raw) == size and hashlib.sha256(raw).hexdigest() == expected,
+                  f'Source changed: {name}')
+            pos = 0
+            for at, length, _, _ in row[3]:
+                payload.write(memoryview(raw)[pos:at])
+                pos = at + length
+            payload.write(memoryview(raw)[pos:])
         return  # Rebuilt from another target file.
     with (root / name).open('rb') as src:
         if len(row) == 3:
@@ -180,11 +264,19 @@ def write_row(root, row, payload):
         check(actual == expected, f'Source changed: {name}')
 
 
-def pack(root, archive, base=None):
+def pack(root, archive, base=None, *, selection=None):
     root, archive = location(root), location(archive)
     check(root.is_dir(), 'Expected a directory')
     check(root.resolve() not in archive.resolve().parents, 'Place archive outside the source tree')
-    files, dirs = inventory(root)
+    # regions.py can partition a single verified inventory without copying
+    # input files or rescanning all other maps for every independent region.
+    if selection is not None:
+        check(base is None, 'A partial selection cannot be a delta')
+        files, dirs = selection
+        for name in (*dirs, *files):
+            location(root / safe(name))
+    else:
+        files, dirs = inventory(root)
     if base is None:
         rows = list(recipes(root, files))
         manifest = [FORMAT, dirs, rows]
@@ -196,6 +288,8 @@ def pack(root, archive, base=None):
         manifest = [DELTA, fingerprint(old, old_dirs), fingerprint(files, dirs),
                     sorted(set(old_dirs) - set(dirs)), sorted(set(dirs) - set(old_dirs)),
                     sorted(old.keys() - files.keys()), rows]
+    if share_model_ranges(root, rows):
+        manifest[0] = RANGE_FORMAT if base is None else RANGE_DELTA
     index = json.dumps(manifest, separators=(',', ':')).encode()
     check(len(index) <= MAX_INDEX, 'Release index too large')
     handle = archive.open('xb')
@@ -237,7 +331,7 @@ def restore_blocks(payload, dst, size, keys, blocks):
 
 
 def delta_plan(manifest, base, target):
-    check(len(manifest) == 7 and manifest[0] == DELTA, 'Expected a delta archive with --base')
+    check(len(manifest) == 7 and manifest[0] in (DELTA, RANGE_DELTA), 'Expected a delta archive with --base')
     _, before, after, removed_dirs, added_dirs, removed, rows = manifest
     check(all(isinstance(x, list) for x in (removed_dirs, added_dirs, removed, rows)), 'Invalid delta')
     old, old_dirs, blocks = baseline(base, target)
@@ -269,7 +363,7 @@ def unpack(archive, target, base=None):
         manifest = json.loads(bundle.read('index.json'))
         check(isinstance(manifest, list), 'Invalid release index')
         if base is None:
-            check(len(manifest) == 3 and manifest[0] == FORMAT,
+            check(len(manifest) == 3 and manifest[0] in (FORMAT, RANGE_FORMAT),
                   'Expected full release, supply --base for a delta')
             _, dirs, rows = manifest
             check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid release index')
@@ -298,6 +392,8 @@ def unpack(archive, target, base=None):
                         elif len(row) == 4:
                             check(blocks is not None, 'Block reference in full release')
                             actual = restore_blocks(payload, dst, size, row[3], blocks)
+                        elif manifest[0] in (RANGE_FORMAT, RANGE_DELTA) and type(row[4]) is int and row[4] == SLICES:
+                            actual = copy_ranges(payload, dst, size, row[3], restored, target)
                         else:
                             prior, op = row[3:]
                             check(safe(prior) in restored and type(op) is int and op in (-1, 0, 4, 24),

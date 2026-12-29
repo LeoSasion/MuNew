@@ -6,7 +6,7 @@ import { resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
-import { warmDownloads } from '../client/src/common/warmDownloads.ts';
+import { expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
 
 const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
   allowPositionals: true,
@@ -42,13 +42,9 @@ for (const id of selected) {
 if (before) assert.ok(current.index.groups.every(g => g.updates), 'Rebuild the new version with update indexes');
 
 async function run({ index, read, indexBytes }, shared, stored, cold) {
-  const groups = index.groups.filter(g => selected.has(g.id) || (values['all-maps'] && g.kind === 'map'));
-  assert.ok(groups.length, 'Empty test selection');
   const prefs = preferences(index.sidecars, true, true);
-  prefs.gear = prefs.terrain = shared;
+  prefs.gear = prefs.terrain = prefs.models = shared;
   const indexUrl = values.v097d ? './assets-index-v097d.json' : './assets-index.json';
-  const plan = downloadPlan(index, groups, prefs, () => false, { indexUrl });
-  const lookup = new Map([...plan.updates].map(([path, { slot }]) => [slot, path]));
   let requests = 0, bytes = 0, rangeBytes = 0, ranges = 0, revisionBytes = 0;
   globalThis.fetch = async (path, options) => {
     const data = read(path);
@@ -64,10 +60,18 @@ async function run({ index, read, indexBytes }, shared, stored, cold) {
       return new Response(part, { status: 206,
         headers: { 'Content-Range': `bytes ${a}-${b}/${data.length}` } });
     }
-    if (plan.updates.has(path)) revisionBytes += data.length;
+    if (path.includes('/updates-')) revisionBytes += data.length;
     bytes += data.length;
     return new Response(data);
   };
+  if (shared && index.modelList) {
+    index = structuredClone(index);
+    assert.ok(await expandModels(index, indexUrl), 'Invalid shared model index');
+  }
+  const groups = index.groups.filter(g => selected.has(g.id) || (values['all-maps'] && g.kind === 'map'));
+  assert.ok(groups.length, 'Empty test selection');
+  const plan = downloadPlan(index, groups, prefs, () => false, { indexUrl });
+  const lookup = new Map([...plan.updates].map(([path, { slot }]) => [slot, path]));
   // A cached path points to the build that actually supplied its bytes.
   const cache = {
     match: async path => stored.has(path) ? new Response(stored.get(path)()) : undefined,
@@ -83,8 +87,16 @@ async function run({ index, read, indexBytes }, shared, stored, cold) {
     assert.deepEqual([...failed], []);
   };
   await warm();
-  if (cold) assert.equal(bytes, plan.total, 'Check for stale, missing or corrupt assets');
+  if (cold) assert.equal(bytes, plan.total + (shared && index.modelList ? index.modelList[1] : 0), 'Check for stale, missing or corrupt assets');
+  const required = new Set();
+  for (const model of plan.models.values()) {
+    const url = model.url + (model.gzip ? '.gz' : '');
+    if (stored.get(url)?.().equals(read(url))) continue;
+    required.add(model.catalog);
+    for (const path of model.parts) required.add(path);
+  }
   for (const path of [...plan.jobs.keys(), ...plan.catalogs.keys(), ...lookup.keys()]) {
+    if (path.startsWith('./munew-models/') && !required.has(path)) continue;
     assert.ok(stored.get(path)?.().equals(read(lookup.get(path) ?? path)), 'Stale or missing: ' + path);
   }
   const first = requests;

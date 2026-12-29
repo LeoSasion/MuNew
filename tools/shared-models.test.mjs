@@ -3,6 +3,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
+import { restoreModel, valid } from '../client/src/common/modelRecipe.ts';
 
 const root = './munew-models/';
 const path = './game-assets/Object1/tree.glb';
@@ -12,6 +13,22 @@ const raw = new Uint8Array(40);
 raw.set(image, 30);
 const sha = createHash('sha256').update(raw).digest('hex');
 const recipe = [sha, body, raw.length, [[30, image.length, key]]];
+
+test('builder and client share strict recipe validation and immutable reconstruction', () => {
+  for (const invalid of [null, {}, [], [...recipe, null], [sha, body, 40, [null]],
+    [sha, body, 40, [[30, 4, key, 0]]], [sha, body, 40, [[30, 11, key]]]])
+    assert.equal(valid(invalid), false);
+  assert.equal(valid(recipe), true);
+  const source = Buffer.alloc(raw.length);
+  const tile = Buffer.from(image);
+  assert.equal(restoreModel(recipe, source.subarray(1), [tile]), undefined);
+  assert.equal(restoreModel(recipe, source, [tile.subarray(1)]), undefined);
+  const file = restoreModel(recipe, source, [tile]);
+  assert.deepEqual(file, raw);
+  file.fill(255);
+  assert.deepEqual(source, Buffer.alloc(raw.length));
+  assert.deepEqual(tile, Buffer.from(image));
+});
 
 async function setup(t, overrides = {}, search = '?sharedModels=1') {
   const seen = [];
@@ -45,7 +62,133 @@ test('shares catalog and image reads, reconstructs bytes and reuses across maps'
   assert.notEqual(files[0], files[1]);
   assert.deepEqual(await sharedModel(path.replace('Object1', 'Object2')), raw);
   assert.equal(seen.filter(x => x === 'Object1.json').length, 1);
+  assert.equal(seen.filter(x => x.endsWith('.bin')).length, 1);
   assert.equal(seen.filter(x => x.endsWith('.img')).length, 1);
+});
+
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const mb = 1024 * 1024;
+
+test('standalone bodies serve different textures on two maps and survive transfers', async t => {
+  const base = Uint8Array.from({ length: 60 }, (_, i) => i);
+  base.fill(0, 31, 35);
+  base.fill(0, 48, 52);
+  const otherKey = 'c'.repeat(32), otherImage = image.slice().reverse();
+  const glb = tile => {
+    const out = base.slice();
+    out.set(tile, 31);
+    out.set(tile, 48);
+    return out;
+  };
+  const catalog = (tile, id) => JSON.stringify({
+    'tree.glb': [digest(glb(tile)), body, base.length, [[31, 4, id], [48, 4, id]]],
+  });
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': catalog(image, key), 'Object2.json': catalog(otherImage, otherKey),
+    [body + '.bin']: gzipSync(base), [otherKey + '.img']: otherImage,
+  });
+  const other = path.replace('Object1', 'Object2');
+  const [a, b] = await Promise.all([sharedModel(path), sharedModel(other)]);
+  assert.deepEqual(a, glb(image));
+  assert.deepEqual(b, glb(otherImage));
+  a.fill(0);
+  structuredClone(b.buffer, { transfer: [b.buffer] });
+  assert.deepEqual(await sharedModel(other), glb(otherImage));
+  assert.deepEqual(await sharedModel(path), glb(image));
+  assert.equal(seen.filter(n => n.endsWith('.bin')).length, 1);
+  assert.equal(seen.filter(n => n.endsWith('.img')).length, 2);
+});
+
+test('pending chunks survive a burst of more than 64 other models', async t => {
+  const blocked = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const entries = { 'tree.glb': recipe };
+  const overrides = { [key + '.img']: () => { started.resolve(); return blocked.promise; } };
+  for (let i = 0; i < 65; i++) {
+    const tile = Uint8Array.of(i, 0, 0, 0);
+    const id = digest(tile).slice(0, 32);
+    const file = new Uint8Array(raw.length);
+    file.set(tile, 30);
+    entries[i + '.glb'] = [digest(file), body, raw.length, [[30, tile.length, id]]];
+    overrides[id + '.img'] = tile;
+  }
+  const { sharedModel, seen } = await setup(t, { ...overrides, 'Object1.json': JSON.stringify(entries) });
+  const first = sharedModel(path);
+  await started.promise;
+  const others = await Promise.all(Array.from({ length: 65 }, (_, i) => sharedModel(path.replace('tree', i))));
+  assert.ok(others.every(Boolean));
+  const second = sharedModel(path);
+  await new Promise(resolve => setImmediate(resolve));
+  blocked.resolve(new Response(image));
+  assert.deepEqual(await Promise.all([first, second]), [raw, raw]);
+  assert.equal(seen.filter(n => n === key + '.img').length, 1);
+  assert.equal(seen.filter(n => n === body + '.bin').length, 1);
+});
+
+for (const [extension, slots] of [['bin', 3], ['img', 4]]) {
+  test('byte budget refreshes hot ' + extension + ' chunks and evicts the least recently used', async t => {
+    // Use 2 MiB chunks to fill the 6 MiB model or 8 MiB texture pool exactly.
+    const model = extension === 'bin';
+    const n = model ? 4 : 2 * mb;
+    const size = model ? 2 * mb : n + 32;
+    const files = { [body + '.bin']: gzipSync(new Uint8Array(size)) }, entries = {}, ids = [];
+    for (let i = 0; i <= slots; i++) {
+      const bytes = new Uint8Array(size), tile = new Uint8Array(n);
+      if (model) bytes[0] = i + 1;
+      else tile[0] = i + 1;
+      const chunk = model ? gzipSync(bytes) : tile;
+      const id = digest(chunk).slice(0, 32);
+      ids.push(id + '.' + extension);
+      files[ids[i]] = chunk;
+      bytes.set(model ? image : tile, 30);
+      entries[i + '.glb'] = [digest(bytes), model ? id : body, size, [[30, n, model ? key : id]]];
+    }
+    const { sharedModel, seen } = await setup(t, { ...files, 'Object1.json': JSON.stringify(entries) });
+    for (const i of [...Array(slots).keys(), 0, slots, 0, 1])
+      assert.equal((await sharedModel(path.replace('tree', i)))?.length, size);
+    assert.deepEqual(seen.filter(n => n.endsWith('.' + extension)), [...ids, ids[1]]);
+  });
+}
+
+test('a standalone larger than the retained budget only shares in-flight work', async t => {
+  const file = new Uint8Array(6 * mb + 1);
+  const data = gzipSync(file);
+  file.set(image, 30);
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'tree.glb': [digest(file), body, file.length, recipe[3]] }),
+    [body + '.bin']: data,
+  });
+  const both = await Promise.all([sharedModel(path), sharedModel(path)]);
+  assert.ok(both.every(x => x?.length === file.length));
+  assert.equal((await sharedModel(path)).length, file.length);
+  assert.equal(seen.filter(n => n.endsWith('.bin')).length, 2);
+});
+
+test('inconsistent lengths cannot reuse or displace a valid in-flight or retained body', async t => {
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'tree.glb': recipe, 'leaf.glb': [sha, body, 41, recipe[3]] }),
+  });
+  const invalid = path.replace('tree', 'leaf');
+  assert.deepEqual(await Promise.all([sharedModel(path), sharedModel(invalid)]), [raw, undefined]);
+  assert.equal(await sharedModel(invalid), undefined);
+  assert.deepEqual(await sharedModel(path), raw);
+  assert.equal(seen.filter(n => n.endsWith('.bin')).length, 1);
+});
+
+test('failed catalogs retry on map re-entry and damaged standalone bodies retry on demand', async t => {
+  let indexes = 0, calls = 0;
+  const { sharedModel, warmModelCatalog } = await setup(t, {
+    'Object1.json': () => new Response(++indexes === 1 ? '{' : JSON.stringify({ 'tree.glb': recipe })),
+    [body + '.bin']: () => new Response(gzipSync(new Uint8Array(raw.length).fill(++calls === 1 ? 1 : 0))),
+  });
+  assert.equal(await sharedModel(path), undefined);
+  assert.equal(await sharedModel(path), undefined);
+  assert.equal(indexes, 1);
+  warmModelCatalog(1);
+  assert.equal(await sharedModel(path), undefined);
+  assert.deepEqual(await sharedModel(path), raw);
+  assert.equal(indexes, 2);
+  assert.equal(calls, 2);
 });
 
 for (const search of ['', '?sharedModels=1&nogz']) {

@@ -1,6 +1,6 @@
 // Old builds have two fields per file. In v2 a zero gzip size explicitly
 // means no sidecar. Optional replacements point into a shared URL table.
-export type DownloadRow = [name: string, bytes: number, gzip?: number, variant?: number];
+export type DownloadRow = [name: string, bytes: number, gzip?: number, variant?: number | number[]];
 export type AssetGroup = {
   id: string;
   kind: 'core' | 'monsters' | 'audio' | 'icons' | 'map' | 'language';
@@ -19,6 +19,7 @@ export type AssetsIndex = {
   sidecars: boolean;
   groups: AssetGroup[];
   variants?: Variant[];
+  modelList?: [digest: string, packed: number, decoded: number];
 };
 
 export type Preferences = {
@@ -27,6 +28,7 @@ export type Preferences = {
   sprites: boolean;
   gear: boolean;
   terrain: boolean;
+  models?: boolean;
 };
 
 export function preferences(gzip: boolean, localAssets: boolean, localData: boolean): Preferences {
@@ -38,6 +40,7 @@ export function preferences(gzip: boolean, localAssets: boolean, localData: bool
     rig,
     sprites: localData,
     gear: shared && query.get('sharedGear') === '1',
+    models: shared && query.get('sharedModels') === '1',
     terrain: shared && query.get('sharedTerrain') === '1',
   };
 }
@@ -60,7 +63,42 @@ export type Job = {
   originals: Map<string, Original>;
   groups: Set<string>;
   catalogs: Set<string>;
+  modelPart?: boolean;
 };
+
+type ModelDownload = Original & { group: string; catalog: string; parts: string[] };
+
+// A model row points to [catalog, body, ...images]. Compare the entire
+// group, so repeated images are charged once and a single expensive atlas
+// cannot turn a small map selection into a larger download.
+function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
+  if (!prefs.models || group.kind !== 'map') return;
+  const choices = new Map<string, Variant[]>();
+  const unique = new Set<string>();
+  let old = 0, cost = 0;
+  for (const [dir, rows] of group.dirs) {
+    const match = /^\.\/game-assets\/(Object[0-9]+)\/$/.exec(dir);
+    if (!match) continue;
+    for (const [name, bytes, packed, ids] of rows) {
+      if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 ||
+          !ids.every(Number.isSafeInteger) || !/^[^/?#]+\.glb$/.test(name)) continue;
+      const items = ids.map(id => table[id]);
+      if (!items.every(row => row && Number.isSafeInteger(row[1]) && row[1] > 0 &&
+          row[1] <= 16 * 1024 * 1024) ||
+          items[0][0] !== './munew-models/' + match[1] + '.json' ||
+          !/^[a-f0-9]{32}$/.test(items[0][3] ?? '') ||
+          !/^\.\/munew-models\/[a-f0-9]{32}\.bin$/.test(items[1][0]) ||
+          !items.slice(2).every(([url]) => /^\.\/munew-models\/[a-f0-9]{32}\.img$/.test(url))) continue;
+      choices.set(dir + name, items);
+      old += prefs.gzip && packed ? packed : bytes;
+      for (const [url, size] of items) {
+        if (!unique.has(url)) cost += size;
+        unique.add(url);
+      }
+    }
+  }
+  return cost < old ? choices : undefined;
+}
 
 export function downloadPlan(
   index: AssetsIndex, groups: AssetGroup[], prefs: Preferences,
@@ -70,6 +108,7 @@ export function downloadPlan(
   } = {}
 ) {
   const jobs = new Map<string, Job>();
+  const models = new Map<string, ModelDownload>();
   const updates = new Map<string, { slot: string; groups: AssetGroup[] }>();
   const catalogs = new Map<string, Variant>();
   const costs = new Map<string, number>();
@@ -88,6 +127,7 @@ export function downloadPlan(
 
   for (const group of groups) {
     const members = new Map<string, number>();
+    const choices = modelChoices(group, table, prefs);
     let updateBytes = 0;
     if (group.updates) {
       const [key, size] = group.updates;
@@ -117,7 +157,28 @@ export function downloadPlan(
       for (const [name, bytes, packed, id] of rows) {
         const url = dir + name;
         const gzip = prefs.gzip && (packed === undefined ? !index.variants && legacyCompressed(url) : packed > 0);
-        const variant = id === undefined ? undefined : table[id];
+        const model = choices?.get(url);
+        if (model) {
+          const [manifest, ...parts] = model;
+          const catalog = manifest[0];
+          if (!catalogs.has(catalog)) total += manifest[1];
+          catalogs.set(catalog, manifest);
+          members.set(catalog, manifest[1]);
+          for (const [path, size] of parts) {
+            members.set(path, size);
+            if (!seen.has(path)) total += size;
+            seen.add(path);
+            if (estimate) continue;
+            const job = add(path, size);
+            job.modelPart = true;
+            job.groups.add(group.id);
+            job.catalogs.add(catalog);
+          }
+          if (!estimate) models.set(url, { url, gzip, compressed: !!packed || legacyCompressed(url),
+            group: group.id, catalog, parts: parts.map(row => row[0]) });
+          continue;
+        }
+        const variant = typeof id === 'number' ? table[id] : undefined;
         let path = gzip ? url + '.gz' : url;
         let cost = gzip && packed ? packed : bytes;
         let catalog: string | undefined;
@@ -162,5 +223,5 @@ export function downloadPlan(
     added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % added.length); });
     total += extraBytes;
   }
-  return { jobs, catalogs, updates, total, costs, listBytes };
+  return { jobs, catalogs, models, updates, total, costs, listBytes };
 }
