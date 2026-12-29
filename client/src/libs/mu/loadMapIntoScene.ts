@@ -13,6 +13,8 @@ import {
 } from './getTerrainData';
 import { applyMapObjectFixups } from './mapObjectFixups';
 import { evictContainers } from '../../common/modelLoader';
+import { sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
+import { gameVersion } from '../../version';
 import { assetWorldNum } from '../../common/worldAssets';
 import { Vector3 } from '../babylon/exports';
 import { toRadians } from '../../common/utils';
@@ -326,6 +328,9 @@ async function runLoad(
   if (oldMap !== map) {
     // Download and parse first, while the old map is still whole: every
     // failure that can be recovered from happens here.
+    if (sharedModelsEnabled && gameVersion.data.assets === './game-assets/') {
+      warmModelCatalog(assetWorldNum(map));
+    }
     let prepared: PreparedTerrain;
     try {
       prepared = await prepareTerrain(world.scene, map);

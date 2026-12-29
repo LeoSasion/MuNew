@@ -793,16 +793,17 @@ index 70f24ef5..9a90ab82 100644
  }
 
 diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
-index 351fae0b..53883d58 100644
+index 351fae0b..be529ba4 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
-@@ -14,4 +14,5 @@ import {
+@@ -14,4 +14,6 @@ import {
    type Node,
  } from '../libs/babylon/exports';
++import { sharedModel, sharedModelsEnabled } from './sharedModels';
 +import { loadRig, attachRig } from './playerRig';
  import type { World } from '../ecs/world';
  import { BMD, BMDReader } from './BMD';
-@@ -61,14 +62,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
+@@ -61,14 +63,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
    const dir = filePath.split('/').slice(0, -1).join('/') + '/';
 
 -  cache[filePath] = new Promise(async r => {
@@ -824,7 +825,7 @@ index 351fae0b..53883d58 100644
 +  return pending;
  }
 
-@@ -85,8 +84,31 @@ type MaterialArgs = readonly [
+@@ -85,8 +85,31 @@ type MaterialArgs = readonly [
  ];
 
 -const materialsCache: Map<string, ItemMaterial> = new Map();
@@ -858,7 +859,7 @@ index 351fae0b..53883d58 100644
 +const materialArgs = new WeakMap<ItemMaterial, MaterialArgs>();
 
  /** Babylon `Material.MATERIAL_ALPHATESTANDBLEND`. */
-@@ -115,5 +137,7 @@ export function getMaterial(
+@@ -115,5 +138,7 @@ export function getMaterial(
    }${flatLit ? '_flat' : ''}${pbr ? '_pbr' : ''}`;
 
 -  if (materialsCache.has(name)) return materialsCache.get(name)!;
@@ -867,21 +868,21 @@ index 351fae0b..53883d58 100644
 +  if (cached) return cached;
 
    let material: ItemMaterial;
-@@ -186,5 +210,5 @@ export function getMaterial(
+@@ -186,5 +211,5 @@ export function getMaterial(
 
  /**
 - * The scrolling variants, kept in their own cache and deliberately **not**
 + * The scrolling variants, keyed separately and deliberately **not**
   * shared with `getMaterial`.
   *
-@@ -198,6 +222,4 @@ export function getMaterial(
+@@ -198,6 +223,4 @@ export function getMaterial(
   * what it was.
   */
 -const scrollMaterialsCache: Map<string, ItemMaterial> = new Map();
 -
  export function getScrollMaterial(
    scene: Scene,
-@@ -212,5 +234,6 @@ export function getScrollMaterial(
+@@ -212,5 +235,6 @@ export function getScrollMaterial(
    }${flatLit ? '_flat' : ''}`;
 
 -  const cached = scrollMaterialsCache.get(name);
@@ -889,14 +890,14 @@ index 351fae0b..53883d58 100644
 +  const cached = materialsCache.get(name);
    if (cached) return cached;
 
-@@ -245,5 +268,5 @@ export function getScrollMaterial(
+@@ -245,5 +269,5 @@ export function getScrollMaterial(
    material.freeze();
 
 -  scrollMaterialsCache.set(name, material);
 +  materialsCache.set(name, material);
 
    // Deliberately not in `materialArgs`: a quality flip must not re-resolve
-@@ -363,15 +386,7 @@ export function syncMaterialQuality(scene: Scene): void {
+@@ -363,15 +387,7 @@ export function syncMaterialQuality(scene: Scene): void {
    }
 
 -  syncTextureFiltering();
@@ -913,7 +914,7 @@ index 351fae0b..53883d58 100644
 -
  /**
   * The model textures' samplers follow the lighting tier (`textureFiltering`).
-@@ -386,11 +401,12 @@ function applyTextureFiltering(texture: Texture): void {
+@@ -386,11 +402,12 @@ function applyTextureFiltering(texture: Texture): void {
  }
 
 -function syncTextureFiltering(): void {
@@ -929,7 +930,7 @@ index 351fae0b..53883d58 100644
 +  const texturesCache = resourcesFor(scene).textures;
    let byName = texturesCache.get(filePath);
 
-@@ -422,7 +438,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
+@@ -422,7 +439,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
   * being rebuilt.
   */
 -export async function syncTexturePack(): Promise<void> {
@@ -939,7 +940,7 @@ index 351fae0b..53883d58 100644
 +  for (const byName of resourcesFor(scene).textures.values()) {
      for (const texture of byName.values()) all.push(texture);
    }
-@@ -437,26 +453,4 @@ export type LoadedModel = {
+@@ -437,26 +454,4 @@ export type LoadedModel = {
  };
 
 -/**
@@ -966,13 +967,13 @@ index 351fae0b..53883d58 100644
 -
  /**
   * Per-file preparation: everything that used to run inside the per-instance
-@@ -497,4 +491,5 @@ function prepareMeshes(
+@@ -497,4 +492,5 @@ function prepareMeshes(
      if (m && !!m._albedoTexture) {
        const cached = getTexture(
 +        scene,
          filePath,
          m._albedoTexture.name,
-@@ -579,4 +574,8 @@ async function loadContainerBytes(
+@@ -579,4 +575,8 @@ async function loadContainerBytes(
    scene: Scene
  ): Promise<AssetContainer> {
 +  if (fileName === 'player.glb') {
@@ -981,13 +982,28 @@ index 351fae0b..53883d58 100644
 +  }
    const parse = (bytes: Uint8Array) =>
      SceneLoader.LoadAssetContainerAsync(
-@@ -609,4 +608,5 @@ function loadContainer(
+@@ -588,4 +588,14 @@ async function loadContainerBytes(
+     );
+
++  if (sharedModelsEnabled && filePath.startsWith('./game-assets/Object')) {
++    const restored = await sharedModel(filePath);
++    if (restored) {
++      try {
++        return await parse(restored);
++      } catch {
++        // Retry the known transport without counting this as a broken gzip sidecar.
++      }
++    }
++  }
+   const { bytes, fromSidecar } = await fetchAsset(filePath);
+
+@@ -609,4 +619,5 @@ function loadContainer(
    characterAsset: boolean
  ): Promise<AssetContainer> {
 +  const { containers: containersCache, textures } = resourcesFor(scene);
    const cached = containersCache.get(filePath);
    if (cached) return cached;
-@@ -614,28 +614,42 @@ function loadContainer(
+@@ -614,28 +625,42 @@ function loadContainer(
    const pending = loadContainerBytes(filePath, fileName, scene)
      .then(container => {
 -      prepareMeshes(
@@ -1050,7 +1066,7 @@ index 351fae0b..53883d58 100644
 +      }
        throw error;
      });
-@@ -718,32 +732,4 @@ export async function loadGLTF(
+@@ -718,32 +743,4 @@ export async function loadGLTF(
    const scene = world.scene;
 
 -  if (!USE_MODEL_CONTAINER_CACHE) {
@@ -1083,7 +1099,7 @@ index 351fae0b..53883d58 100644
 -
    const container = await loadContainer(filePath, scene, fileName, characterAsset);
 
-@@ -764,4 +750,9 @@ export async function loadGLTF(
+@@ -764,4 +761,9 @@ export async function loadGLTF(
    for (const mesh of root.getChildMeshes(false)) {
      mesh.metadata = { ...mesh.metadata };
 +    // Babylon populates a private CPU pick array when cloning. Rigid clones
@@ -1093,7 +1109,7 @@ index 351fae0b..53883d58 100644
 +    }
    }
 
-@@ -777,5 +768,6 @@ export async function loadGLTF(
+@@ -777,5 +779,6 @@ export async function loadGLTF(
    // the raw, tilted BMD orientation. Instantiated clones do not inherit the
    // auto-play, so reproduce it here.
 -  const first = entries.animationGroups[0];
@@ -1101,20 +1117,20 @@ index 351fae0b..53883d58 100644
 +  const first = animationGroups[0];
 
    if (first) {
-@@ -790,5 +782,5 @@ export async function loadGLTF(
+@@ -790,5 +793,5 @@ export async function loadGLTF(
      mesh: root,
      skeleton,
 -    animationGroups: entries.animationGroups,
 +    animationGroups,
    };
  }
-@@ -796,5 +788,4 @@ export async function loadGLTF(
+@@ -796,5 +799,4 @@ export async function loadGLTF(
  /** Fetch and parse a GLB into the cache without placing a clone, so a later `loadGLTF` of it is not late. */
  export function warmGLTF(filePath: string, world: World): Promise<void> {
 -  if (!USE_MODEL_CONTAINER_CACHE) return Promise.resolve();
    const characterAsset = isCharacterAsset(filePath);
    const path = resolveUrlToDataFolder(filePath);
-@@ -813,5 +804,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
+@@ -813,5 +815,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
   * `Item/`, `Npc/`) are never passed here.
   */
 -export function evictContainers(pathPrefix: string): void {
@@ -7476,31 +7492,56 @@ index a9ca3fcd..990633c5 100644
  }
 
 diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
-index f541bcb8..a4373c31 100644
+index f541bcb8..6540cd6a 100644
 --- a/src/libs/mu/preloadSprites.ts
 +++ b/src/libs/mu/preloadSprites.ts
-@@ -40,24 +40,32 @@ let worldPending: Promise<void> | null = null;
- let worldKeys: ReadonlySet<string> = new Set();
+@@ -38,26 +38,66 @@ export function preloadPregameSprites(
+
+ let worldPending: Promise<void> | null = null;
+-let worldKeys: ReadonlySet<string> = new Set();
++const worldKeys = new Set<string>();
 
 -export function preloadWorldSprites(): Promise<void> {
 -  if (worldPending) return worldPending;
++// MuSpriteFrame (also used by MuButton) fetches these sheets when a
++// window mounts. Keep shared art such as the quest paging buttons (options)
++// and the quest divider (trade) in the normal preload.
++const windowOnly = new Set([
++  'newui_guild_tab01.OZT', // guild and friends
++  'newui_guild_tab02.OZT',
++  'newui_guild_tab03.OZT',
++  'newui_guild_tab04.OZT', // cash shop
++  'Quest_Bt_cast.OZT',
++  'Quest_Bt_open.OZT',
++  'Quest_tab01.OZT',
++  'Quest_tab02.OZT',
++  'Quest_tab03.OZT',
++  'new_Master_back01.OZJ',
++  'new_Master_back02.OZJ',
++  'new_Master_box.OZT',
++  'new_Master_exit.OZJ',
++  'new_Master_arrow01.OZT',
++  'new_Master_arrow02.OZT',
++  'new_Master_arrow03.OZT',
++  'new_Master_arrow04.OZT',
++  'new_Master_arrow05.OZT',
++  'new_Master_arrow06.OZT',
++  'new_Master_arrow07.OZT',
++  'new_Master_arrow08.OZT',
++]);
+
+-  worldPending = loadVersionUi().then(async ({ preload }) => {
+-    const files = preload.worldSprites;
 +// The icons appear only after the master tables arrive. Start both reads
 +// together, including when a hotbar skill is the first consumer.
 +const masterIcons = ['new_Master_Icon.OZJ', 'new_Master_non_Icon.OZJ'];
 +let masterNeeded = false;
 
--  worldPending = loadVersionUi().then(async ({ preload }) => {
--    const files = preload.worldSprites;
-+function warm(file: string) {
-+  return loadInterfaceSprite(file).catch(err => console.error(`Could not preload ${file}:`, err));
-+}
-
 -    worldKeys = new Set(
 -      files.map(file => `interface/${file}`.toLowerCase())
 -    );
-+export function preloadMasterIcons(): void {
-+  masterNeeded = true;
-+  masterIcons.forEach(warm);
++function warm(file: string) {
++  return loadInterfaceSprite(file).catch(err => console.error(`Could not preload ${file}:`, err));
 +}
 
 -    await Promise.all(
@@ -7510,6 +7551,13 @@ index f541bcb8..a4373c31 100644
 -        )
 -      )
 -    );
++export function preloadMasterIcons(): void {
++  masterNeeded = true;
++  // A hotbar request can precede loadVersionUi() resolving.
++  for (const file of masterIcons) worldKeys.add(`interface/${file}`.toLowerCase());
++  masterIcons.forEach(warm);
++}
++
 +export function preloadWorldSprites(): Promise<void> {
 +  if (worldPending) return worldPending;
 +
@@ -7518,8 +7566,11 @@ index f541bcb8..a4373c31 100644
 +    // Retain shared login/options sheets across logout and re-entry.
 +    const shared = new Set(preload.pregameSprites.map(file => file.toLowerCase()));
 +    const files = preload.worldSprites.filter(file => !shared.has(file.toLowerCase()));
-+    worldKeys = new Set(files.map(file => `interface/${file}`.toLowerCase()));
-+    await Promise.all(files.filter(file => masterNeeded || !masterIcons.includes(file)).map(warm));
++    // Include on-demand sprites in logout cleanup even if no window opens.
++    for (const file of files) worldKeys.add(`interface/${file}`.toLowerCase());
++    await Promise.all(files
++      .filter(file => !windowOnly.has(file) && (masterNeeded || !masterIcons.includes(file)))
++      .map(warm));
    });
 
 -  return worldPending;
@@ -7527,6 +7578,13 @@ index f541bcb8..a4373c31 100644
 +  return request;
  }
 
+@@ -69,4 +109,6 @@ export function preloadWorldSprites(): Promise<void> {
+ export function clearWorldSprites(): void {
+   clearSpriteCache(key => worldKeys.has(key));
++  worldKeys.clear();
++  masterNeeded = false;
+   worldPending = null;
+ }
 diff --git a/src/libs/mu/sprites.ts b/src/libs/mu/sprites.ts
 index 83e0b7f8..6082974b 100644
 --- a/src/libs/mu/sprites.ts

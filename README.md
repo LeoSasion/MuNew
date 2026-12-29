@@ -71,11 +71,13 @@ node tools/render-check.mjs http://localhost:4173 0
 node tools/render-check.mjs http://localhost:4173 0 http://localhost:4174
 ```
 
+`runs.json` 的 `heroMs` 记录从导航开始到离线角色就绪的耗时。`startup` 在同一检查点记录 HTTP(S) 请求，`byCategory` 分列各类资源。`encodedBodyBytes` 只累计当时已完成且可计量的响应体，`estimatedTransferBytes` 另含估算的响应头，不含请求头和 TLS。未完成、失败、大小未知和零传输请求分别计数。对照时同时查看这些计数，避免把延后到就绪之后的字节误算为压缩收益。
+
 装备光晕的离屏纹理由 256×256 缩至 128×128，按比例调整模糊半径。游戏主画面、人物贴图、文字与阴影分辨率不变。开发服务器下可用 `/offline?renderer=webgpu&fullGlow=1` 对照原光晕，WebGL 同样适用。
 
 ## 场景加载与资源释放
 
-- 启动时保留英文回退，只额外加载当前语言。首次使用大师技能时再加载对应图标。部署时请同时保留其他语言的 JS 文件供切换。
+- 启动时保留英文回退，只额外加载当前语言。首次使用大师技能时再加载对应图标。S6 另有 21 张公会、商城、任务或大师窗口专用图片改为首次使用时加载。首次开窗可能需要短暂等待，登出时释放这些图片，保留登录与设置共用图。部署时请同时保留其他语言的 JS 文件供切换。
 - 地形在 Worker 中按地块计算法线，顶点颜色的第四通道保存混合权重。地形与地图边缘共享 16 位图层编号和同一套着色器。两个后端使用相同的分辨率和贴图来源。
 - 模型、贴图和阴影材质按场景复用。切图会使旧地图的待加载模型失效，销毁场景时注销设置和贴图监听器。寻路节点在搜索时按需创建。
 
@@ -84,10 +86,27 @@ node tools/render-check.mjs http://localhost:4173 0 http://localhost:4174
 运行 `python3 prepare.py` 时会从本机的 S6 数据生成可选缓存。基础转换只需 Python 标准库。若要生成更小的无损 WebP，可在同一个 Python 环境先执行 `python3 -m pip install Pillow`，再运行准备脚本。原版 GLB 和 OZT 保留，供缺失或解码失败时回退。运行时优先选择可用的缓存，使用自定义数据源时请留意版本和路径。
 
 - `public/game-assets/Player/player-v1.rig` 存放原始浮点关键帧。脚本只为经过校验的角色文件生成缓存。替换模型后请重新运行准备脚本。
-- `public/munew-sprites/` 保存界面和小地图的无损缓存。仅当 WebP 比 PNG 更小且解码后每个像素的 RGBA 都完全相同时才采用 WebP。缺少编码器时保留 PNG。相同内容只保存一次。切换到自定义 Data URL 或其他版本时直接使用对应的原文件。
-- 这两处都在 `runtime/client/` 下。本次 S6 的界面缓存约占 23.1 MiB，纯 PNG 约占 34.7 MiB。缓存和游戏资源都不提交。若更新了本地资源，重新运行准备脚本后刷新页面。手动部署时要同步更新缓存目录和索引。直接删除两个缓存也能运行。
+- `public/munew-sprites/` 保存界面和小地图的无损缓存。仅当 WebP 比 PNG 更小且解码后每个像素的 RGBA 都完全相同时才采用 WebP。缺少编码器时保留 PNG。小图会比较可用的真彩 PNG、索引 PNG 和自适应过滤 PNG，保留更小的无损结果。相同源内容跨路径只转换一次。切换到自定义 Data URL 或其他版本时直接使用对应的原文件。
+- 这两处都在 `runtime/client/` 下。第 95 轮 S6 的界面缓存约占 23.1 MiB，纯 PNG 约占 34.7 MiB。缓存和游戏资源都不提交。若更新了本地资源，重新运行准备脚本后刷新页面。手动部署时要同步更新缓存目录和索引。直接删除两个缓存也能运行。
+
+抽测 81 张小型 S6 界面图，缓存文件大小逐张求和，从 119,476 降至 114,605 字节，解码后的 RGBA 逐像素一致。该样本不代表整套界面资源。
 
 启动菜单可先选择服务器、打开设置或下载面板。底部显示后台加载进度，进入场景仍保留原先的准备条件和超时保护。
+
+### 跨地图共享模型贴图（实验选项）
+
+在仓库根目录运行 `python3 prepare.py --shared-models` 生成 `runtime/client/public/munew-models/`，随后照常启动或构建。此选择记录在该工作区，后续准备会更新缓存。用 `/offline?sharedModels=1` 启用，去掉参数或使用 `?nogz` 可恢复原模型路径。仅对本地 S6 的 `Object数字/*.glb` 生效。构建目录会额外保留可选缓存和原文件，磁盘用量会上升。发布时同步部署同一版本的目录和模型。
+
+脚本跨模型按内容识别至少 2 KiB 的重复内嵌图片，对保留原偏移的模型主体做 gzip，并按候选模型实际分摊的图片和索引成本筛选。客户端并行获取主体和图片，还原整份 GLB 后校验 SHA-256，再交给原加载器。分片损坏、超时、缺失或完整性校验失败时继续原来的 gzip/GLB 路径。预下载仍使用原文件。激活缓存服务时优先沿用已预下载的模型。
+
+本地验证需要 Node.js 22.18+。第一条命令核对勇者大陆的 GLB，省略地图名可遍历所有 `Object` 目录。第二条在同一个预览地址交错测试关闭和启用共享贴图的两组数据，需先按上文准备 Chrome、Playwright 和构建预览。
+
+```bash
+node tools/check-models.mjs Object1
+MU_SHARED_MODELS=1 node tools/render-check.mjs http://localhost:4173 0 http://localhost:4173
+```
+
+在固定上游的 `Object1` 全部 115 个模型上，66 个通过共享路径逐字节还原，49 个沿用原路径。按 Node 24 gzip 9 估算原路径响应体，计入索引与共享图片后，合计从 1,406,296 降至 921,586 字节，减少 34.5%。请求数从 115 增至 142。模型样本覆盖完整文件夹，实际进图只会请求用到的模型，首次可操控时间还受网络往返、解压和渲染影响，因此默认关闭。建议同时查看 `startup`、`heroMs` 和首次开窗表现。
 
 ## 只下载代码
 
@@ -110,6 +129,7 @@ bun run tsc
 
 ```bash
 python3 -B -m unittest discover -s tests
+node --test tools/*.test.mjs
 python3 prepare.py --source-only
 cd runtime/client
 bun install

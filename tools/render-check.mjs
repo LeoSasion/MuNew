@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { observeStartup } from './startup-network.mjs';
 
 const dir = fileURLToPath(new URL('../work/', import.meta.url));
 const { chromium } = createRequire(dir + 'package.json')('playwright-core');
@@ -14,6 +15,7 @@ function localURL(address) {
 }
 if (!/^[012]$/.test(tier)) throw Error('Quality must be 0, 1 or 2');
 const current = localURL(origin), old = baseline && localURL(baseline);
+const sharedModels = process.env.MU_SHARED_MODELS === '1';
 const out = dir + 'render-' + Date.now();
 mkdirSync(out);
 const records = [];
@@ -31,6 +33,8 @@ for (const [round, order] of orders.entries()) {
     const wanted = mode === 'compute' ? 'webgpu' : mode.replace(/^old-/, '');
     const url = mode.startsWith('old-') ? old : current;
     url.search = '?renderer=' + wanted + (mode === 'compute' ? '&gpuBones=1&gpuBatch=1' : '');
+    const useSharedModels = sharedModels && !mode.startsWith('old-');
+    if (useSharedModels) url.searchParams.set('sharedModels', '1');
     const browser = await chromium.launch({ channel: 'chrome', headless: false });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
@@ -46,11 +50,13 @@ for (const [round, order] of orders.entries()) {
           postProcessing: level > 0, msaa: level ? 2 : 0,
         }));
       }, Number(tier));
+      const stopStartup = observeStartup(page.context());
       await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => window.__store?.isOffline && !__store.sceneLoading &&
         !__store.spritesLoading && window.__world?.playerEntity?.modelObject?.Ready,
         undefined, { timeout: 120000 });
       const heroMs = await page.evaluate(() => performance.now());
+      const readStartup = stopStartup();
       await page.waitForTimeout(old ? 4700 : 3000);
       const measure = moving => page.evaluate(moving => new Promise(resolve => {
         const scene = window.__scene, engine = scene.getEngine(), canvas = engine.getRenderingCanvas();
@@ -98,7 +104,8 @@ for (const [round, order] of orders.entries()) {
         !/swiftshader|llvmpipe|software/i.test(sample.device) &&
         (mode !== 'compute' || (sample.poses?.dispatches > 0 && sample.grass?.dispatches > 0 &&
           !sample.poses.failed && !sample.grass.failed));
-      const row = { tier, round, mode, browser: browser.version(), valid, heroMs, ...summary, errors };
+      const startup = await readStartup();
+      const row = { tier, round, mode, browser: browser.version(), valid, heroMs, sharedModels: useSharedModels, startup, ...summary, errors };
       console.log(row, sweep?.fps);
       if (!valid) process.exitCode = 1;
       records.push({ ...row, frames, sweep });

@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from rig import pack_rig
 from art import pack_art
+from models import pack_models
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "client"
@@ -47,7 +48,7 @@ def overlay(directory):
     return files
 
 
-def prepare(source_only):
+def prepare(source_only, shared_models=False):
     WORK.mkdir(parents=True, exist_ok=True)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
@@ -81,10 +82,10 @@ def prepare(source_only):
             git("checkout", "--quiet", "--detach", REV)
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
-        install(overlay(Path(tmp)), old, assets)
+        install(overlay(Path(tmp)), old, assets, shared_models)
 
 
-def install(files, old, assets):
+def install(files, old, assets, shared_models=False):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -106,14 +107,22 @@ def install(files, old, assets):
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or digest(target) != hashes[name]:
             shutil.copyfile(p, target)
+    shared_models = assets and (shared_models or old.get("shared_models", False))
     if assets:
         pack_rig(WORK)
         pack_art(WORK)
-    STATE.write_text(json.dumps({"assets": assets, "files": hashes}), encoding="utf-8")
+        if shared_models:
+            pack_models(WORK)
+    STATE.write_text(json.dumps({"assets": assets, "files": hashes,
+                                 "shared_models": shared_models}), encoding="utf-8")
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-only", action="store_true", help="skip large client assets")
-    prepare(parser.parse_args().source_only)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--source-only", action="store_true", help="skip large client assets")
+    mode.add_argument("--shared-models", action="store_true",
+                      help="generate the experimental lossless map model cache")
+    args = parser.parse_args()
+    prepare(args.source_only, args.shared_models)
