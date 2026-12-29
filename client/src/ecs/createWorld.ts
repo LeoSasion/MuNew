@@ -170,24 +170,26 @@ export function createWorld(scene: TestScene) {
   const world = new World(scene);
 
   // Subscription-only factories still run once, but never enter the frame loop.
-  const systems: { name: string; update: (dt: number) => void }[] = [];
+  const updates: ((dt: number) => void)[] = [];
+  const names: string[] = [];
   factories.forEach((factory, index) => {
     const { update } = factory(world);
-    if (update) systems.push({ name: factory.name || `system${index}`, update });
+    if (!update) return;
+    updates.push(update);
+    names.push(factory.name || `system${index}`);
   });
 
   return {
     world,
-    updateSystems: (dt: number) => {
+    updateSystems(dt: number) {
       if (!perfOverlayVisible()) {
-        for (const system of systems) system.update(dt);
+        for (let i = 0; i < updates.length; i++) updates[i](dt);
         return;
       }
-
-      for (const system of systems) {
+      for (let i = 0; i < updates.length; i++) {
         const started = performance.now();
-        system.update(dt);
-        recordSystemTime(system.name, performance.now() - started);
+        updates[i](dt);
+        recordSystemTime(names[i], performance.now() - started);
       }
     },
   } as const;

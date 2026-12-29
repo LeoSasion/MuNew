@@ -5,7 +5,7 @@ import {
   Vector3,
   type Scene,
 } from '../libs/babylon/exports';
-import { loadEffectTexture } from '../common/effectTexture';
+import { effectTexture, reportTextureError } from './core';
 import type { ItemVisualTier } from '../common/itemVisualTier';
 import { DEAD_HANDLE, type EffectHandle, type EffectLayer } from './layer';
 
@@ -91,9 +91,9 @@ const FLARE = 'Effect/flare01.OZJ';
  * worse, hide the fact that it is dead.
  */
 function flareWhenLoaded(scene: Scene, ps: AuraSystem): void {
-  void loadEffectTexture(scene, FLARE).then(texture => {
+  void effectTexture(scene, FLARE).then(texture => {
     if (scene.particleSystems.indexOf(ps) >= 0) ps.particleTexture = texture;
-  });
+  }).catch(reportTextureError);
 }
 
 const EXC_TINT = new Color4(0.3, 1, 0.7, 1);

@@ -24,14 +24,17 @@ export function shadowReach(
 /** Reject only if the far corner is outside the same plane as every other corner. */
 export function boxInView(
   planes: readonly Plane[], minX: number, minY: number, minZ: number,
-  maxX: number, maxY: number, maxZ: number
+  maxX: number, maxY: number, maxZ: number, padding = 0
 ): boolean {
-  for (const plane of planes) {
+  // Side planes reject most off-screen placements. Near/far are also
+  // unconditional pass planes during the cascade caster sweep.
+  for (let i = planes.length - 1; i >= 0; i--) {
+    const plane = planes[i];
     const n = plane.normal;
     const far = n.x * (n.x < 0 ? minX : maxX) +
       n.y * (n.y < 0 ? minY : maxY) +
       n.z * (n.z < 0 ? minZ : maxZ);
-    if (far + plane.d < -0.01) return false;
+    if (far + plane.d < -0.01 - padding) return false;
   }
   return true;
 }

@@ -12,7 +12,7 @@ const { options, packs, syncMaterialQuality, syncTexturePack } = vi.hoisted(() =
   syncTexturePack: vi.fn(),
 }));
 vi.mock('../common/gameOptions', () => ({
-  GameOptions: { postProcessing: true, glow: 5 },
+  GameOptions: { postProcessing: true, glow: 5, materialQuality: 0, materialDetail: 5 },
   onGameOptionsChanged: (fn: () => void) => {
     options.add(fn);
     return () => options.delete(fn);
@@ -26,7 +26,6 @@ vi.mock('../common/texturePacks', () => ({
 }));
 vi.mock('../common/modelLoader', () => ({ syncMaterialQuality, syncTexturePack }));
 vi.mock('../common/itemMaterial', () => ({ syncPbrDetail: () => {} }));
-vi.mock('../common/materialQuality', () => ({ pbrMaterialsOn: () => false }));
 vi.mock('../common/pbrMaps', () => ({}));
 vi.mock('../common/itemEffectMode', () => ({ improvedItemEffectsOn: () => true }));
 vi.mock('../lighting/director', () => ({}));
@@ -90,4 +89,18 @@ it('probes each scene independently and removes only its own hooks on disposal',
   expect(host.muMat).toBeUndefined();
   expect(options.size).toBe(0);
   expect(packs.size).toBe(0);
+});
+
+it('rechecks sources immediately after a disabled interval, even without a probe request', () => {
+  const look = lookFor(a);
+  updateSceneLook(a, look);
+  expect(look.glow.isEnabled).toBe(false);
+  const intensity = look.glow.intensity;
+  look.glow.intensity = 0;
+  new Mesh('halo', a).metadata = { glowOwnMaterial: true };
+  updateSceneLook(a, look);
+  expect(look.glow.isEnabled).toBe(false);
+  look.glow.intensity = intensity;
+  updateSceneLook(a, look);
+  expect(look.glow.isEnabled).toBe(true);
 });

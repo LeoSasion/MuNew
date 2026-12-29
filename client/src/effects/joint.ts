@@ -50,6 +50,7 @@ import {
   darkCardGain,
   darkRibbonSheet,
   effectTexture,
+  reportTextureError,
   fadeOut,
   fxNow,
   hash,
@@ -448,7 +449,7 @@ export function makeLine(scene: Scene, lines: number[][], colour: RGB, width: nu
         std.diffuseTexture = tex;
       }
       if (glMat) glMat.visibility = 1;
-    });
+    }).catch(reportTextureError);
     // A real brightness fade: the emissive tint toward black fades a bright
     // ribbon out, the coverage toward zero a dark one.
     fade = dark

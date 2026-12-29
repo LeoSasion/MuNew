@@ -6,7 +6,7 @@ import {
 import { grassTileVisible } from '../libs/mu/grassVisibility';
 import { mergeOpaqueShadows } from './shadowBatch';
 import { cacheStaticPose } from './staticPose';
-import { anyPlacementVisible, filterSceneMeshes } from './sceneCandidates';
+import { anyPlacementVisible, filterCascadeCasters, filterSceneMeshes } from './sceneCandidates';
 
 describe('visibility, batching and bone updates', () => {
   let engine: NullEngine;
@@ -107,6 +107,30 @@ describe('visibility, batching and bone updates', () => {
     expect(anyPlacementVisible(planes, boxes)).toBe(true);
     boxes[6] = 0;
     expect(anyPlacementVisible(planes, boxes)).toBe(true);
+  });
+
+  it('culls in light space with normal bias, retaining movers and reusing the output', () => {
+    const skip = new Plane(0, 0, 0, 1);
+    const edge = new Plane(-1, 0, 0, 1);
+    const sides = [skip, skip, new Plane(1, 0, 0, 1), edge, skip, skip];
+    const batch = part(new Mesh('root', scene), 0);
+    const mover = part(batch.parent as Mesh, 0);
+    const distant = part(batch.parent as Mesh, 50);
+    const boxes = new Float32Array([-9,0,0,-6,2,1, 1.03,0,0,8,2,1]);
+    batch.metadata = { propBatch: true, placementBounds: boxes };
+    batch.freezeWorldMatrix();
+    mover.metadata = batch.metadata;
+    distant.computeWorldMatrix(true);
+    const source = [distant, mover, batch];
+    const out = [...source];
+    const select = (bias: number, count = 3) => filterCascadeCasters(source, count, sides, bias, out);
+    expect(select(0)).toBe(out);
+    expect(out).toEqual([mover]);
+    expect(select(-0.03)).toEqual([mover, batch]);
+    edge.d = 3;
+    expect(select(0)).toEqual([mover, batch]);
+    expect(select(0, 1)).toHaveLength(0);
+    expect(source).toHaveLength(3);
   });
 
   it('rechecks a static chunk after camera changes and respects culling opt-outs', () => {

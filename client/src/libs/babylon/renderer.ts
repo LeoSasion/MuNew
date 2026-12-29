@@ -93,7 +93,9 @@ export async function selectRenderer<T extends { dispose(): void }>(
           /swiftshader|llvmpipe/i.test(info?.architecture ?? '')) return;
       const signature = [1, navigator.userAgent, info?.vendor, info?.architecture, info?.device, slots].join('|');
       previous = cached(signature);
-      if (previous === 'webgl') return;
+      if (previous === 'webgl') {
+        try { return gl(); } catch { /* The cached winner is gone. Try the available GPU. */ }
+      }
       if (!previous) {
         if (typeof document !== 'undefined' && document.hidden) return;
         hide = showProgress?.();
@@ -105,7 +107,10 @@ export async function selectRenderer<T extends { dispose(): void }>(
     candidate = engine;
     if (!auto || previous === 'webgpu') return engine;
 
-    try { fallback = gl(); } catch {
+    if (!previous) {
+      try { fallback = gl(); } catch { /* No usable WebGL context. */ }
+    }
+    if (!fallback) {
       // A browser can allow WebGPU while disabling WebGL.
       remember(key, 'webgpu', undefined, day);
       return engine;

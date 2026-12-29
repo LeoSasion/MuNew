@@ -67,12 +67,15 @@ def prepare(source_only):
 
     # Never shrink a previously populated checkout on a source-only run.
     assets = old.get("assets", False) or not source_only
-    if not old or assets != old["assets"]:
+    decoder = WORK / "public/js/basisTranscoder/1/basis_transcoder.wasm"
+    if not old or assets != old["assets"] or (not assets and not decoder.is_file()):
         patterns = ["/*", "!/public/game-assets/Music/", "!*.mid", "!*.midi"]
         patterns += [f"!/src/ecs/systems/{name}.ts" for name in REMOVED]
         patterns.append("!/src/libs/mu/unpackTerrainLight.ts")
         if not assets:
-            patterns += ["!/Data*/", "!/public/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
+            # Keep only the pinned Basis decoder under public for offline KTX2 tests.
+            patterns += ["!/Data*/", "!/public/*", "/public/js/", "!/public/js/*",
+                         "/public/js/basisTranscoder/1/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:
             git("checkout", "--quiet", "--detach", REV)
@@ -84,15 +87,19 @@ def prepare(source_only):
 def install(files, old, assets):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
+    staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
     for name in files:
         target = WORK / name
+        redirected = any((WORK / part).is_symlink() for part in Path(name).parents)
+        if name in staged or redirected or target.is_symlink() or (target.exists() and not target.is_file()):
+            raise SystemExit(f"Staged change or unsafe path in {target}. Save it before re-running.")
         # A new overlay may replace an untouched upstream file on an upgrade.
         # Reject changes in either the working tree or the staging area.
         changed = old and target.is_file() and digest(target) not in (previous.get(name), hashes[name])
         if changed and name not in previous:
             changed = (not git("ls-files", "--", name) or
                        bool(git("diff", "--name-only", "HEAD", "--", name)))
-        if target.is_symlink() or changed:
+        if changed:
             raise SystemExit(f"Local change in {target}. Save it before re-running.")
     for name, p in files.items():
         target = WORK / name

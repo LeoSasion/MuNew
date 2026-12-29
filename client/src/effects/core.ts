@@ -94,6 +94,7 @@ class ActiveEffect implements EffectHandle {
  */
 export class LiveList {
   readonly #live: ActiveEffect[] = [];
+  #generation = 0;
 
   get size(): number {
     return this.#live.length;
@@ -120,7 +121,9 @@ export class LiveList {
 
   update(dt: number): void {
     const live = this.#live;
-    for (let i = live.length - 1; i >= 0; i--) {
+    // Both update and release may reset this list and enqueue next-frame effects.
+    const generation = this.#generation;
+    for (let i = live.length - 1; i >= 0 && generation === this.#generation; i--) {
       const e = live[i];
       let alive = false;
       if (!e.stopped) {
@@ -130,7 +133,7 @@ export class LiveList {
           console.warn('[effects] effect threw, dropping it', err);
         }
       }
-      if (!alive) {
+      if (!alive && generation === this.#generation) {
         live[i] = live[live.length - 1];
         live.pop();
         e.finish();
@@ -139,6 +142,7 @@ export class LiveList {
   }
 
   clear(): void {
+    this.#generation++;
     for (const e of this.#live) e.finish();
     this.#live.length = 0;
   }
@@ -244,7 +248,47 @@ export function effectTexture(scene: Scene, file: string): Promise<Texture> {
   return loadEffectTexture(scene, file);
 }
 
-const ribbonSheets = new Map<string, Promise<Texture>>();
+// The canvas takes a copy. Close the decoded image on both success and
+// failure instead of holding a second native surface until the next GC.
+async function withSheet(scene: Scene, tex: Texture, draw: (bitmap: ImageBitmap) => Texture): Promise<Texture> {
+  const bitmap = await createImageBitmap(await (await fetch(tex.url ?? '')).blob());
+  try {
+    if (scene.isDisposed) throw new Error('Scene disposed while decoding effect sheet');
+    return draw(bitmap);
+  } finally {
+    bitmap.close();
+  }
+}
+
+function luminanceAlpha(d: Uint8ClampedArray) {
+  for (let i = 0; i < d.length; i += 4) {
+    d[i + 3] = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+    d[i] = d[i + 1] = d[i + 2] = 255;
+  }
+}
+
+export function reportTextureError(error: unknown): void {
+  console.warn('[effects] texture unavailable', error);
+}
+
+// Derived sheets, like their source textures, own scene-specific GPU handles.
+const sheetTextures = new Map<Scene, Map<string, Promise<Texture>>>();
+
+function cachedSheet(scene: Scene, key: string, create: () => Promise<Texture>): Promise<Texture> {
+  let cache = sheetTextures.get(scene);
+  if (!cache) sheetTextures.set(scene, cache = new Map());
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const pending = create();
+  cache.set(key, pending);
+  const evict = () => {
+    if (cache.get(key) !== pending) return;
+    cache.delete(key);
+    if (!cache.size && sheetTextures.get(scene) === cache) sheetTextures.delete(scene);
+  };
+  void pending.then(tex => tex.onDisposeObservable.addOnce(evict), evict);
+  return pending;
+}
 
 /**
  * A dark ribbon's coverage: the sheet as white with its luminance for alpha, faded to nothing
@@ -254,20 +298,13 @@ const ribbonSheets = new Map<string, Promise<Texture>>();
  * to scroll.
  */
 export function darkRibbonSheet(scene: Scene, file: string): Promise<Texture> {
-  let pending = ribbonSheets.get(file);
-  if (pending) return pending;
-  pending = (async () => {
-    const tex = await effectTexture(scene, file);
-    const bitmap = await createImageBitmap(await (await fetch(tex.url ?? '')).blob());
+  return cachedSheet(scene, `ribbon:${file}`, () => effectTexture(scene, file).then(tex => withSheet(scene, tex, bitmap => {
     const out = new DynamicTexture(`fx:ribbon:${file}`, { width: bitmap.width, height: bitmap.height }, scene, true);
     const ctx = out.getContext() as unknown as CanvasRenderingContext2D;
     ctx.drawImage(bitmap, 0, 0);
     const img = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
     const d = img.data;
-    for (let i = 0; i < d.length; i += 4) {
-      d[i + 3] = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-      d[i] = d[i + 1] = d[i + 2] = 255;
-    }
+    luminanceAlpha(d);
     fadeSheetSides(d, bitmap.width, bitmap.height);
     ctx.putImageData(img, 0, 0);
     out.update();
@@ -275,17 +312,15 @@ export function darkRibbonSheet(scene: Scene, file: string): Promise<Texture> {
     out.wrapU = tex.wrapU;
     out.wrapV = tex.wrapV;
     return out;
-  })();
-  ribbonSheets.set(file, pending);
-  return pending;
+  })));
 }
 
 /* -------------------------------------------------------------- materials */
 
 const materials = new Map<Scene, Map<string, StandardMaterial>>();
 
-function colourKey(c: RGB): string {
-  return `${(c[0] * 255) | 0},${(c[1] * 255) | 0},${(c[2] * 255) | 0}`;
+function colourKey(c: RGB, gain: number): string {
+  return `${(c[0] * gain * 255) | 0},${(c[1] * gain * 255) | 0},${(c[2] * gain * 255) | 0}`;
 }
 
 /**
@@ -456,15 +491,14 @@ export function additiveMaterial(
     materials.set(scene, byKey);
   }
   const gain = blend === 'add' ? lightCardGain(scene) : 1;
-  const tint: RGB = gain === 1 ? colour : [colour[0] * gain, colour[1] * gain, colour[2] * gain];
   const texKey = typeof texture === 'string' ? texture : `#${texture.uniqueId}`;
   const softKey = soft === 'card' ? '|softCard' : soft === true ? '|soft' : soft ? `|soft${soft.w}x${soft.h}` : '';
-  const key = `${texKey}|${colourKey(tint)}|${blend}${softKey}`;
+  const key = `${texKey}|${colourKey(colour, gain)}|${blend}${softKey}`;
   const cached = byKey.get(key);
   if (cached) return cached;
 
   const mode = blend === 'subtract' ? Constants.ALPHA_SUBTRACT : ADDITIVE_ALPHA_MODE;
-  const mat = setupEffectMaterial(new StandardMaterial(`fx:${key}`, scene), mode, tint);
+  const mat = setupEffectMaterial(new StandardMaterial(`fx:${key}`, scene), mode, colour, gain);
   // A whole-card mask needs no size; a per-cell one waits for the sheet's.
   if (soft === true || soft === 'card') mat.opacityTexture = softEdgeMask(scene, 1, 1, soft === 'card');
 
@@ -479,7 +513,7 @@ export function additiveMaterial(
         mat.opacityTexture = softEdgeMask(scene, cols, rows);
       }
       mat.diffuseTexture = tex;
-    });
+    }).catch(reportTextureError);
   } else {
     // A texture somebody else owns (a skill model's, from the GLB cache):
     // referenced, never disposed - `disposePools` drops the material only.
@@ -632,6 +666,10 @@ export function setCardCell(card: Card, cells: SheetCells, frame: number): boole
   const v1 = 1 - row / rows - CELL_INSET;
   const v0 = 1 - (row + 1) / rows + CELL_INSET;
   const uv = (card.metadata.frameUvs ??= new Float32Array(8));
+  // A pooled card's first frame must always be sent. Compare the values
+  // actually stored, as a different sheet/grid can use the same frame index.
+  if (card.metadata.cellUvs && uv[0] === Math.fround(u0) && uv[2] === Math.fround(u1) &&
+      uv[1] === Math.fround(v0) && uv[5] === Math.fround(v1)) return true;
   uv[0] = uv[6] = u0;
   uv[2] = uv[4] = u1;
   uv[1] = uv[3] = v0;
@@ -734,6 +772,7 @@ interface PendingEmit {
   hasDir: boolean;
 }
 interface EmitQueue {
+  last: PendingEmit | null;
   q: PendingEmit[];
   head: number;
   len: number;
@@ -741,16 +780,23 @@ interface EmitQueue {
 const emitQueues = new WeakMap<ParticleSystem, EmitQueue>();
 
 function queueEmit(ps: ParticleSystem, at: Vector3, n: number, dir?: Vector3): void {
-  let s = emitQueues.get(ps);
-  if (!s) {
-    s = { q: [], head: 0, len: 0 };
-    emitQueues.set(ps, s);
-  }
+  const s = emitQueues.get(ps)!;
   // Babylon zeroes `manualEmitCount` when it flushes; nothing pending means
   // last frame's queue is spent (or was dropped at capacity) - start over.
   if (ps.manualEmitCount <= 0) {
     s.head = 0;
     s.len = 0;
+  }
+  (ps.emitter as Vector3).copyFrom(at);
+  ps.manualEmitCount = Math.max(ps.manualEmitCount, 0) + n;
+  // Only adjacent, unconsumed, equal bursts can share a run. Preserve
+  // ordering, direction and the exact number of random draws on flush.
+  const prev = s.head < s.len && s.q[s.len - 1];
+  if (prev && n > 0 && Number.isInteger(n) && prev.n > 0 && Number.isInteger(prev.n) &&
+      prev.x === at.x && prev.y === at.y && prev.z === at.z &&
+      prev.hasDir === !!dir && (!dir || (prev.dx === dir.x && prev.dy === dir.y && prev.dz === dir.z))) {
+    prev.n += n;
+    return;
   }
   let p = s.q[s.len];
   if (!p) {
@@ -768,24 +814,20 @@ function queueEmit(ps: ParticleSystem, at: Vector3, n: number, dir?: Vector3): v
     p.dz = dir.z;
   }
   s.len++;
-  (ps.emitter as Vector3).copyFrom(at);
-  ps.manualEmitCount = Math.max(ps.manualEmitCount, 0) + n;
 }
 
-/** The queue entry the particle being created came from - read by `nextStartDirection` right after. */
-let lastEmit: PendingEmit | null = null;
-
-function nextStartPosition(ps: ParticleSystem, out: Vector3): void {
-  const s = emitQueues.get(ps);
+// The position and direction callbacks share their own system's queue,
+// avoiding a global cross-system cursor and one WeakMap lookup per particle.
+function nextStartPosition(ps: ParticleSystem, s: EmitQueue, out: Vector3): void {
   const min = ps.minEmitBox;
   const max = ps.maxEmitBox;
   let x: number;
   let y: number;
   let z: number;
-  lastEmit = null;
-  if (s && s.head < s.len) {
+  s.last = null;
+  if (s.head < s.len) {
     const p = s.q[s.head];
-    lastEmit = p;
+    s.last = p;
     if (--p.n <= 0) s.head++;
     x = p.x;
     y = p.y;
@@ -804,10 +846,9 @@ function nextStartPosition(ps: ParticleSystem, out: Vector3): void {
 }
 
 /** `aimed` recipes: the queued heading plus the recipe's `dir1..dir2` as jitter; without one, the recipe's range. */
-function nextStartDirection(ps: ParticleSystem, out: Vector3): void {
+function nextStartDirection(ps: ParticleSystem, e: PendingEmit | null, out: Vector3): void {
   const d1 = ps.direction1;
   const d2 = ps.direction2;
-  const e = lastEmit;
   out.set(lerp(d1.x, d2.x, Math.random()), lerp(d1.y, d2.y, Math.random()), lerp(d1.z, d2.z, Math.random()));
   if (e?.hasDir) {
     out.x += e.dx;
@@ -931,17 +972,19 @@ export function particleSystemFor(scene: Scene, r: ParticleRecipe): ParticleSyst
   ps.manualEmitCount = 0;
 
   const created = ps;
-  created.startPositionFunction = (_world, position) => nextStartPosition(created, position);
+  const queue: EmitQueue = { q: [], head: 0, len: 0, last: null };
+  emitQueues.set(created, queue);
+  created.startPositionFunction = (_world, position) => nextStartPosition(created, queue, position);
   if (r.aimed && r.stretchBySpeed && r.stretch) {
     const stretch = r.stretch;
     // Babylon sets a particle's direction before its scale, so the range written here is this card's alone.
     created.startDirectionFunction = (_world, direction) => {
-      nextStartDirection(created, direction);
+      nextStartDirection(created, queue.last, direction);
       const f = 1 - pj * Math.random();
       direction.scaleInPlace(f);
       created.minScaleX = created.maxScaleX = stretch * f;
     };
-  } else if (r.aimed) created.startDirectionFunction = (_world, direction) => nextStartDirection(created, direction);
+  } else if (r.aimed) created.startDirectionFunction = (_world, direction) => nextStartDirection(created, queue.last, direction);
   if (r.stretch) {
     // Stretched cards align their local Y with the flight; a quarter turn puts the sheet's long U axis there.
     ps.billboardMode = ParticleSystem.BILLBOARDMODE_STRETCHED;
@@ -955,10 +998,10 @@ export function particleSystemFor(scene: Scene, r: ParticleRecipe): ParticleSyst
       created.particleTexture = tex;
       return;
     }
-    void particleSheet(scene, tex, r).then(own => {
+    return particleSheet(scene, tex, r).then(own => {
       if (systems.get(scene)?.get(k) === created) created.particleTexture = own;
     });
-  });
+  }).catch(reportTextureError);
 
   if (r.groundFade) useGroundFade(ps, r.groundFade);
   ps.start();
@@ -966,8 +1009,6 @@ export function particleSystemFor(scene: Scene, r: ParticleRecipe): ParticleSyst
   byRecipe.set(r, { ps, gain });
   return ps;
 }
-
-const sheetTextures = new Map<string, Promise<Texture>>();
 
 /**
  * A sheet as the particle shader needs it, built once per sheet and shape. A `dark` recipe's
@@ -979,10 +1020,7 @@ function particleSheet(scene: Scene, tex: Texture, r: ParticleRecipe): Promise<T
   const dark = r.blend === 'dark';
   const cells = r.softEdge ? r.cells : undefined;
   const key = `${r.texture}${dark ? '|luma' : ''}${r.softEdge ? `|soft${cells ? `${cells.w}x${cells.h}` : ''}` : ''}`;
-  let pending = sheetTextures.get(key);
-  if (pending) return pending;
-  pending = (async () => {
-    const bitmap = await createImageBitmap(await (await fetch(tex.url ?? '')).blob());
+  return cachedSheet(scene, key, () => withSheet(scene, tex, bitmap => {
     const canvas = document.createElement('canvas');
     canvas.width = bitmap.width;
     canvas.height = bitmap.height;
@@ -990,21 +1028,12 @@ function particleSheet(scene: Scene, tex: Texture, r: ParticleRecipe): Promise<T
     ctx.drawImage(bitmap, 0, 0);
     const img = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
     const d = img.data;
-    if (dark) {
-      for (let i = 0; i < d.length; i += 4) {
-        d[i + 3] = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-        d[i] = 255;
-        d[i + 1] = 255;
-        d[i + 2] = 255;
-      }
-    }
+    if (dark) luminanceAlpha(d);
     if (r.softEdge) fadeSheetEdges(d, bitmap.width, bitmap.height, cells?.w, cells?.h);
     const out = RawTexture.CreateRGBATexture(d, bitmap.width, bitmap.height, scene, true, true, Constants.TEXTURE_TRILINEAR_SAMPLINGMODE);
     out.hasAlpha = true;
     return out;
-  })();
-  sheetTextures.set(key, pending);
-  return pending;
+  }));
 }
 
 /** One burst of `count` particles at `at`; `dir` is their heading for an `aimed` recipe. */
@@ -1045,9 +1074,17 @@ export class Emitter {
  */
 let clock = 0;
 
-interface Timer extends LiveEffect {
-  due: number;
-  fn: () => void;
+// Share update and release across all scheduled skill steps.
+class Timer implements LiveEffect {
+  constructor(readonly due: number, readonly fn: () => void) {}
+
+  update() {
+    if (clock < this.due) return true;
+    this.fn();
+    return false;
+  }
+
+  release() {}
 }
 
 const timers = new LiveList();
@@ -1059,17 +1096,7 @@ export function fxNow(): number {
 
 /** Run `fn` once `seconds` of effects time have passed. `stop()` cancels it. */
 export function delay(seconds: number, fn: () => void): EffectHandle {
-  const timer: Timer = {
-    due: clock + seconds,
-    fn,
-    update() {
-      if (clock < this.due) return true;
-      this.fn();
-      return false;
-    },
-    release() {},
-  };
-  return timers.push(timer);
+  return timers.push(new Timer(clock + seconds, fn));
 }
 
 /** Advance the clock and fire what is due. The facade calls it before the layers step. */
@@ -1099,10 +1126,11 @@ export function disposePools(): void {
   cardPool.clear();
   for (const map of systems.values()) for (const ps of map.values()) ps.dispose(false);
   systems.clear();
-  for (const t of sheetTextures.values()) void t.then(tex => tex.dispose());
+  for (const cache of sheetTextures.values()) {
+    // Failed loads have no texture to dispose. The consumer reports the error.
+    for (const t of cache.values()) void t.then(tex => tex.dispose(), () => {});
+  }
   sheetTextures.clear();
-  for (const t of ribbonSheets.values()) void t.then(tex => tex.dispose());
-  ribbonSheets.clear();
   systemsByRecipe.clear();
 }
 

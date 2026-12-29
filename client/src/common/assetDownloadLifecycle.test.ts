@@ -3,9 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../version', () => ({gameVersion: {data: {assets: './game-assets/'}}}));
 vi.mock('../libs/mu/dataFolder', () => ({resolveDataUrl: (name: string) => name}));
 vi.mock('./compressedAssets', () => ({
-  settleSidecars: async () => {}, sidecarsAvailable: () => false
+  settleSidecars: vi.fn(async () => false), sidecarsAvailable: () => false
 }));
 
+import { settleSidecars } from './compressedAssets';
 import { assetDownload as store, clearDownloaded, startDownload, cancelDownload } from './assetDownload';
 
 function setup(n: number) {
@@ -55,6 +56,53 @@ describe('download lifecycle',()=>{
     expect(fetch).toHaveBeenCalledTimes(1027);
     expect(store.done).toBe(true);
     expect(store.cached.has('core')).toBe(true);
+  });
+
+  it('clears while a shared compression probe is still pending', async () => {
+    const { clear } = setup(1);
+    let release!: (available: boolean) => void;
+    const probe = new Promise<boolean>(resolve => { release = resolve; });
+    vi.mocked(settleSidecars).mockReturnValueOnce(probe);
+    const fetch = vi.fn(async () => new Response('ok'));
+    vi.stubGlobal('fetch', fetch);
+    const running = startDownload();
+    await Promise.resolve();
+    const clearing = clearDownloaded();
+    try {
+      await vi.waitFor(() => expect(clear).toHaveBeenCalledOnce());
+    } finally {
+      release(false);
+      await Promise.all([running, clearing]);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await startDownload();
+    expect(store.done).toBe(true);
+  });
+
+  it('cancels a pending pack manifest without starting a stale download', async () => {
+    setup(1);
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    let release!: (urls: string[]) => void;
+    const pending = new Promise<string[]>(resolve => { release = resolve; });
+    const pack = vi.fn((_signal: AbortSignal) => pending);
+    const running = startDownload(pack);
+    expect(startDownload(pack)).toBe(running);
+    await Promise.resolve();
+    await clearDownloaded();
+    release(['/late']);
+    await running;
+    expect(pack).toHaveBeenCalledOnce();
+    expect(pack.mock.calls[0][0].aborted).toBe(true);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(store.running || store.done).toBe(false);
+  });
+
+  it('reports a broken pack manifest instead of claiming completion', async () => {
+    setup(1);
+    await startDownload(async () => { throw Error('pack unavailable'); });
+    expect(store.error).toBe('pack unavailable');
+    expect(store.done).toBe(false);
   });
 
   it('drains outstanding writes before clearing without claiming completion',async()=>{

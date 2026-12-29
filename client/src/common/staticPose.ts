@@ -1,4 +1,6 @@
-import type { Skeleton } from '../libs/babylon/exports';
+import { Quaternion, type Skeleton } from '../libs/babylon/exports';
+
+const euler = Quaternion.Identity();
 
 // Babylon 7.51 copies every linked transform into its bone in prepare().
 // Even identical assignments mark the skeleton dirty and upload the palette.
@@ -7,12 +9,14 @@ function poseUnchanged(rig: Skeleton): boolean {
   // Fail open if Babylon changes its dirty flag in a future version.
   if (rig['_isDirty'] !== false || rig.needInitialSkinMatrix ||
       rig.onBeforeComputeObservable.hasObservers()) return false;
-  for (const bone of rig.bones) {
+  const bones = rig.bones;
+  for (let i = 0; i < bones.length; i++) {
+    const bone = bones[i];
     const node = bone.getTransformNode();
-    if (!node?.rotationQuaternion ||
-        !node.position.equals(bone.position) ||
-        !node.rotationQuaternion.equals(bone.rotationQuaternion) ||
-        !node.scaling.equals(bone.scaling)) return false;
+    if (!node || !node.position.equals(bone.position)) return false;
+    // Same yaw/pitch/roll conversion as Bone.setRotation, without allocating.
+    const rotation = node.rotationQuaternion ?? Quaternion.FromEulerVectorToRef(node.rotation, euler);
+    if (!rotation.equals(bone.rotationQuaternion) || !node.scaling.equals(bone.scaling)) return false;
   }
   return true;
 }
