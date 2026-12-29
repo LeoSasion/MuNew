@@ -1,4 +1,5 @@
 """Offline checks using a temporary Git checkout, with no downloads."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,17 @@ class InstallTests(unittest.TestCase):
         self.source.write_text('updated')
         self.files = {'main.ts': self.source}
         self.old = {'files': {'main.ts': prepare.digest(self.target)}}
+
+    def test_gear_requires_assets_and_remembers_opt_in(self):
+        with patch.object(prepare, 'pack_gear') as pack, patch.object(prepare, 'pack_art'), \
+                patch.object(prepare, 'pack_rig'):
+            prepare.install(self.files, self.old, False, shared_gear=True)
+            prepare.install(self.files, json.loads(self.state.read_text()), True)
+            pack.assert_not_called()
+            prepare.install(self.files, json.loads(self.state.read_text()), True, shared_gear=True)
+            pack.assert_called_once_with(self.work)
+            prepare.install(self.files, json.loads(self.state.read_text()), True)
+            self.assertEqual(pack.call_count, 2)
 
     def test_idempotent(self):
         prepare.install(self.files, self.old, False)

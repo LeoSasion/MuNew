@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from gear import pack_gear
 from rig import pack_rig
 from art import pack_art
 from models import pack_models
@@ -49,7 +50,7 @@ def overlay(directory):
     return files
 
 
-def prepare(source_only, shared_models=False, shared_terrain=False):
+def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False):
     WORK.mkdir(parents=True, exist_ok=True)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
@@ -83,10 +84,10 @@ def prepare(source_only, shared_models=False, shared_terrain=False):
             git("checkout", "--quiet", "--detach", REV)
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
-        install(overlay(Path(tmp)), old, assets, shared_models, shared_terrain)
+        install(overlay(Path(tmp)), old, assets, shared_models, shared_terrain, shared_gear)
 
 
-def install(files, old, assets, shared_models=False, shared_terrain=False):
+def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -108,6 +109,7 @@ def install(files, old, assets, shared_models=False, shared_terrain=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or digest(target) != hashes[name]:
             shutil.copyfile(p, target)
+    shared_gear = assets and (shared_gear or old.get("shared_gear", False))
     shared_terrain = assets and (shared_terrain or old.get("shared_terrain", False))
     shared_models = assets and (shared_models or old.get("shared_models", False))
     if assets:
@@ -117,8 +119,11 @@ def install(files, old, assets, shared_models=False, shared_terrain=False):
             pack_models(WORK)
         if shared_terrain:
             pack_terrain(WORK)
+        if shared_gear:
+            pack_gear(WORK)
     STATE.write_text(json.dumps({"assets": assets, "files": hashes,
-                                 "shared_models": shared_models, "shared_terrain": shared_terrain}), encoding="utf-8")
+                                 "shared_models": shared_models, "shared_terrain": shared_terrain,
+                                 "shared_gear": shared_gear}), encoding="utf-8")
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets})")
 
 
@@ -129,7 +134,9 @@ if __name__ == "__main__":
                         help="generate the experimental lossless map model cache")
     parser.add_argument("--shared-terrain", action="store_true",
                         help="generate the optional S6 terrain and grass cache")
+    parser.add_argument("--shared-gear", action="store_true",
+                        help="generate the optional lossless S6 armour set cache")
     args = parser.parse_args()
-    if args.source_only and (args.shared_models or args.shared_terrain):
+    if args.source_only and (args.shared_models or args.shared_terrain or args.shared_gear):
         parser.error("asset cache options require a full checkout")
-    prepare(args.source_only, args.shared_models, args.shared_terrain)
+    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear)

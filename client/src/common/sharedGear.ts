@@ -1,0 +1,172 @@
+import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
+
+const root = './munew-gear/';
+const player = './game-assets/Player/';
+const namePattern = /^((?:CW_|HDK_)?)(Helm|Armor|Pant|Glove|Boot)(Class|Male|ElfC?|Monk)([0-9]{2,3})\.glb$/;
+const slots = ['Helm', 'Armor', 'Pant', 'Glove', 'Boot'];
+const limit = 1024 * 1024;
+const params = new URLSearchParams(globalThis.location?.search);
+const enabled = params.get('sharedGear') === '1' && !params.has('nogz') &&
+  typeof DecompressionStream !== 'undefined' && !!globalThis.crypto?.subtle;
+
+type Entry = [key: string, size: number, packed: number, costs: number[]];
+type Catalog = { sets: Record<string, Entry>; bytes: number };
+type Part = number | [length: number, stride: number, unique: number];
+type Recipe = [length: number, hash: string, ids: number[]];
+type Requests = Map<string, number>;
+type Models = Map<string, Uint8Array>;
+const catalogs = new Map<string, Promise<Catalog>>();
+const batches = new Map<string, { names: Requests; result: Promise<Models | undefined> }>();
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error('Invalid gear cache');
+}
+
+function positive(value: number, max = limit) {
+  check(Number.isSafeInteger(value) && value > 0 && value <= max);
+}
+
+async function read(path: string) {
+  const response = await fetch(root + path, {
+    cache: path.endsWith('.json') ? 'no-cache' : 'default',
+    signal: AbortSignal.timeout(8000),
+  });
+  check(response.ok && response.body && !response.headers.get('content-type')?.includes('text/html'));
+  return response;
+}
+
+function catalog(family: string) {
+  let pending = catalogs.get(family);
+  if (!pending) {
+    pending = read(family + '.json').then(async response => {
+      const bytes = await readBounded(response, 64 * 1024);
+      return { sets: JSON.parse(new TextDecoder().decode(bytes)), bytes: bytes.length };
+    });
+    catalogs.set(family, pending);
+    pending.catch(() => catalogs.delete(family));
+  }
+  return pending;
+}
+
+// Invert gear.py's row dictionary and byte ranges without interpreting floats.
+function blocks(data: Uint8Array, offset: number, layout: Part[]) {
+  let remaining = limit;
+  check(Array.isArray(layout) && layout.length <= 256);
+  const result = layout.map(part => {
+    const length = typeof part === 'number' ? part : part[0];
+    positive(length, remaining);
+    remaining -= length;
+    const start = offset;
+    if (typeof part === 'number') {
+      offset += length;
+      check(offset <= data.length);
+      return data.subarray(start, offset);
+    }
+    check(Array.isArray(part) && part.length === 3);
+    const [, stride, unique] = part;
+    positive(stride, 64);
+    check(stride >= 24 && length % stride === 0);
+    const count = length / stride;
+    positive(unique, count);
+    const width = unique <= 256 ? 1 : 2;
+    const table = start + count * width;
+    offset = table + unique * stride;
+    check(offset <= data.length);
+    const out = new Uint8Array(length);
+    const cuts = [0, 12, 16, 24, stride];
+    for (let i = 0; i < count; i++) {
+      const at = start + i * width;
+      const id = data[at] + (width === 2 ? data[at + 1] * 256 : 0);
+      check(id < unique);
+      for (let j = 1; j < cuts.length; j++) {
+        const a = cuts[j - 1], n = cuts[j] - a;
+        const from = table + a * unique + id * n;
+        out.set(data.subarray(from, from + n), i * stride + a);
+      }
+    }
+    return out;
+  });
+  check(offset === data.length);
+  return result;
+}
+
+async function restore(data: Uint8Array, names: Requests) {
+  const start = 4 + new DataView(data.buffer, data.byteOffset, data.length).getUint32(0, true);
+  check(start <= data.length && start <= 64 * 1024);
+  const [layout, files]: [Part[], Record<string, Recipe>] =
+    JSON.parse(new TextDecoder().decode(data.subarray(4, start)));
+  check(Object.keys(files).length <= slots.length);
+  const parts = blocks(data, start, layout);
+  const models: Models = new Map();
+  let remaining = limit;
+  await Promise.all([...names.keys()].map(async name => {
+    const [size, hash, ids] = files[name];
+    positive(size, remaining);
+    remaining -= size;
+    check(Array.isArray(ids) && ids.length <= 128);
+    const out = new Uint8Array(size);
+    let cursor = 0;
+    for (const id of ids) {
+      check(Number.isInteger(id) && id >= 0 && id < parts.length);
+      out.set(parts[id], cursor);
+      cursor += parts[id].length;
+    }
+    check(cursor === size && await matchesSha256(out, hash));
+    models.set(name, out);
+  }));
+  return models;
+}
+
+async function load(family: string, number: string, names: Requests) {
+  // A single swap never fetches a catalog. Keep service-worker hits on
+  // the normal path and compare only the remaining requested slots.
+  if (names.size < 2) return;
+  if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
+    const options = { cacheName: 'mu-assets-v1' };
+    await Promise.all([...names.keys()].map(async name => {
+      if (await caches.match(player + name + '.gz', options) ||
+          await caches.match(player + name, options)) names.delete(name);
+    }));
+  }
+  if (names.size < 2) return;
+  const { sets, bytes } = await catalog(family);
+  if (!sets[number]) return;
+  const [key, size, packed, costs] = sets[number];
+  check(typeof key === 'string' && /^[0-9a-f]{32}$/.test(key));
+  positive(size);
+  positive(packed);
+  check(Array.isArray(costs) && costs.length === slots.length);
+  let separate = 0;
+  for (const slot of names.values()) {
+    positive(costs[slot]);
+    separate += costs[slot];
+  }
+  if (packed + bytes + 256 >= separate) return;
+  const bytesOnDisk = await decodeSized(await read(key + '.bin'), packed, false);
+  check((await sha256Hex(bytesOnDisk)).slice(0, 32) === key);
+  const data = await decodeSized(new Response(bytesOnDisk as BodyInit), size, true);
+  return restore(data, names);
+}
+
+// Group only simultaneous misses in the existing scene container cache.
+// Never wait for a future frame or keep decoded GLBs after dispatch.
+export function sharedGear(path: string) {
+  if (!enabled || !path.startsWith(player)) return;
+  const name = path.slice(player.length);
+  const match = namePattern.exec(name);
+  if (!match) return;
+  const [, prefix, slot, kind, number] = match;
+  const family = prefix + kind, id = family + number;
+  let batch = batches.get(id);
+  if (!batch) {
+    const names: Requests = new Map();
+    const result = Promise.resolve().then(() => {
+      batches.delete(id);
+      return load(family, number, names);
+    }).catch(() => undefined);
+    batch = { names, result };
+    batches.set(id, batch);
+  }
+  batch.names.set(name, slots.indexOf(slot));
+  return batch.result.then(models => models?.get(name)?.slice());
+}

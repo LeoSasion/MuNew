@@ -16,6 +16,7 @@ __pycache__/
 !.env.example
 *.log
 *.zip
+*.mu
 *.7z
 *.rar
 *.tar*

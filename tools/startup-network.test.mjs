@@ -95,3 +95,10 @@ test('counts compressed terrain and its indexes in the texture budget', async ()
   for (const file of ['World1.json', 'a.bin']) complete(context, request('/munew-terrain/' + file));
   assert.equal((await stop()()).byCategory.textures.encodedBodyBytes, 200);
 });
+
+test('counts equipment sets and their indexes in the model budget', async () => {
+  const context = new EventEmitter();
+  const stop = observeStartup(context);
+  for (const file of ['Class.json', 'a.bin']) complete(context, request('/munew-gear/' + file));
+  assert.equal((await stop()()).byCategory.models.encodedBodyBytes, 200);
+});

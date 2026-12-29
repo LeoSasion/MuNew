@@ -3,7 +3,7 @@ function category(request) {
   const path = new URL(request.url()).pathname.toLowerCase().replace(/\.(gz|br)$/, '');
   if (request.resourceType() === 'document') return 'document';
   if (/\/(munew-sprites|interface)\/|\/mini_map\.ozt$/.test(path)) return 'ui';
-  if (/\/munew-models\//.test(path) || /\.(glb|gltf|rig)$/.test(path)) return 'models';
+  if (/\/munew-(?:models|gear)\//.test(path) || /\.(glb|gltf|rig)$/.test(path)) return 'models';
   if (/\/munew-terrain\//.test(path) || /\.(ozj|ozt|jpg|jpeg|png|webp|ktx2|dds|tga|avif)$/.test(path)) return 'textures';
   if (/\.(js|mjs|ts|wasm|css)$/.test(path) || request.resourceType() === 'script') return 'code';
   if (/\.(ogg|mp3|wav|m4a)$/.test(path)) return 'audio';
