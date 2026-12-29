@@ -7230,7 +7230,7 @@ index 90e299ec..697f5147 100644
    return ground;
  }
 diff --git a/src/libs/mu/getTerrainData.ts b/src/libs/mu/getTerrainData.ts
-index 460281a2..c1254583 100644
+index 460281a2..32f8096e 100644
 --- a/src/libs/mu/getTerrainData.ts
 +++ b/src/libs/mu/getTerrainData.ts
 @@ -36,5 +36,4 @@ import {
@@ -7239,7 +7239,24 @@ index 460281a2..c1254583 100644
 -import { unpackTerrainLight } from './unpackTerrainLight';
  import {
    parseTerrainBulk,
-@@ -118,100 +117,62 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+@@ -95,4 +94,9 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+   // The five terrain files and the tiles go out together; a prefetch started
+   // on the gate trigger / warp request is the same promise (prefetchWorld.ts).
++  // One URL may supply several slots. Consume the prefetched promise once
++  // and keep the original slot order, including substitutions on Noria.
++  const names = terrainFilesFor(map);
++  const files = new Set(names);
++  const reads = new Map([...files].map(file => [file, consumeTerrainFile(file, files)] as const));
+   const [
+     terrainAttributeBytes,
+@@ -102,5 +106,5 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+     objsBuffer,
+     ...tileBytes
+-  ] = await Promise.all(terrainFilesFor(map).map(consumeTerrainFile));
++  ] = await Promise.all(names.map(name => reads.get(name)!));
+
+   // Height, attributes, tile mapping and the object list are pure typed-array
+@@ -118,100 +122,62 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
    const lightName = `World${worldNum}/TerrainLight.OZJ`;
 
 -  let terrainTextures: Texture[] = [];
@@ -7390,7 +7407,14 @@ index 460281a2..c1254583 100644
 +  throw [geometry, array, tiles, water, grass].find(r => r.status === 'rejected')!.reason;
  }
 
-@@ -248,5 +209,6 @@ function createTileTextures(
+@@ -228,5 +194,5 @@ function createTileArray(
+   return createTileTextureArray(
+     scene,
+-    tileBytes.map(bytes => bytes.slice(24))
++    tileBytes.map(bytes => bytes.subarray(24))
+   ).catch((error: unknown) => {
+     console.warn(
+@@ -248,5 +214,6 @@ function createTileTextures(
    // did decode on the GPU with nothing left holding it.
    return Promise.allSettled(
 -    textureNames.map((t, i) =>
@@ -7398,13 +7422,13 @@ index 460281a2..c1254583 100644
 +    textureNames.map(async (t, i) =>
        createOZJTexture(
          scene,
-@@ -272,4 +234,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
+@@ -272,4 +239,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
    prepared.tileArray?.texture.dispose();
    disposeTerrainWaterFrames(prepared.waterFrames);
 +  prepared.grassCards.ramp?.dispose();
  }
 
-@@ -303,14 +266,13 @@ export async function getTerrainData(
+@@ -303,14 +271,13 @@ export async function getTerrainData(
    updateTerrainHeightMap(scene, terrainHeight);
 
 -  const terrain = createGroundMesh('_world_' + worldNum, scene, ground);
@@ -7423,7 +7447,7 @@ index 460281a2..c1254583 100644
 -
    terrain.metadata = {
      terrain: true,
-@@ -492,5 +454,6 @@ export async function getTerrainData(
+@@ -492,5 +459,6 @@ export async function getTerrainData(
 
      if (groundChanged) {
 -      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions);
@@ -7431,7 +7455,7 @@ index 460281a2..c1254583 100644
 +      for (const block of terrain.subMeshes) block.refreshBoundingInfo(ground.positions);
        terrain.updateVerticesData(VertexBuffer.NormalKind, ground.normals);
      }
-@@ -635,12 +598,11 @@ const xd = xf - xi;
+@@ -635,12 +603,11 @@ const xd = xf - xi;
      if (lit) return lightScratch;
 
 -    const light = terrainLight[GetTerrainIndex(~~x, ~~y)];
@@ -7493,8 +7517,49 @@ index a9ca3fcd..990633c5 100644
 +  clearSpriteCache(path => path !== current && /^world\d+\/mini_map\.ozt$/.test(path));
  }
 
+diff --git a/src/libs/mu/prefetchWorld.ts b/src/libs/mu/prefetchWorld.ts
+index e2508f2e..ff64b9fa 100644
+--- a/src/libs/mu/prefetchWorld.ts
++++ b/src/libs/mu/prefetchWorld.ts
+@@ -1,2 +1,3 @@
++import { sharedTerrainImage } from './sharedTerrain';
+ import { ENUM_WORLD } from '../../common';
+ import { downloadDataBytesBuffer } from '../../common/utils';
+@@ -14,9 +15,10 @@ const pending = new Map<string, Promise<Uint8Array>>();
+
+ /** Fetch a `Data/` file through the shared cache (`World4/EncTerrain4.att`). */
+-export function fetchTerrainFile(url: string): Promise<Uint8Array> {
++export function fetchTerrainFile(url: string, files?: ReadonlySet<string>): Promise<Uint8Array> {
+   let p = pending.get(url);
+   if (!p) {
+-    p = downloadDataBytesBuffer(url);
+-    p.catch(() => pending.delete(url));
++    const shared = files && sharedTerrainImage(url, files);
++    p = shared ? shared.then(bytes => bytes ?? downloadDataBytesBuffer(url)) : downloadDataBytesBuffer(url);
++    p.catch(() => { if (pending.get(url) === p) pending.delete(url); });
+     pending.set(url, p);
+   }
+@@ -25,6 +27,6 @@ export function fetchTerrainFile(url: string): Promise<Uint8Array> {
+
+ /** Same as `fetchTerrainFile`, but the entry leaves the cache with the caller. */
+-export function consumeTerrainFile(url: string): Promise<Uint8Array> {
+-  const p = fetchTerrainFile(url);
++export function consumeTerrainFile(url: string, files?: ReadonlySet<string>): Promise<Uint8Array> {
++  const p = fetchTerrainFile(url, files);
+   pending.delete(url);
+   return p;
+@@ -47,6 +49,7 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
+
+ export function prefetchWorldTerrain(map: ENUM_WORLD): void {
+-  for (const file of terrainFilesFor(map)) {
+-    fetchTerrainFile(file).catch(() => {});
++  const files = new Set(terrainFilesFor(map));
++  for (const file of files) {
++    fetchTerrainFile(file, files).catch(() => {});
+   }
+ }
 diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
-index f541bcb8..fda47018 100644
+index f541bcb8..2cab5ac5 100644
 --- a/src/libs/mu/preloadSprites.ts
 +++ b/src/libs/mu/preloadSprites.ts
 @@ -1,4 +1,4 @@
@@ -7538,7 +7603,7 @@ index f541bcb8..fda47018 100644
 +    }
      const total = files.length;
      let done = 0;
-@@ -38,26 +59,66 @@ export function preloadPregameSprites(
+@@ -38,26 +59,83 @@ export function preloadPregameSprites(
 
  let worldPending: Promise<void> | null = null;
 -let worldKeys: ReadonlySet<string> = new Set();
@@ -7575,17 +7640,23 @@ index f541bcb8..fda47018 100644
 
 -  worldPending = loadVersionUi().then(async ({ preload }) => {
 -    const files = preload.worldSprites;
-+// The icons appear only after the master tables arrive. Start both reads
-+// together, including when a hotbar skill is the first consumer.
-+const masterIcons = ['new_Master_Icon.OZJ', 'new_Master_non_Icon.OZJ'];
-+let masterNeeded = false;
++// SkillIcon, the pet command window and BuffBar select a sheet per cell.
++// MuSpriteFrame loads that sheet on demand. Keep the always-visible hotbar
++// frames, including the two skill boxes, in the normal preload.
++const conditionalIcons = new Set([
++  'newui_skill.OZJ', 'newui_skill2.OZJ', 'newui_skill3.OZJ',
++  'newui_non_skill.OZJ', 'newui_non_skill2.OZJ', 'newui_non_skill3.OZJ',
++  'newui_command.OZJ', 'newui_non_command.OZJ',
++  'newui_statusicon.OZJ', 'newui_statusicon2.OZJ', 'newui_statusicon3.OZJ',
++]);
 
 -    worldKeys = new Set(
 -      files.map(file => `interface/${file}`.toLowerCase())
 -    );
-+function warm(file: string) {
-+  return loadInterfaceSprite(file).catch(err => console.error(`Could not preload ${file}:`, err));
-+}
++// The icons appear only after the master tables arrive. Start both reads
++// together, including when a hotbar skill is the first consumer.
++const masterIcons = ['new_Master_Icon.OZJ', 'new_Master_non_Icon.OZJ'];
++let masterNeeded = false;
 
 -    await Promise.all(
 -      files.map(file =>
@@ -7594,6 +7665,10 @@ index f541bcb8..fda47018 100644
 -        )
 -      )
 -    );
++function warm(file: string) {
++  return loadInterfaceSprite(file).catch(err => console.error(`Could not preload ${file}:`, err));
++}
++
 +export function preloadMasterIcons(): void {
 +  masterNeeded = true;
 +  // A hotbar request can precede loadVersionUi() resolving.
@@ -7604,14 +7679,21 @@ index f541bcb8..fda47018 100644
 +export function preloadWorldSprites(): Promise<void> {
 +  if (worldPending) return worldPending;
 +
++  // The HUD can mount and unmount before the version module resolves.
++  const season6 = gameVersion.id === 'season6';
++  if (season6) {
++    for (const file of conditionalIcons) worldKeys.add(`interface/${file}`.toLowerCase());
++  }
 +  const request = loadVersionUi().then(async ({ preload }) => {
 +    if (worldPending !== request) return;
 +    // Retain shared login/options sheets across logout and re-entry.
 +    const shared = new Set(preload.pregameSprites.map(file => file.toLowerCase()));
++    for (const file of shared) worldKeys.delete(`interface/${file}`);
 +    const files = preload.worldSprites.filter(file => !shared.has(file.toLowerCase()));
 +    // Include on-demand sprites in logout cleanup even if no window opens.
 +    for (const file of files) worldKeys.add(`interface/${file}`.toLowerCase());
 +    await Promise.all(files
++      .filter(file => !season6 || !conditionalIcons.has(file))
 +      .filter(file => !windowOnly.has(file) && (masterNeeded || !masterIcons.includes(file)))
 +      .map(warm));
    });
@@ -7621,7 +7703,7 @@ index f541bcb8..fda47018 100644
 +  return request;
  }
 
-@@ -69,4 +130,6 @@ export function preloadWorldSprites(): Promise<void> {
+@@ -69,4 +147,6 @@ export function preloadWorldSprites(): Promise<void> {
  export function clearWorldSprites(): void {
    clearSpriteCache(key => worldKeys.has(key));
 +  worldKeys.clear();
@@ -8250,6 +8332,56 @@ index 9a4c2c1f..62464901 100644
 +      mesh.dispose();
        blocks.clear();
        material.dispose();
+diff --git a/src/libs/mu/terrainGrassCards.ts b/src/libs/mu/terrainGrassCards.ts
+index c1261fa2..c69efe87 100644
+--- a/src/libs/mu/terrainGrassCards.ts
++++ b/src/libs/mu/terrainGrassCards.ts
+@@ -2,4 +2,5 @@ import { RawTexture, Texture, type Scene } from '../babylon/exports';
+ import { decodeTGA } from './tga';
+ import { fetchTerrainFile } from './prefetchWorld';
++import { getGrassRamp } from './sharedTerrain';
+
+ /**
+@@ -143,9 +144,5 @@ function rampRows(pixels: Uint8ClampedArray, width: number, height: number) {
+  * `FindTexture` null gives, reached the same way.
+  */
+-export async function loadGrassCards(
+-  scene: Scene,
+-  worldNum: number
+-): Promise<GrassCards> {
+-  const slots = new Set<number>();
++async function readCards(worldNum: number) {
+   const bytes = new Uint8Array(GRASS_CARD_SLOTS * RAMP_ROWS * 4);
+
+@@ -168,6 +165,4 @@ export async function loadGrassCards(
+       }
+
+-      slots.add(slot);
+-
+       for (let r = 0; r < RAMP_ROWS; r++) {
+         const i = (r * GRASS_CARD_SLOTS + slot) * 4;
+@@ -181,4 +176,21 @@ export async function loadGrassCards(
+   );
+
++  return bytes;
++}
++
++export async function loadGrassCards(
++  scene: Scene,
++  worldNum: number
++): Promise<GrassCards> {
++  const cached = await getGrassRamp(worldNum).catch(() => undefined);
++  if (cached?.length === 0) return NO_GRASS_CARDS;
++  const bytes = cached?.length === GRASS_CARD_SLOTS * RAMP_ROWS * 4
++    ? cached : await readCards(worldNum);
++
++  // A present card sets alpha to 255 on every row, even for black roots.
++  const slots = new Set<number>();
++  for (let slot = 0; slot < GRASS_CARD_SLOTS; slot++) {
++    if (bytes[slot * 4 + 3] === 255) slots.add(slot);
++  }
+   if (!slots.size) return NO_GRASS_CARDS;
+
 diff --git a/src/libs/mu/terrainLighting.test.ts b/src/libs/mu/terrainLighting.test.ts
 index 08b728a1..6a702dd1 100644
 --- a/src/libs/mu/terrainLighting.test.ts
@@ -8588,6 +8720,89 @@ index b0c7bbb8..8dfea458 100644
 +      pixels[dst + 3] = 255;
 
        src += bytesPerPixel;
+diff --git a/src/libs/mu/tileTextureArray.ts b/src/libs/mu/tileTextureArray.ts
+index 7af39b62..18570b26 100644
+--- a/src/libs/mu/tileTextureArray.ts
++++ b/src/libs/mu/tileTextureArray.ts
+@@ -35,4 +35,5 @@ import { packTilesOffThread } from './terrainParseClient';
+  * flip be a live `updateSamplingMode` call. The blit flip is one `update` of
+  * the array from the decoded tiles kept beside it, not a map reload.
++ * A uniform array needs neither the blit flip nor those decoded tiles.
+  *
+  * Per-layer filtering is safe on a `sampler2DArray`: layers are independent
+@@ -43,5 +44,5 @@ import { packTilesOffThread } from './terrainParseClient';
+ type LiveArray = {
+   texture: RawTexture2DArray;
+-  tiles: TilePixels[];
++  tiles: TilePixels[] | null;
+   size: number;
+   /** Whether the layers were packed with the bilinear upscale. */
+@@ -60,5 +61,5 @@ function syncTileFiltering(): void {
+     live.texture.anisotropicFilteringLevel = anisotropy;
+
+-    if (live.linear !== linear) {
++    if (live.tiles && live.linear !== linear) {
+       live.linear = linear;
+       live.texture.update(packLayers(live.tiles, live.size, linear));
+@@ -86,4 +87,29 @@ function uvScaleFor(size: number): number {
+ }
+
++// A missing tile can be filled by another slot's image. Keep both logical
++// layers (water and cutouts use their indices), but share the decode within
++// this load. Compare the JPEG views, not their potentially larger buffers.
++function decodeTiles(jpegs: readonly Uint8Array[]) {
++  const bySize = new Map<number, { bytes: Uint8Array; pixels: Promise<TilePixels> }[]>();
++  return Promise.all(jpegs.map(bytes => {
++    let bucket = bySize.get(bytes.length);
++    if (!bucket) {
++      bucket = [];
++      bySize.set(bytes.length, bucket);
++    }
++    const hit = bucket.find(entry => {
++      if (entry.bytes === bytes) return true;
++      for (let i = 0; i < bytes.length; i++) {
++        if (entry.bytes[i] !== bytes[i]) return false;
++      }
++      return true;
++    });
++    if (hit) return hit.pixels;
++    const pixels = decodeJpegPixels(bytes);
++    bucket.push({ bytes, pixels });
++    return pixels;
++  }));
++}
++
+ export async function createTileTextureArray(
+   scene: Scene,
+@@ -96,5 +122,5 @@ export async function createTileTextureArray(
+   if ((engine.webGLVersion ?? 2) < 2) return null;
+
+-  const tiles = await Promise.all(jpegs.map(jpeg => decodeJpegPixels(jpeg)));
++  const tiles = await decodeTiles(jpegs);
+
+   let size = 0;
+@@ -112,7 +138,11 @@ export async function createTileTextureArray(
+   const { sampling, anisotropy } = textureFiltering();
+   const linear = sampling !== Texture.NEAREST_NEAREST;
+-  // Resampled in the terrain worker: on the main thread this was 200-300 ms
+-  // of a map load, in the frames that already carry the rest of it.
+-  const data = await packTilesOffThread(tiles, size, linear);
++  // Native-size layers are a straight copy in both filtering modes. Pack
++  // them locally to avoid cloning the pixels to the worker and rebuilding
++  // an identical texture on a quality change. Keep resampling off-thread.
++  const nativeSize = tiles.every(t => t.width === size && t.height === size);
++  const data = nativeSize
++    ? packLayers(tiles, size, linear)
++    : await packTilesOffThread(tiles, size, linear);
+
+   const texture = new RawTexture2DArray(
+@@ -139,5 +169,5 @@ export async function createTileTextureArray(
+   // A map change disposes the old array; without this the map would pin it
+   // and the next quality flip would touch a dead texture.
+-  liveArrays.set(texture, { texture, tiles, size, linear });
++  liveArrays.set(texture, { texture, tiles: nativeSize ? null : tiles, size, linear });
+   texture.onDisposeObservable.add(() => liveArrays.delete(texture));
+
 diff --git a/src/libs/pathfinding.test.ts b/src/libs/pathfinding.test.ts
 index b30009f7..42f2142f 100644
 --- a/src/libs/pathfinding.test.ts

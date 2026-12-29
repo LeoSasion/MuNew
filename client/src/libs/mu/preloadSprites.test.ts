@@ -149,6 +149,56 @@ it('defers only window sheets, shares reads on first use and clears them with th
   for (const file of [...deferred, ...eager]) expect(sprites.peekInterfaceSprite(file)).toBeNull();
 });
 
+it('loads only requested S6 skill and buff sheets while keeping the bar frames ready', async () => {
+  const icons = [
+    'newui_skill.OZJ', 'newui_skill2.OZJ', 'newui_skill3.OZJ',
+    'newui_non_skill.OZJ', 'newui_non_skill2.OZJ', 'newui_non_skill3.OZJ',
+    'newui_command.OZJ', 'newui_non_command.OZJ',
+    'newui_statusicon.OZJ', 'newui_statusicon2.OZJ', 'newui_statusicon3.OZJ',
+  ];
+  const frames = ['newui_skillbox.OZJ', 'newui_skillbox2.OZJ'];
+  lists.worldSprites = [...icons, ...frames];
+  download.mockResolvedValue(jpegSheet());
+  const sprites = await import('./sprites');
+  const preload = await import('./preloadSprites');
+  await preload.preloadWorldSprites();
+  expect(download).toHaveBeenCalledTimes(2);
+  for (const file of frames) expect(sprites.peekInterfaceSprite(file)).not.toBeNull();
+  for (const file of icons) expect(sprites.peekInterfaceSprite(file)).toBeNull();
+  const icon = sprites.loadInterfaceSprite(icons[1]);
+  expect(sprites.loadInterfaceSprite(icons[1])).toBe(icon);
+  await icon;
+  expect(download).toHaveBeenCalledTimes(3);
+  expect(sprites.peekInterfaceSprite(icons[1])).not.toBeNull();
+  expect(sprites.peekInterfaceSprite('newui_non_skill2.OZJ')).toBeNull();
+  await Promise.all(icons.map(sprites.loadInterfaceSprite));
+  expect(download).toHaveBeenCalledTimes(icons.length + frames.length);
+  preload.clearWorldSprites();
+  for (const file of lists.worldSprites) expect(sprites.peekInterfaceSprite(file)).toBeNull();
+});
+
+it('drops early S6 buffs on logout and preserves other versions and pregame art', async () => {
+  const file = 'newui_statusicon.OZJ';
+  lists.worldSprites = [file];
+  download.mockResolvedValue(jpegSheet());
+  const sprites = await import('./sprites');
+  const preload = await import('./preloadSprites');
+  const world = preload.preloadWorldSprites();
+  const icon = sprites.loadInterfaceSprite(file);
+  preload.clearWorldSprites();
+  await Promise.all([world, icon]);
+  expect(sprites.peekInterfaceSprite(file)).toBeNull();
+  gameVersion.id = 'v097d';
+  await preload.preloadWorldSprites();
+  expect(sprites.peekInterfaceSprite(file)).not.toBeNull();
+  preload.clearWorldSprites();
+  gameVersion.id = 'season6';
+  lists.pregameSprites = [file.toUpperCase()];
+  await Promise.all([preload.preloadPregameSprites(), preload.preloadWorldSprites()]);
+  preload.clearWorldSprites();
+  expect(sprites.peekInterfaceSprite(file)).not.toBeNull();
+});
+
 it('drops hotbar icons if logout beats the version UI and leaves an empty 0.97d list alone', async () => {
   setup();
   download.mockResolvedValue(jpegSheet());

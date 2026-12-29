@@ -1,3 +1,5 @@
+import { decodeSized, matchesSha256 } from './sharedCache.ts';
+
 // Optional local S6 map cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
@@ -39,7 +41,7 @@ async function decodeCatalog(response: Response): Promise<Catalog> {
   if (!Number.isSafeInteger(size) || size < 1 || size > 1024 * 1024 || gzip.length > size)
     throw Error('Invalid model catalog size');
   const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
-  const json = await decode(new Response(data), size, true);
+  const json = await decodeSized(new Response(data), size, true);
   return JSON.parse(new TextDecoder().decode(json));
 }
 
@@ -60,26 +62,7 @@ export function warmModelCatalog(world: number) {
 // Bound both the cache and decompression. Stop at the declared size even
 // when a host replies with a valid but unrelated file.
 async function bytes(path: string, size: number, packed: boolean) {
-  return decode(await read(path), size, packed);
-}
-
-async function decode(response: Response, size: number, packed: boolean) {
-  const stream = packed ? response.body!.pipeThrough(new DecompressionStream('gzip')) : response.body!;
-  const reader = stream.getReader();
-  const out = new Uint8Array(size);
-  let offset = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value.length > size - offset) {
-      await reader.cancel();
-      throw Error('Oversized model cache entry');
-    }
-    out.set(value, offset);
-    offset += value.length;
-  }
-  if (offset !== size) throw Error('Truncated model cache entry');
-  return out;
+  return decodeSized(await read(path), size, packed);
 }
 
 function cached(key: string, size: number, bundle: boolean) {
@@ -141,8 +124,7 @@ async function restore([sha, body, size, parts]: Recipe) {
     end = at + n;
   }
   if (typeof body !== 'string') model.set(source.subarray(cursor, cursor + size - end), end);
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', model.buffer as ArrayBuffer));
-  if (Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') === sha) return model;
+  if (await matchesSha256(model, sha)) return model;
   if (typeof body !== 'string') bundles.delete(body[0]);
   for (const [, , key] of parts) if (typeof key === 'string') images.delete(key);
 }

@@ -16,6 +16,7 @@ function localURL(address) {
 if (!/^[012]$/.test(tier)) throw Error('Quality must be 0, 1 or 2');
 const current = localURL(origin), old = baseline && localURL(baseline);
 const sharedModels = process.env.MU_SHARED_MODELS === '1';
+const sharedTerrain = process.env.MU_SHARED_TERRAIN === '1';
 const out = dir + 'render-' + Date.now();
 mkdirSync(out);
 const records = [];
@@ -35,6 +36,8 @@ for (const [round, order] of orders.entries()) {
     url.search = '?renderer=' + wanted + (mode === 'compute' ? '&gpuBones=1&gpuBatch=1' : '');
     const useSharedModels = sharedModels && !mode.startsWith('old-');
     if (useSharedModels) url.searchParams.set('sharedModels', '1');
+    const useSharedTerrain = sharedTerrain && !mode.startsWith('old-');
+    if (useSharedTerrain) url.searchParams.set('sharedTerrain', '1');
     const browser = await chromium.launch({ channel: 'chrome', headless: false });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
@@ -105,7 +108,7 @@ for (const [round, order] of orders.entries()) {
         (mode !== 'compute' || (sample.poses?.dispatches > 0 && sample.grass?.dispatches > 0 &&
           !sample.poses.failed && !sample.grass.failed));
       const startup = await readStartup();
-      const row = { tier, round, mode, browser: browser.version(), valid, heroMs, sharedModels: useSharedModels, startup, ...summary, errors };
+      const row = { tier, round, mode, browser: browser.version(), valid, heroMs, sharedModels: useSharedModels, sharedTerrain: useSharedTerrain, startup, ...summary, errors };
       console.log(row, sweep?.fps);
       if (!valid) process.exitCode = 1;
       records.push({ ...row, frames, sweep });

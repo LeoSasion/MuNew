@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { registerHooks } from 'node:module';
+import { test } from 'node:test';
+import { gzipSync } from 'node:zlib';
+
+const hex = data => createHash('sha256').update(data).digest('hex');
+const key = 'a'.repeat(32);
+const tile = Buffer.alloc(22000, 7);
+tile.fill(9, 16384);
+const light = Buffer.alloc(90, 8);
+const raw = Buffer.concat([tile.slice(0, 16384), light, tile.slice(16384)]);
+const ramp = Buffer.alloc(768, 21);
+const path = 'World1/TileGrass01.OZJ', other = 'World1/TerrainLight.OZJ';
+const files = new Set([path, other]);
+const version = { id: 'season6', data: { assets: './game-assets/' } };
+globalThis.terrainVersion = version;
+registerHooks({ resolve(name, context, next) {
+  return name === '../../version'
+    ? { url: 'data:text/javascript,export const gameVersion=globalThis.terrainVersion', shortCircuit: true }
+    : next(name, context);
+} });
+
+async function setup(t, search = '?sharedTerrain=1') {
+  const index = {
+    files: {
+      'TileGrass01.OZJ': [key, raw.length, hex(tile), tile.length, 0, 16474, 2],
+      'TerrainLight.OZJ': [key, raw.length, hex(light), light.length, 16384, raw.length, 2],
+    },
+    grass: [ramp.toString('base64'), hex(ramp)],
+  };
+  const calls = [];
+  const responses = [];
+  globalThis.location = { search };
+  t.after(() => {
+    delete globalThis.location;
+    version.id = 'season6';
+    version.data.assets = './game-assets/';
+  });
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (responses.length) return responses.shift()();
+    if (url === './munew-terrain/' + key + '.bin') return new Response(gzipSync(raw));
+    if (/^\.\/munew-terrain\/World[12]\.json$/.test(url)) return new Response(JSON.stringify(index));
+    throw Error('unexpected path');
+  });
+  const mod = await import('../client/src/libs/mu/sharedTerrain.ts?' + encodeURIComponent(t.name));
+  return { ...mod, calls, index, responses };
+}
+
+test('shares concurrent packs, preserves bytes across maps and returns private copies', async t => {
+  const { sharedTerrainImage: load, getGrassRamp, calls } = await setup(t);
+  const [a, b, grass] = await Promise.all([load(path, files), load(other, files), getGrassRamp(1)]);
+  assert.ok(tile.equals(a) && light.equals(b) && ramp.equals(grass));
+  a.fill(0);
+  structuredClone(b.buffer, { transfer: [b.buffer] });
+  const next = [...files].map(name => name.replace('World1', 'World2'));
+  const again = await Promise.all(next.map(p => load(p, new Set(next))));
+  assert.ok(tile.equals(again[0]) && light.equals(again[1]));
+  assert.equal(calls.length, 3);
+  assert.equal(calls.filter(url => url.endsWith('.bin')).length, 1);
+});
+
+for (const search of ['', '?sharedTerrain=1&nogz']) {
+  test('no optional traffic for ' + (search || 'default'), async t => {
+    const { sharedTerrainImage: load, getGrassRamp, calls } = await setup(t, search);
+    assert.equal(load(path, files), undefined);
+    assert.equal(await getGrassRamp(1), undefined);
+    assert.deepEqual(calls, []);
+  });
+}
+
+test('does not intercept alternate versions, CDNs or non-JPEG inputs', async t => {
+  const { sharedTerrainImage: load, getGrassRamp, calls } = await setup(t);
+  for (const p of ['World1/TerrainHeight.OZB', '../' + path, 'World1/TileGrass01.OZT', path + '?v=1'])
+    assert.equal(load(p, files), undefined);
+  version.id = 'v097d';
+  assert.equal(load(path, files), undefined);
+  version.id = 'season6';
+  version.data.assets = 'https://example.org/';
+  assert.equal(load(path, files), undefined);
+  assert.equal(await getGrassRamp(1), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test('uses original pre-downloaded URLs and skips bundles with unused tiles', async t => {
+  const { sharedTerrainImage: load, calls } = await setup(t);
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async (url, opts) =>
+    opts.cacheName === 'mu-assets-v1' && url === './game-assets/' + path ? new Response() : undefined };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  assert.equal(await load(path, files), undefined);
+  assert.deepEqual(calls, []);
+  assert.equal(await load(other, new Set([other])), undefined);
+  assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+});
+
+for (const [label, idx, value] of [
+  ['traversal', 0, '../bad'], ['oversized', 1, 2 ** 22], ['bad digest', 2, '0'],
+  ['negative offset', 4, -1], ['overlap', 5, 5], ['truncated', 5, raw.length],
+]) {
+  test('rejects ' + label + ' before fetching a bundle', async t => {
+    const { sharedTerrainImage: load, index, calls } = await setup(t);
+    index.files['TileGrass01.OZJ'][idx] = value;
+    assert.equal(await load(path, files), undefined);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test('discards bad packs and retries without contaminating later warps', async t => {
+  const { sharedTerrainImage: load, getGrassRamp, responses } = await setup(t);
+  await getGrassRamp(1);
+  const bad = Buffer.from(raw);
+  bad[0] ^= 1;
+  responses.push(
+    () => new Response(gzipSync(bad)),
+    () => new Response(gzipSync(raw.slice(1))),
+    () => new Response(gzipSync(Buffer.alloc(raw.length + 1))),
+    () => new Response('missing', { headers: { 'content-type': 'text/html' } }),
+    () => new Response(null, { status: 404 }),
+    () => { throw Error('timeout'); },
+  );
+  for (let i = 0; i < 6; i++) assert.equal(await load(path, files), undefined);
+  assert.ok(tile.equals(await load(path, files)));
+});
+
+test('distinguishes a verified empty ramp from damaged or absent metadata', async t => {
+  const { getGrassRamp, index } = await setup(t);
+  index.grass = ['', hex('')];
+  assert.deepEqual(await getGrassRamp(1), new Uint8Array());
+  index.grass = [ramp.toString('base64'), hex('wrong')];
+  assert.equal(await getGrassRamp(2), undefined);
+  assert.equal(await getGrassRamp(3), undefined);
+});
+
+test('evicts private packs first when crossing the 8 MiB budget', async t => {
+  const { sharedTerrainImage: load, responses, calls } = await setup(t);
+  const bytes = Buffer.alloc(2 * 1024 * 1024, 11);
+  const compressed = gzipSync(bytes);
+  const digest = hex(bytes);
+  const read = n => {
+    const url = 'World' + n + '/TerrainLight.OZJ';
+    return load(url, new Set([url]));
+  };
+  for (let n = 1; n <= 5; n++) {
+    const id = n.toString().repeat(32);
+    const record = [id, bytes.length, digest, bytes.length, 0, 16384, n === 1 ? 4 : 1];
+    responses.push(() => Response.json({ files: { 'TerrainLight.OZJ': record } }),
+      () => new Response(compressed));
+    assert.ok(bytes.equals(await read(n)));
+  }
+  assert.ok(bytes.equals(await read(1)));
+  assert.equal(calls.length, 10);
+  responses.push(() => new Response(compressed));
+  assert.ok(bytes.equals(await read(2)));
+  assert.equal(calls.length, 11);
+});

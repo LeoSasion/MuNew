@@ -88,3 +88,10 @@ test('keeps model catalogs, shared images and model bodies in the model budget',
   for (const file of ['Object1.json', 'a.bin', 'b.img']) complete(context, request('/munew-models/' + file));
   assert.equal((await stop()()).byCategory.models.encodedBodyBytes, 300);
 });
+
+test('counts compressed terrain and its indexes in the texture budget', async () => {
+  const context = new EventEmitter();
+  const stop = observeStartup(context);
+  for (const file of ['World1.json', 'a.bin']) complete(context, request('/munew-terrain/' + file));
+  assert.equal((await stop()()).byCategory.textures.encodedBodyBytes, 200);
+});

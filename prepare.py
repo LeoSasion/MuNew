@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from rig import pack_rig
 from art import pack_art
 from models import pack_models
+from terrain import pack_terrain
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "client"
@@ -48,7 +49,7 @@ def overlay(directory):
     return files
 
 
-def prepare(source_only, shared_models=False):
+def prepare(source_only, shared_models=False, shared_terrain=False):
     WORK.mkdir(parents=True, exist_ok=True)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
@@ -82,10 +83,10 @@ def prepare(source_only, shared_models=False):
             git("checkout", "--quiet", "--detach", REV)
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
-        install(overlay(Path(tmp)), old, assets, shared_models)
+        install(overlay(Path(tmp)), old, assets, shared_models, shared_terrain)
 
 
-def install(files, old, assets, shared_models=False):
+def install(files, old, assets, shared_models=False, shared_terrain=False):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -107,22 +108,28 @@ def install(files, old, assets, shared_models=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or digest(target) != hashes[name]:
             shutil.copyfile(p, target)
+    shared_terrain = assets and (shared_terrain or old.get("shared_terrain", False))
     shared_models = assets and (shared_models or old.get("shared_models", False))
     if assets:
         pack_rig(WORK)
         pack_art(WORK)
         if shared_models:
             pack_models(WORK)
+        if shared_terrain:
+            pack_terrain(WORK)
     STATE.write_text(json.dumps({"assets": assets, "files": hashes,
-                                 "shared_models": shared_models}), encoding="utf-8")
+                                 "shared_models": shared_models, "shared_terrain": shared_terrain}), encoding="utf-8")
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--source-only", action="store_true", help="skip large client assets")
-    mode.add_argument("--shared-models", action="store_true",
-                      help="generate the experimental lossless map model cache")
+    parser.add_argument("--source-only", action="store_true", help="skip large client assets")
+    parser.add_argument("--shared-models", action="store_true",
+                        help="generate the experimental lossless map model cache")
+    parser.add_argument("--shared-terrain", action="store_true",
+                        help="generate the optional S6 terrain and grass cache")
     args = parser.parse_args()
-    prepare(args.source_only, args.shared_models)
+    if args.source_only and (args.shared_models or args.shared_terrain):
+        parser.error("asset cache options require a full checkout")
+    prepare(args.source_only, args.shared_models, args.shared_terrain)

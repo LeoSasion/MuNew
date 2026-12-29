@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import type { Scene } from '../babylon/exports';
 
 const io = vi.hoisted(() => ({
-  gpu: false, light: vi.fn(), tiles: vi.fn(), array: vi.fn(), ground: vi.fn(),
+  gpu: false, files: vi.fn(), consume: vi.fn(), light: vi.fn(), tiles: vi.fn(), array: vi.fn(), ground: vi.fn(),
   water: vi.fn(), grass: vi.fn(), onDispose: vi.fn(),
 }));
 vi.mock('../../common/devSeams', () => ({ devQuery: () => io.gpu ? 'gpu' : null }));
@@ -13,7 +13,7 @@ vi.mock('../../common/utils', () => ({
   createOZJTexture: io.tiles, readOJZBufferAsJPEGBuffer: io.light,
 }));
 vi.mock('./prefetchWorld', () => ({
-  terrainFilesFor: () => Array(7).fill(0), consumeTerrainFile: () => new Uint8Array(32),
+  terrainFilesFor: io.files, consumeTerrainFile: io.consume,
 }));
 vi.mock('./terrainParseClient', () => ({
   parseTerrainBulk: async () => ({}), parseTerrainLightOffThread: async () => new Float32Array(),
@@ -46,6 +46,8 @@ beforeEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
   io.gpu = false;
+  io.files.mockReturnValue(['att', 'height', 'map', 'light', 'obj', 'a', 'b']);
+  io.consume.mockImplementation(() => Promise.resolve(new Uint8Array(32)));
   io.array.mockResolvedValue({ texture: array });
   io.water.mockResolvedValue([frame]);
   io.grass.mockResolvedValue({ ramp });
@@ -111,4 +113,16 @@ it('frees both tiles if GPU light loading fails', async () => {
   io.light.mockRejectedValue(new Error('light'));
   await expect(prepareTerrain(scene, 0)).rejects.toThrow('light');
   for (const t of [tile, second]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('consumes repeated terrain URLs once but preserves all logical slots', async () => {
+  io.files.mockReturnValue(['att', 'height', 'map', 'light', 'obj', 'a', 'b', 'a']);
+  io.consume.mockImplementation(async (file: string) => new Uint8Array(32).fill(file.charCodeAt(0)));
+  const { prepareTerrain, disposePreparedTerrain } = await import('./getTerrainData');
+  const terrain = await prepareTerrain(scene, 0);
+  expect(io.consume).toHaveBeenCalledTimes(7);
+  const layers: Uint8Array[] = io.array.mock.calls[0][1];
+  expect(layers.map(bytes => bytes[0])).toEqual([97, 98, 97]);
+  expect(layers[0].buffer).toBe(layers[2].buffer);
+  disposePreparedTerrain(terrain);
 });
