@@ -1,11 +1,13 @@
 """Optional, lossless shared-image cache for local S6 map props."""
-from collections import Counter
+import base64
+from collections import Counter, defaultdict
 import gzip
 import hashlib
 import json
 from pathlib import Path
 import re
 import struct
+from typing import NamedTuple, Union
 
 from art import publish, read_index
 
@@ -13,6 +15,10 @@ from art import publish, read_index
 MIN_TEXTURE = 2048
 MAX_MODEL = 8 * 1024 * 1024
 MAX_IMAGES = 64
+MAX_BUNDLE = 256 * 1024
+MAX_EXTRA = 8 * 1024
+MAX_MEMBERS = 6
+TRIAL_LIMIT = MAX_EXTRA + 2048  # Allow some room for gzip to reuse shared headers.
 CHUNK = re.compile(r"[0-9a-f]{32}\.(?:bin|img)")
 
 
@@ -62,6 +68,132 @@ def images(raw):
     return result
 
 
+class Recipe(NamedTuple):
+    sha: str
+    body: Union[str, list]  # single key or [bundle key, compact offset, inflated size]
+    size: int
+    parts: list
+
+
+class Candidate(NamedTuple):
+    old: int
+    data: bytes
+    entry: Recipe
+    overhead: int
+
+
+def checked_model(path, sha):
+    raw = path.read_bytes()
+    if digest(raw) != sha:
+        raise ValueError(f'Model changed during preparation: {path}')
+    return raw
+
+
+def bundle(paths, candidates, uses, common):
+    """Pack just the gaps between images. The catalog retains original offsets."""
+    payload = bytearray()
+    offsets = {}
+    refs = Counter()
+    for path in paths:
+        _, data, entry, _ = candidates[path]
+        offsets[path] = len(payload)
+        body = gzip.decompress(data)
+        start = 0
+        for at, n, key in entry.parts:
+            payload += body[start:at]
+            start = at + n
+            refs[key] += 1
+        payload += body[start:]
+
+    # A texture needed by every member and nowhere else can travel once
+    # in the same response, without losing cross-map reuse or fetching extras.
+    body_size = len(payload)
+    local = {}
+    first = candidates[paths[0]].entry
+    raw = None
+    for at, n, key in first.parts:
+        if key in common and key not in local and refs[key] == uses[key]:
+            if raw is None:
+                raw = checked_model(paths[0], first.sha)
+            local[key] = len(payload)
+            payload += raw[at:at+n]
+
+    data = gzip.compress(payload, compresslevel=9, mtime=0)
+    body_cost = len(data) - (len(payload) - body_size)
+    if body_cost - min(len(candidates[p].data) for p in paths) > MAX_EXTRA:
+        return
+    name = digest(data)[:32]
+    entries = {}
+    delta = body_cost
+    for path in paths:
+        _, single, (sha, _, size, parts), overhead = candidates[path]
+        entry = Recipe(sha, [name, offsets[path], len(payload)], size,
+                       [(at, n, local.get(k, k)) for at, n, k in parts])
+        entries[path] = entry
+        delta += entry_cost(path, entry) - overhead - len(single)
+    if delta <= 0:
+        return name, data, entries
+
+
+def entry_cost(path, entry):
+    return len(json.dumps({path.name: entry}, separators=(',', ':')))
+
+
+def groups(candidates, uses):
+    """Try small groups within a map, starting with matching texture sets."""
+    keys = {}
+    related = defaultdict(set)
+    bodies = Counter(c.entry.body for c in candidates.values())
+    for path, (_, data, entry, _) in candidates.items():
+        # Already identical bodies share their content-addressed URL.
+        if len(data) > TRIAL_LIMIT or entry.size > MAX_BUNDLE or bodies[entry.body] > 1:
+            continue
+        keys[path] = {key for _, _, key in entry.parts}
+        for key in keys[path]:
+            related[path.parent, key].add(path)
+
+    used = set()
+    for path in sorted(keys, key=lambda p: (len(keys[p]), p)):
+        if path in used:
+            continue
+        neighbors = set().union(*(related[path.parent, k] for k in keys[path])) - used - {path}
+        batch = [path]
+        common = keys[path]
+        best = None
+        order = sorted(neighbors, key=lambda p: (keys[path] != keys[p], -len(keys[path] & keys[p]), p))
+        for other in order:
+            shared = common & keys[other]
+            trial = batch + [other]
+            if not shared or sum(candidates[p].entry.size for p in trial) > MAX_BUNDLE:
+                continue
+            sizes = [len(candidates[p].data) for p in trial]
+            # Cheap estimate before trying gzip. Allow 2 KiB for shared headers.
+            if sum(sizes) - min(sizes) > TRIAL_LIMIT:
+                continue
+            result = bundle(trial, candidates, uses, shared)
+            if result:
+                best, batch, common = result, trial, shared
+                if len(batch) == MAX_MEMBERS:
+                    break
+        if best:
+            used.update(batch)
+            yield best
+
+    for path, (_, data, entry, _) in candidates.items():
+        if path not in used:
+            yield entry.body, data, {path: entry}
+
+
+def encode_catalog(entries):
+    """Keep a single JSON URL on static hosts, including hosts without HTTP gzip."""
+    raw = json.dumps(entries, separators=(',', ':')).encode()
+    if not 1024 <= len(raw) <= 1024 * 1024:
+        return raw
+    data = base64.b64encode(gzip.compress(raw, compresslevel=9, mtime=0)).decode('ascii')
+    packed = json.dumps({'size': len(raw), 'gzip': data}, separators=(',', ':')).encode()
+    return min(raw, packed, key=len)
+
+
 def pack_models(client):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-models'
@@ -103,35 +235,31 @@ def pack_models(client):
             # Keep GLB offsets, padding and unknown attributes intact.
             data = gzip.compress(body, compresslevel=9, mtime=0)
             old = len(gzip.compress(raw, compresslevel=9, mtime=0))
-            entry = [digest(raw), digest(data)[:32], len(raw), shared]
-            overhead = len(json.dumps({path.name: entry}, separators=(',', ':')))
-            candidates[path] = (old, data, entry, overhead)
+            entry = Recipe(digest(raw), digest(data)[:32], len(raw), shared)
+            candidates[path] = Candidate(old, data, entry, entry_cost(path, entry))
 
     while candidates:
-        uses = Counter(key for _, _, entry, _ in candidates.values()
-                       for _, _, key in entry[3])
+        uses = Counter(key for c in candidates.values() for _, _, key in c.entry.parts)
         rejected = [path for path, (old, data, entry, overhead) in candidates.items()
-                    if len(data) + overhead + sum(n / uses[k] for _, n, k in entry[3]) >= old]
+                    if len(data) + overhead + sum(n / uses[k] for _, n, k in entry.parts) >= old]
         if not rejected:
             break
         for path in rejected:
             del candidates[path]
 
-    baseline = 0
+    baseline = sum(c.old for c in candidates.values())
     chunks = set()
-    for path, (old, data, entry, _) in candidates.items():
-        baseline += old
-        name = entry[1] + '.bin'
+    for key, data, entries in groups(candidates, uses):
+        name = key + '.bin'
         publish(dest / name, data)
         chunks.add(name)
-        raw = path.read_bytes()
-        if digest(raw) != entry[0]:
-            raise ValueError(f'Model changed during preparation: {path}')
-        for i, n, key in entry[3]:
-            if key + '.img' not in chunks:
-                publish(dest / (key + '.img'), raw[i:i+n])
-                chunks.add(key + '.img')
-        manifests[path.parent.name + '.json'][path.name] = entry
+        for path, entry in entries.items():
+            raw = checked_model(path, entry.sha)
+            for i, n, image in entry.parts:
+                if isinstance(image, str) and image + '.img' not in chunks:
+                    publish(dest / (image + '.img'), raw[i:i+n])
+                    chunks.add(image + '.img')
+            manifests[path.parent.name + '.json'][path.name] = entry
 
     # Retire only our own old files, after all new chunks and indexes are live.
     state = Path(client) / '.git/munew-models.json'
@@ -141,7 +269,7 @@ def pack_models(client):
             manifests.setdefault(index, {})
     total = sum((dest / name).stat().st_size for name in chunks)
     for index, entries in manifests.items():
-        data = json.dumps(entries, separators=(',', ':')).encode()
+        data = encode_catalog(entries)
         publish(dest / index, data)
         total += len(data)
     if state.parent.is_dir():

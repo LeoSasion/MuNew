@@ -100,3 +100,76 @@ test('rejects wrong bytes with the correct length, allows a retry', async t => {
   assert.equal(await sharedModel(path), undefined);
   assert.deepEqual(await sharedModel(path), raw);
 });
+
+function packedCatalog(entries) {
+  const data = Buffer.from(JSON.stringify(entries));
+  return JSON.stringify({ size: data.length, gzip: gzipSync(data).toString('base64') });
+}
+
+test('shares one bundle across concurrent reads, without aliasing decoded GLBs', async t => {
+  const leaf = Uint8Array.from({ length: 52 }, (_, i) => i + 7);
+  leaf.set(image, 29);
+  leaf.set(image, 39);
+  const leafSha = createHash('sha256').update(leaf).digest('hex');
+  const payload = Buffer.concat([
+    raw.slice(0, 30), raw.slice(34), leaf.slice(0, 29), leaf.slice(33, 39), leaf.slice(43), image,
+  ]);
+  const total = payload.length, tail = total - image.length;
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': packedCatalog({
+      'tree.glb': [sha, [body, 0, total], raw.length, [[30, 4, tail]]],
+      'leaf.glb': [leafSha, [body, 36, total], leaf.length, [[29, 4, tail], [39, 4, key]]],
+    }),
+    [body + '.bin']: gzipSync(payload),
+  });
+  const other = path.replace('tree', 'leaf');
+  const [a, b] = await Promise.all([sharedModel(path), sharedModel(other)]);
+  assert.deepEqual(a, raw);
+  assert.deepEqual(b, leaf);
+  a.fill(255);
+  structuredClone(b.buffer, { transfer: [b.buffer] });
+  assert.deepEqual(await sharedModel(path), raw);
+  assert.deepEqual(await sharedModel(other), leaf);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin', key + '.img']);
+});
+
+test('evicts damaged and truncated bundles before retrying', async t => {
+  const payload = Buffer.concat([raw.slice(0, 30), raw.slice(34), image]);
+  const damaged = Buffer.from(payload);
+  damaged[0] ^= 1;
+  const responses = [damaged, payload.slice(1), payload];
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'tree.glb': [sha, [body, 0, 40], 40, [[30, 4, 36]]] }),
+    [body + '.bin']: () => new Response(gzipSync(responses.shift())),
+  });
+  assert.equal(await sharedModel(path), undefined);
+  assert.equal(await sharedModel(path), undefined);
+  assert.deepEqual(await sharedModel(path), raw);
+  assert.equal(seen.filter(p => p.endsWith('.bin')).length, 3);
+  assert.equal(seen.some(p => p.endsWith('.img')), false);
+});
+
+for (const [label, descriptor, imageRef] of [
+  ['negative offset', [body, -1, 40], key],
+  ['truncated body', [body, 5, 40], key],
+  ['invalid key', ['../bad', 0, 40], key],
+  ['too much memory', [body, 0, 262145], key],
+  ['image before tail', [body, 0, 40], 35],
+  ['image past end', [body, 0, 40], 37],
+  ['inline image without bundle', body, 36],
+]) {
+  test('rejects invalid bundle metadata before fetching chunks: ' + label, async t => {
+    const entry = [sha, descriptor, 40, [[30, 4, imageRef]]];
+    const { sharedModel, seen } = await setup(t, { 'Object1.json': JSON.stringify({ 'tree.glb': entry }) });
+    assert.equal(await sharedModel(path), undefined);
+    assert.deepEqual(seen, ['Object1.json']);
+  });
+}
+
+test('refuses a compressed index that inflates past its declared size', async t => {
+  const index = JSON.parse(packedCatalog({ 'tree.glb': recipe, 'leaf.glb': recipe }));
+  index.size--;
+  const { sharedModel, seen } = await setup(t, { 'Object1.json': JSON.stringify(index) });
+  assert.equal(await sharedModel(path), undefined);
+  assert.deepEqual(seen, ['Object1.json']);
+});

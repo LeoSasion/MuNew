@@ -1,5 +1,5 @@
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..65a08a6d 100644
+index 585df385..8b4f3e06 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
 @@ -1,4 +1,6 @@
@@ -73,13 +73,15 @@ index 585df385..65a08a6d 100644
 +    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
        scene.render();
      }
-@@ -311,7 +309,14 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+@@ -311,7 +309,16 @@ EventBus.on('requestWarp', ({ map, pos }) => {
  });
 
 -preloadPregameSprites()
 -  .finally(() => Store.setSpritesLoading(false))
 -  .then(() => preloadWorldSprites());
-+void preloadPregameSprites().finally(() => Store.setSpritesLoading(false));
++void preloadPregameSprites(undefined, Store.isOffline).finally(() =>
++  Store.setSpritesLoading(false)
++);
 +reaction(
 +  () => Store.uiState,
 +  state => {
@@ -7492,10 +7494,51 @@ index a9ca3fcd..990633c5 100644
  }
 
 diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
-index f541bcb8..6540cd6a 100644
+index f541bcb8..fda47018 100644
 --- a/src/libs/mu/preloadSprites.ts
 +++ b/src/libs/mu/preloadSprites.ts
-@@ -38,26 +38,66 @@ export function preloadPregameSprites(
+@@ -1,4 +1,4 @@
+ import { clearSpriteCache, loadInterfaceSprite } from './sprites';
+-import { loadVersionUi } from '../../version';
++import { gameVersion, loadVersionUi } from '../../version';
+
+ /**
+@@ -15,11 +15,32 @@ import { loadVersionUi } from '../../version';
+ let pending: Promise<void> | null = null;
+
++// A direct offline boot goes straight to World. The normal picker can still
++// lead to any of these screens, so it keeps the full pregame list.
++const onlineOnly = new Set([
++  'cha_bt.OZT', // server groups and character creation
++  'server_b2_all.OZT',
++  'server_b2_loding.OZJ',
++  'server_deco_all.OZT',
++  'server_ex01.OZT',
++  'server_ex02.OZJ',
++  'server_ex03.OZT',
++  'login_back.OZT',
++  'login_me.OZT',
++  'cha_id.OZT',
++]);
++
+ export function preloadPregameSprites(
+-  onProgress?: (done: number, total: number) => void
++  onProgress?: (done: number, total: number) => void,
++  directOffline = false
+ ): Promise<void> {
+   if (pending) return pending;
+
+   pending = loadVersionUi().then(async ({ preload }) => {
+-    const files = preload.pregameSprites;
++    let files = preload.pregameSprites;
++    if (directOffline && gameVersion.id === 'season6') {
++      // The world pass skips every pregame name, so keep any shared sheets.
++      const world = new Set(preload.worldSprites.map(file => file.toLowerCase()));
++      files = files.filter(file => !onlineOnly.has(file) || world.has(file.toLowerCase()));
++    }
+     const total = files.length;
+     let done = 0;
+@@ -38,26 +59,66 @@ export function preloadPregameSprites(
 
  let worldPending: Promise<void> | null = null;
 -let worldKeys: ReadonlySet<string> = new Set();
@@ -7578,7 +7621,7 @@ index f541bcb8..6540cd6a 100644
 +  return request;
  }
 
-@@ -69,4 +109,6 @@ export function preloadWorldSprites(): Promise<void> {
+@@ -69,4 +130,6 @@ export function preloadWorldSprites(): Promise<void> {
  export function clearWorldSprites(): void {
    clearSpriteCache(key => worldKeys.has(key));
 +  worldKeys.clear();

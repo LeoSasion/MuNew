@@ -1,4 +1,6 @@
 """Verify the optional model cache with synthetic GLBs only."""
+import base64
+from collections import Counter
 import gzip
 import json
 from pathlib import Path
@@ -66,6 +68,69 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(restored, path.read_bytes())
             before += len(gzip.compress(restored, compresslevel=9))
         self.assertLess(sum(p.stat().st_size for p in self.dest.iterdir()), before)
+
+    def test_bundles_close_models_and_keeps_cross_map_reuse(self):
+        third = self.first.with_name('leaf.glb')
+        self.first.write_bytes(glb(noise(0), noise(4), label='branch'))
+        third.write_bytes(glb(noise(4), noise(0), label='leaf'))
+        models.pack_models(self.client)
+        self.assertEqual(len(list(self.dest.glob('*.bin'))), 2)
+        self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
+        self.assertIsInstance(self.entry(self.second)[1], str)
+        for path in [self.first, third]:
+            sha, (name, cursor, total), size, parts = self.entry(path)
+            payload = gzip.decompress((self.dest / (name + '.bin')).read_bytes())
+            self.assertEqual(len(payload), total)
+            self.assertLessEqual(total, models.MAX_BUNDLE)
+            self.assertEqual(sum(isinstance(k, int) for _, _, k in parts), 1)
+            restored = bytearray()
+            for at, n, k in parts:
+                gap = at - len(restored)
+                restored += payload[cursor:cursor+gap]
+                cursor += gap
+                restored += (payload[k:k+n] if isinstance(k, int)
+                             else (self.dest / (k + '.img')).read_bytes())
+            restored += payload[cursor:cursor+size-len(restored)]
+            self.assertEqual(restored, path.read_bytes())
+            self.assertEqual(models.digest(restored), sha)
+        # Rebuild after removing a member. The old bundle must be retired.
+        third.unlink()
+        models.pack_models(self.client)
+        self.assertFalse((self.dest / (name + '.bin')).exists())
+        self.assertIsInstance(self.entry(self.first)[1], str)
+
+    def test_respects_bundle_size_and_cold_read_limits(self):
+        third = self.first.with_name('leaf.glb')
+        for path in [self.first, third]:
+            path.write_bytes(glb(noise(7), label=path.name))
+        with patch.object(models, 'MAX_BUNDLE', len(self.first.read_bytes()) + 1):
+            models.pack_models(self.client)
+            self.assertIsInstance(self.entry(third)[1], str)
+        with patch.object(models, 'MAX_EXTRA', 0):
+            models.pack_models(self.client)
+            self.assertIsInstance(self.entry(third)[1], str)
+        models.pack_models(self.client)
+        self.assertIsInstance(self.entry(third)[1], list)
+        self.assertFalse(list(self.dest.glob('*.img')))
+
+    def test_catalog_size_and_member_cap(self):
+        self.second.unlink()
+        for i in range(14):
+            self.first.with_name(f'prop{i}.glb').write_bytes(glb(noise(7), label=str(i)))
+        models.pack_models(self.client)
+        encoded = (self.dest / 'Object1.json').read_bytes()
+        index = json.loads(encoded)
+        decoded = gzip.decompress(base64.b64decode(index['gzip']))
+        self.assertLess(len(encoded), len(decoded))
+        self.assertEqual(len(decoded), index['size'])
+        groups = Counter()
+        for _, body, _, _ in json.loads(decoded).values():
+            if isinstance(body, list):
+                groups[body[0]] += 1
+        self.assertGreater(len(groups), 1)
+        self.assertLessEqual(max(groups.values()), models.MAX_MEMBERS)
+        models.pack_models(self.client)
+        self.assertEqual(encoded, (self.dest / 'Object1.json').read_bytes())
 
     def test_filters_bad_chunks_and_small_images(self):
         raw = self.first.read_bytes()

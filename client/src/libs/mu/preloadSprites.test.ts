@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const download = vi.hoisted(() => vi.fn());
+const gameVersion = vi.hoisted(() => ({ id: 'season6' }));
 const lists = vi.hoisted(() => ({ pregameSprites: [] as string[], worldSprites: [] as string[] }));
 vi.mock('./dataFolder', () => ({
   DATA_FOLDER: './Data/',
@@ -8,10 +9,12 @@ vi.mock('./dataFolder', () => ({
   downloadDataFile: download,
 }));
 vi.mock('../../version', () => ({
+  gameVersion,
   loadVersionUi: async () => ({ preload: lists }),
 }));
 
 beforeEach(() => {
+  gameVersion.id = 'season6';
   lists.pregameSprites = ['shared.OZT'];
   lists.worldSprites = ['Shared.OZT', 'bar.OZT', 'new_Master_Icon.OZJ', 'new_Master_non_Icon.OZJ'];
 });
@@ -44,6 +47,51 @@ function jpegSheet() {
   jpeg.set([255, 216, 255, 192, 0, 8, 8, 0, 1, 0, 1], 24);
   return jpeg;
 }
+
+it.each([
+  { id: 'season6', directOffline: true, skip: true },
+  { id: 'season6', directOffline: false, skip: false },
+  { id: 'v097d', directOffline: true, skip: false },
+])('filters only direct offline S6 preloads ($id, offline=$directOffline)', async ({ id, directOffline, skip }) => {
+  gameVersion.id = id;
+  const online = [
+    'cha_bt.OZT', 'server_b2_all.OZT', 'server_b2_loding.OZJ', 'server_deco_all.OZT',
+    'server_ex01.OZT', 'server_ex02.OZJ', 'server_ex03.OZT',
+    'login_back.OZT', 'login_me.OZT', 'cha_id.OZT',
+  ];
+  const kept = [
+    'LSBg01.OZJ', 'Progress.OZJ', 'Cursor.ozt', 'message_ok_b_all.OZT',
+    'op2_ch.OZT', 'delete_secret_number.OZT', 'Quest_bt_L.OZT',
+  ];
+  lists.pregameSprites = [...online, ...kept];
+  lists.worldSprites = ['Quest_bt_L.OZT'];
+  const decode = setup(lists.pregameSprites);
+  download.mockResolvedValue(jpegSheet());
+  const sprites = await import('./sprites');
+  const preload = await import('./preloadSprites');
+  const progress = vi.fn();
+  await Promise.all([preload.preloadPregameSprites(progress, directOffline), preload.preloadWorldSprites()]);
+  const total = skip ? kept.length : lists.pregameSprites.length;
+  expect(progress).toHaveBeenLastCalledWith(total, total);
+  // OZJ passes through the raw downloader, OZT uses the packed catalog.
+  const raw = skip ? 2 : 4;
+  expect(decode).toHaveBeenCalledTimes(total - raw);
+  expect(download).toHaveBeenCalledTimes(raw);
+  for (const file of kept) expect(sprites.peekInterfaceSprite(file)).not.toBeNull();
+  for (const file of online) expect(sprites.peekInterfaceSprite(file) === null).toBe(skip);
+  await sprites.loadInterfaceSprite('login_back.OZT');
+  expect(decode).toHaveBeenCalledTimes(total - raw + Number(skip));
+});
+
+it('keeps a pregame sheet if a world layout also starts using it', async () => {
+  lists.pregameSprites = ['cha_id.OZT'];
+  lists.worldSprites = ['CHA_ID.OZT'];
+  const decode = setup(lists.pregameSprites);
+  const preload = await import('./preloadSprites');
+  await preload.preloadPregameSprites(undefined, true);
+  await preload.preloadWorldSprites();
+  expect(decode).toHaveBeenCalledTimes(1);
+});
 
 it('decodes shared sheets once, keeps them on logout and warms master icons only on demand', async () => {
   const decode = setup();
