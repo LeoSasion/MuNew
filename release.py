@@ -10,6 +10,8 @@ import zipfile
 import zlib
 
 FORMAT = 'munew-release-1'
+DELTA = 'munew-delta-1'
+BLOCK = 128 * 1024
 MAX_INDEX = 64 * 1024 * 1024
 MAX_TREE = 16 * 1024 * 1024 * 1024
 WRAPPERS = {'.ozj': 24, '.ozt': 4}
@@ -49,7 +51,16 @@ def stream(source, size, output=None, exact=True):
     return sha.hexdigest()
 
 
-def inventory(root):
+def read_blocks(src, size):
+    for offset in range(0, size, BLOCK):
+        length = min(size - offset, BLOCK)
+        part = src.read(length)
+        check(len(part) == length, 'Truncated file')
+        yield offset, part
+    check(not src.read(1), 'Unexpected trailing data')
+
+
+def inventory(root, blocks=None):
     files, dirs = {}, []
     total = 0
 
@@ -66,7 +77,15 @@ def inventory(root):
                 total += info.st_size
                 check(total <= MAX_TREE, 'Tree exceeds release limit')
                 with path.open('rb') as src:
-                    files[name] = info.st_size, stream(src, info.st_size)
+                    if blocks is None:
+                        files[name] = info.st_size, stream(src, info.st_size)
+                    else:
+                        sha = hashlib.sha256()
+                        for offset, part in read_blocks(src, info.st_size):
+                            sha.update(part)
+                            key = hashlib.sha256(part).hexdigest()
+                            blocks.setdefault(key, (path, offset, len(part)))
+                        files[name] = info.st_size, sha.hexdigest()
 
     visit(root)
     return files, dirs
@@ -110,13 +129,74 @@ def recipes(root, files):
                 refs.setdefault(image, [name, prefix])
 
 
-def pack(root, archive):
+def fingerprint(files, dirs):
+    data = json.dumps([sorted(dirs), sorted(files.items())], separators=(',', ':')).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def baseline(base, destination):
+    root = location(base)
+    check(root.is_dir(), 'Expected a base directory')
+    check(root.resolve() not in destination.resolve().parents, 'Place output outside the base tree')
+    blocks = {}
+    files, dirs = inventory(root, blocks)
+    return files, dirs, blocks
+
+
+def split_rows(root, rows, blocks):
+    # An inline block is represented by null. Other blocks reference content
+    # in the verified baseline, including renamed or deleted files.
+    for row in rows:
+        if len(row) != 3:
+            continue
+        name, size, sha = row
+        if size <= BLOCK:
+            if sha in blocks:
+                row.append([sha])
+            continue
+        keys = []
+        with (root / name).open('rb') as src:
+            for _, part in read_blocks(src, size):
+                key = hashlib.sha256(part).hexdigest()
+                keys.append(key if key in blocks else None)
+        if any(keys):
+            row.append(keys)
+
+
+def write_row(root, row, payload):
+    name, size, expected = row[:3]
+    if len(row) == 5:
+        return  # Rebuilt from another target file.
+    with (root / name).open('rb') as src:
+        if len(row) == 3:
+            actual = stream(src, size, payload)
+        else:
+            sha = hashlib.sha256()
+            for offset, part in read_blocks(src, size):
+                sha.update(part)
+                if row[3][offset // BLOCK] is None:
+                    payload.write(part)
+            actual = sha.hexdigest()
+        check(actual == expected, f'Source changed: {name}')
+
+
+def pack(root, archive, base=None):
     root, archive = location(root), location(archive)
     check(root.is_dir(), 'Expected a directory')
     check(root.resolve() not in archive.resolve().parents, 'Place archive outside the source tree')
     files, dirs = inventory(root)
-    rows = list(recipes(root, files))
-    index = json.dumps([FORMAT, dirs, rows], separators=(',', ':')).encode()
+    if base is None:
+        rows = list(recipes(root, files))
+        manifest = [FORMAT, dirs, rows]
+    else:
+        old, old_dirs, blocks = baseline(base, archive)
+        changed = {k: v for k, v in files.items() if v != old.get(k)}
+        rows = list(recipes(root, changed))
+        split_rows(root, rows, blocks)
+        manifest = [DELTA, fingerprint(old, old_dirs), fingerprint(files, dirs),
+                    sorted(set(old_dirs) - set(dirs)), sorted(set(dirs) - set(old_dirs)),
+                    sorted(old.keys() - files.keys()), rows]
+    index = json.dumps(manifest, separators=(',', ':')).encode()
     check(len(index) <= MAX_INDEX, 'Release index too large')
     handle = archive.open('xb')
     try:
@@ -126,19 +206,60 @@ def pack(root, archive):
             # A single data stream avoids tens of thousands of ZIP headers.
             with bundle.open('data', 'w', force_zip64=True) as payload:
                 for row in rows:
-                    if len(row) == 3:
-                        name, size, sha = row
-                        with (root / name).open('rb') as src:
-                            check(stream(src, size, payload) == sha, f'Source changed: {name}')
+                    write_row(root, row, payload)
     except BaseException:
         archive.unlink()
         raise
-    total = sum(row[1] for row in rows)
-    reused = sum(len(row) == 5 for row in rows)
-    print(f'Packed {len(rows)} files ({reused} reused), {total} -> {archive.stat().st_size} bytes')
+    total = sum(size for size, _ in files.values())
+    reused = len(files) - len(rows) + sum(len(row) == 5 for row in rows)
+    print(f'Packed {len(files)} files ({reused} reused), {total} -> {archive.stat().st_size} bytes')
 
 
-def unpack(archive, target):
+def restore_blocks(payload, dst, size, keys, blocks):
+    check(isinstance(keys, list) and len(keys) == (size + BLOCK - 1) // BLOCK, 'Invalid block count')
+    sha = hashlib.sha256()
+    for i, key in enumerate(keys):
+        length = min(size - i * BLOCK, BLOCK)
+        if key is None:
+            part = payload.read(length)
+        else:
+            check(isinstance(key, str) and key in blocks, 'Unknown block')
+            path, offset, n = blocks[key]
+            check(n == length, 'Invalid block length')
+            with path.open('rb') as src:
+                src.seek(offset)
+                part = src.read(n)
+            check(hashlib.sha256(part).hexdigest() == key, 'Base block changed')
+        check(len(part) == length, 'Truncated block')
+        sha.update(part)
+        dst.write(part)
+    return sha.hexdigest()
+
+
+def delta_plan(manifest, base, target):
+    check(len(manifest) == 7 and manifest[0] == DELTA, 'Expected a delta archive with --base')
+    _, before, after, removed_dirs, added_dirs, removed, rows = manifest
+    check(all(isinstance(x, list) for x in (removed_dirs, added_dirs, removed, rows)), 'Invalid delta')
+    old, old_dirs, blocks = baseline(base, target)
+    check(fingerprint(old, old_dirs) == before, 'Wrong base directory')
+    for names in (removed_dirs, added_dirs, removed):
+        for name in names:
+            safe(name)
+        check(len(names) == len(set(names)), 'Duplicate delta path')
+    check(set(removed_dirs) <= set(old_dirs) and not set(added_dirs).intersection(old_dirs)
+          and set(removed) <= old.keys(), 'Invalid removal or directory')
+    dirs = sorted((set(old_dirs) - set(removed_dirs)) | set(added_dirs))
+    changed = set(removed)
+    for row in rows:
+        check(isinstance(row, list) and len(row) in (3, 4, 5), 'Invalid delta record')
+        name = safe(row[0])
+        check(name not in changed, 'Duplicate delta file')
+        changed.add(name)
+    kept = {k: v for k, v in old.items() if k not in changed}
+    return dirs, rows, kept, blocks, after
+
+
+def unpack(archive, target, base=None):
     archive, target = location(archive), location(target)
     check(archive.is_file(), 'Expected a regular archive')
     with zipfile.ZipFile(archive) as bundle:
@@ -146,24 +267,37 @@ def unpack(archive, target):
               not any(stat.S_ISLNK(i.external_attr >> 16) for i in bundle.infolist()), 'Unexpected ZIP layout')
         check(bundle.getinfo('index.json').file_size <= MAX_INDEX, 'Release index too large')
         manifest = json.loads(bundle.read('index.json'))
-        check(isinstance(manifest, list) and len(manifest) == 3 and manifest[0] == FORMAT,
-              'Unknown release format')
-        _, dirs, rows = manifest
-        check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid release index')
+        check(isinstance(manifest, list), 'Invalid release index')
+        if base is None:
+            check(len(manifest) == 3 and manifest[0] == FORMAT,
+                  'Expected full release, supply --base for a delta')
+            _, dirs, rows = manifest
+            check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid release index')
+            kept, blocks, after = {}, None, None
+        else:
+            dirs, rows, kept, blocks, after = delta_plan(manifest, base, target)
         target.mkdir(mode=0o700)  # An existing destination is never touched.
         try:
             for name in dirs:
                 (target / safe(name)).mkdir()
-            total, restored = 0, set()
+            total, restored = 0, {}
+            for name, (size, sha) in kept.items():
+                with (Path(base) / name).open('rb') as src, (target / name).open('xb') as dst:
+                    check(stream(src, size, dst) == sha, f'Base changed: {name}')
+                restored[name] = size, sha
+                total += size
             with bundle.open('data') as payload:
                 for row in rows:
-                    check(isinstance(row, list) and len(row) in (3, 5), 'Invalid file record')
+                    check(isinstance(row, list) and len(row) in (3, 4, 5), 'Invalid file record')
                     name, size, sha = row[:3]
                     check(type(size) is int and 0 <= size <= MAX_TREE - total, 'Invalid file size')
                     total += size
                     with (target / safe(name)).open('xb') as dst:
                         if len(row) == 3:
                             actual = stream(payload, size, dst, exact=False)
+                        elif len(row) == 4:
+                            check(blocks is not None, 'Block reference in full release')
+                            actual = restore_blocks(payload, dst, size, row[3], blocks)
                         else:
                             prior, op = row[3:]
                             check(safe(prior) in restored and type(op) is int and op in (-1, 0, 4, 24),
@@ -173,12 +307,14 @@ def unpack(archive, target):
                                     check(len(src.read(op)) == op, 'Missing image header')
                                 actual = stream(src, size, dst)
                     check(actual == sha, f'Checksum mismatch: {name}')
-                    restored.add(name)
+                    restored[name] = size, sha
                 check(not payload.read(1), 'Unused release data')
+            if base is not None:
+                check(fingerprint(restored, dirs) == after, 'Wrong target tree')
         except BaseException:
             shutil.rmtree(target)
             raise
-    print(f'Restored {len(rows)} verified files, {total} bytes')
+    print(f'Restored {len(restored)} verified files, {total} bytes')
 
 
 if __name__ == '__main__':
@@ -187,10 +323,11 @@ if __name__ == '__main__':
     for function, source, destination in [(pack, 'dist', 'archive'), (unpack, 'archive', 'new-dir')]:
         command = modes.add_parser(function.__name__)
         command.set_defaults(run=function)
+        command.add_argument('--base', metavar='old-dir', help='create or apply a block delta using this tree')
         command.add_argument('source', metavar=source)
         command.add_argument('target', metavar=destination)
     args = parser.parse_args()
     try:
-        args.run(args.source, args.target)
+        args.run(args.source, args.target, args.base)
     except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error) as error:
         parser.error(str(error))

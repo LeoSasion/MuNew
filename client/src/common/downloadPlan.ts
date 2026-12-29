@@ -10,6 +10,7 @@ export type AssetGroup = {
   bytes: number;
   transfer: number;
   dirs: [string, DownloadRow[]][];
+  updates?: [digest: string, size: number];
   iconList?: [digest: string, size: number];
 };
 export type Variant = [url: string, bytes: number, catalog?: number | null, hash?: string];
@@ -49,7 +50,7 @@ function usable(url: string, prefs: Preferences) {
   return false;
 }
 
-type Original = { url: string; gzip: boolean };
+type Original = { url: string; gzip: boolean; compressed?: boolean };
 export type Job = {
   url: string;
   bytes: number;
@@ -64,11 +65,12 @@ export type Job = {
 export function downloadPlan(
   index: AssetsIndex, groups: AssetGroup[], prefs: Preferences,
   legacyCompressed: (url: string) => boolean,
-  { extras = [], extraBytes = 0, estimate = false }: {
-    extras?: string[]; extraBytes?: number; estimate?: boolean;
+  { extras = [], extraBytes = 0, estimate = false, indexUrl = './assets-index.json' }: {
+    extras?: string[]; extraBytes?: number; estimate?: boolean; indexUrl?: string;
   } = {}
 ) {
   const jobs = new Map<string, Job>();
+  const updates = new Map<string, { slot: string; groups: AssetGroup[] }>();
   const catalogs = new Map<string, Variant>();
   const costs = new Map<string, number>();
   const table = index.variants ?? [];
@@ -86,11 +88,25 @@ export function downloadPlan(
 
   for (const group of groups) {
     const members = new Map<string, number>();
+    let updateBytes = 0;
+    if (group.updates) {
+      const [key, size] = group.updates;
+      const path = indexUrl.slice(0, indexUrl.lastIndexOf('/') + 1) + 'updates-' + key + '.bin';
+      const batch = updates.get(path);
+      if (batch) batch.groups.push(group);
+      else {
+        // Keep one verified local index per version and group across releases.
+        const slot = indexUrl + '?mu-updates=' + encodeURIComponent(group.id);
+        updates.set(path, { slot, groups: [group] });
+        total += size;
+      }
+      updateBytes = size;
+    }
     if (group.kind === 'icons' && group.iconList) {
       const size = group.iconList[1];
       if (!group.dirs.length) {
         if (!estimate) throw Error('Item icon index is missing');
-        costs.set(group.id, group.transfer + size);
+        costs.set(group.id, group.transfer + size + updateBytes);
         total += group.transfer + size;
         continue;
       }
@@ -125,10 +141,10 @@ export function downloadPlan(
         if (variant && path === variant[0]) job.hash = variant[3];
         job.groups.add(group.id);
         if (catalog) job.catalogs.add(catalog);
-        job.originals.set(url, { url, gzip });
+        job.originals.set(url, { url, gzip, compressed: !!packed || (!!group.updates && legacyCompressed(url)) });
       }
     }
-    costs.set(group.id, [...members.values()].reduce((a, b) => a + b, group.iconList?.[1] ?? 0));
+    costs.set(group.id, [...members.values()].reduce((a, b) => a + b, (group.iconList?.[1] ?? 0) + updateBytes));
   }
   // Pack manifests only quote a total size. Apportion that weight once
   // across distinct URLs so progress includes the selected pack.
@@ -146,5 +162,5 @@ export function downloadPlan(
     added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % added.length); });
     total += extraBytes;
   }
-  return { jobs, catalogs, total, costs, listBytes };
+  return { jobs, catalogs, updates, total, costs, listBytes };
 }

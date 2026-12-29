@@ -1,55 +1,81 @@
-// Read the actual build locally. Count the index and payload bodies once
-// on a cold run, then check that a repeat can use only the warmed assets.
+// Run the real planner and warmer against local builds. With --from, keep
+// the old responses until the new downloader actually replaces them.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
 import { warmDownloads } from '../client/src/common/warmDownloads.ts';
 
-const root = new URL('../runtime/client/dist/', import.meta.url);
-const read = name => {
-  const path = new URL(name, root);
-  assert.ok(path.href.startsWith(root.href), 'Path outside dist');
-  return readFileSync(path);
-};
-const raw = read('assets-index.json');
-const index = JSON.parse(raw);
-assert.ok(index.variants, 'Rebuild the client before running this check');
-const [language = 'Chi', ...maps] = process.argv.slice(2);
-const selected = new Set(['core']);
-const ids = new Set(index.groups.map(group => group.id));
-if (language !== 'Eng') {
-  assert.ok(ids.has('language:' + language), 'Expected a language folder, e.g. Chi or Eng');
-  selected.add('language:' + language);
-}
-for (const name of maps) {
-  if (name === '--all-maps') {
-    for (const group of index.groups) if (group.kind === 'map') selected.add(group.id);
-  } else {
-    const id = 'map:' + name.replace(/^World/, '');
-    assert.ok(ids.has(id), 'Expected World1 World2 ... or --all-maps');
-    selected.add(id);
-  }
+const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    dist: { type: 'string', default: fileURLToPath(new URL('../runtime/client/dist/', import.meta.url)) },
+    from: { type: 'string' }, monsters: { type: 'boolean' }, 'all-maps': { type: 'boolean' },
+    'no-range': { type: 'boolean' }, v097d: { type: 'boolean' },
+  },
+});
+
+function build(directory) {
+  const root = pathToFileURL(resolve(directory) + sep);
+  const read = name => {
+    const path = new URL(name, root);
+    assert.ok(path.href.startsWith(root.href), 'Path outside dist');
+    return readFileSync(path);
+  };
+  const raw = read(values.v097d ? 'assets-index-v097d.json' : 'assets-index.json');
+  const index = JSON.parse(raw);
+  assert.ok(index.variants, 'Rebuild the client before running this check');
+  return { index, read, indexBytes: raw.length };
 }
 
-const groups = index.groups.filter(g => selected.has(g.id));
-for (const shared of [false, true]) {
+const current = build(values.dist);
+const before = values.from && build(values.from);
+const selected = new Set(['core']);
+if (language !== 'Eng') selected.add('language:' + language);
+if (values.monsters) selected.add('monsters');
+for (const name of maps) selected.add('map:' + name.replace(/^World/, ''));
+for (const id of selected) {
+  if (id !== 'core') assert.ok(current.index.groups.some(g => g.id === id), 'Unknown group: ' + id);
+}
+if (before) assert.ok(current.index.groups.every(g => g.updates), 'Rebuild the new version with update indexes');
+
+async function run({ index, read, indexBytes }, shared, stored, cold) {
+  const groups = index.groups.filter(g => selected.has(g.id) || (values['all-maps'] && g.kind === 'map'));
+  assert.ok(groups.length, 'Empty test selection');
   const prefs = preferences(index.sidecars, true, true);
   prefs.gear = prefs.terrain = shared;
-  const plan = downloadPlan(index, groups, prefs, () => false);
-  const stored = new Set();
-  let requests = 0, bytes = 0;
-  globalThis.fetch = async path => {
+  const indexUrl = values.v097d ? './assets-index-v097d.json' : './assets-index.json';
+  const plan = downloadPlan(index, groups, prefs, () => false, { indexUrl });
+  const lookup = new Map([...plan.updates].map(([path, { slot }]) => [slot, path]));
+  let requests = 0, bytes = 0, rangeBytes = 0, ranges = 0, revisionBytes = 0;
+  globalThis.fetch = async (path, options) => {
     const data = read(path);
     requests++;
+    const range = options.headers?.Range;
+    if (range && !values['no-range']) {
+      const [a, b] = range.slice(6).split('-').map(Number);
+      assert.ok(a >= 0 && b >= a && b < data.length);
+      const part = data.subarray(a, b + 1);
+      rangeBytes += part.length;
+      bytes += part.length;
+      ranges++;
+      return new Response(part, { status: 206,
+        headers: { 'Content-Range': `bytes ${a}-${b}/${data.length}` } });
+    }
+    if (plan.updates.has(path)) revisionBytes += data.length;
     bytes += data.length;
     return new Response(data);
   };
+  // A cached path points to the build that actually supplied its bytes.
   const cache = {
-    match: async path => stored.has(path) ? new Response(read(path)) : undefined,
+    match: async path => stored.has(path) ? new Response(stored.get(path)()) : undefined,
     delete: async path => stored.delete(path),
     put: async (path, response) => {
-      assert.ok(read(path).equals(Buffer.from(await response.arrayBuffer())));
-      stored.add(path);
+      const source = lookup.get(path) ?? path;
+      assert.ok(read(source).equals(Buffer.from(await response.arrayBuffer())));
+      stored.set(path, () => read(source));
     },
   };
   const warm = async () => {
@@ -57,10 +83,23 @@ for (const shared of [false, true]) {
     assert.deepEqual([...failed], []);
   };
   await warm();
-  assert.equal(bytes, plan.total, 'Check for stale, missing or corrupt assets');
+  if (cold) assert.equal(bytes, plan.total, 'Check for stale, missing or corrupt assets');
+  for (const path of [...plan.jobs.keys(), ...plan.catalogs.keys(), ...lookup.keys()]) {
+    assert.ok(stored.get(path)?.().equals(read(lookup.get(path) ?? path)), 'Stale or missing: ' + path);
+  }
   const first = requests;
   await warm();
   assert.equal(requests, first, 'Repeated network reads');
-  console.log({ shared, groups: groups.length, requests: first + 1, bytes: bytes + raw.length,
-    indexBytes: raw.length, repeatPayloadRequests: requests - first });
+  return { shared, groups: groups.length, requests: first + 1, bytes: bytes + indexBytes,
+    indexBytes, revisionBytes, ranges, rangeBytes, repeatPayloadRequests: requests - first };
+}
+
+for (const shared of [false, true]) {
+  const cold = await run(current, shared, new Map(), true);
+  if (!before) console.log(cold);
+  else {
+    const saved = new Map();
+    await run(before, shared, saved, true);
+    console.log({ cold, update: await run(current, shared, saved, false) });
+  }
 }

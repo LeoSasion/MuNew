@@ -1,4 +1,5 @@
 import type { AssetGroup, downloadPlan } from './downloadPlan.ts';
+import { discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
 import { decodeSized, sha256Hex } from './sharedCache.ts';
 
 export async function expandIcons(
@@ -61,6 +62,21 @@ export async function warmDownloads(
     await Promise.all(Array.from({ length: concurrency }, run));
   }
 
+  // Fetch and authenticate the selected indexes before any payloads. Drain
+  // concurrent cache writes even when another index fails or we are cancelled.
+  const revisions: Revisions = new Map();
+  let indexError: unknown;
+  await workers(plan.updates.entries(), async ([url, { slot, groups }]) => {
+    if (indexError) return;
+    try {
+      await readUpdates(url, slot, groups, revisions, cache, signal);
+      if (!signal.aborted) credit(groups[0].updates![1]);
+    } catch (error) {
+      indexError = error;
+    }
+  });
+  if (indexError && !signal.aborted) throw indexError;
+
   async function store(url: string, size?: number, expected?: string): Promise<boolean> {
     if (signal.aborted) return false;
     const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear)\/([a-f0-9]+)\./.exec(url)?.[1];
@@ -81,6 +97,8 @@ export async function warmDownloads(
       }
     }
     try {
+      const rev = revisions.get(url);
+      if (rev) return await updateAsset(url, rev, cache, signal);
       const hit = await cache.match(url);
       if (hit && await valid(hit)) return true;
       if (signal.aborted) return false;
@@ -101,12 +119,26 @@ export async function warmDownloads(
 
   await workers(plan.jobs.values(), async job => {
     let ok = ![...job.catalogs].some(url => missing.has(url)) && await store(job.url, job.bytes, job.hash);
-    if (!ok) {
+    const kept = new Set<string>();
+    if (ok) kept.add(job.url);
+    else {
       ok = true;
       for (const { url, gzip } of job.originals.values()) {
         if (signal.aborted) return;
-        if (gzip && job.url !== url + '.gz' && await store(url + '.gz')) continue;
-        if (job.url === url || !await store(url)) ok = false;
+        if (gzip && job.url !== url + '.gz' && await store(url + '.gz')) kept.add(url + '.gz');
+        else if (job.url !== url && await store(url)) kept.add(url);
+        else ok = false;
+      }
+    }
+    if (ok && revisions.size) {
+      try {
+        for (const { url, compressed } of job.originals.values()) {
+          if (!revisions.has(url) || signal.aborted) continue;
+          if (!kept.has(url)) await discardStale(url, revisions, cache, signal);
+          if (compressed && !kept.has(url + '.gz')) await discardStale(url + '.gz', revisions, cache, signal);
+        }
+      } catch {
+        ok = false;
       }
     }
     if (signal.aborted) return;

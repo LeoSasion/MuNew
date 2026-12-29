@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { AssetGroup, Variant } from '../src/common/downloadPlan';
+import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
 
 export const languages = new Map(Object.entries({
   Bul: 'Български', Chi: '中文', Fre: 'Français', Ger: 'Deutsch', Ita: 'Italiano',
@@ -96,4 +97,32 @@ export function detachIcons(out: string, icons: AssetGroup) {
   if (!existsSync(file) || readFileSync(file, 'utf8') !== rows) writeFileSync(file, rows);
   icons.iconList = [key, Buffer.byteLength(rows)];
   icons.dirs = [];
+}
+
+// The picker only needs the size and name of a group's revision list. Keep
+// the binary data separate so e.g. 8,000 icon hashes cost nothing until used.
+export function attachUpdates(root: string, out: string, group: AssetGroup) {
+  const parts: Buffer[] = [];
+  function record(path: string, size: number) {
+    const bytes = readFileSync(join(root, path));
+    if (bytes.length !== size) throw Error('Size changed while indexing ' + path);
+    const count = blockCount(size);
+    for (let i = 0; i < count; i++) {
+      const part = count === 1 ? bytes : bytes.subarray(i * BLOCK, (i + 1) * BLOCK);
+      parts.push(createHash('sha256').update(part).digest().subarray(0, DIGEST));
+    }
+  }
+  for (const [dir, rows] of group.dirs) {
+    for (const [name, raw, gz] of rows) {
+      record(dir + name, raw);
+      if (gz) record(dir + name + '.gz', gz);
+    }
+  }
+  if (!parts.length) return;
+  const bytes = Buffer.concat(parts);
+  if (bytes.length > MAX_UPDATES) throw Error('Update index too large: ' + group.id);
+  const key = createHash('sha256').update(bytes).digest('hex');
+  const file = join(dirname(out), 'updates-' + key + '.bin');
+  if (!existsSync(file) || !readFileSync(file).equals(bytes)) writeFileSync(file, bytes);
+  group.updates = [key, bytes.length];
 }

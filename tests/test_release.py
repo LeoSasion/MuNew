@@ -115,3 +115,128 @@ class ReleaseTests(unittest.TestCase):
                 release.pack(self.dist, self.archive)
         self.assertFalse(self.archive.exists())
         self.assertEqual((self.dist / 'asset').read_bytes(), b'keep')
+
+
+class DeltaTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.base, self.dist = self.root / 'old', self.root / 'dist'
+        self.base.mkdir()
+        self.dist.mkdir()
+        self.out = self.root / 'result'
+        self.delta = self.root / 'delta.mu'
+        self.data = random.Random(101).randbytes(8 * release.BLOCK + 17)
+        (self.base / 'tile').write_bytes(self.data)
+        (self.base / 'same').write_bytes(b'keep')
+        (self.dist / 'same').write_bytes(b'keep')
+        (self.dist / 'tile').write_bytes(self.data[:7] + b'edit' + self.data[11:])
+
+    def roundtrip(self):
+        original = snapshot(self.base)
+        release.pack(self.dist, self.delta, self.base)
+        release.unpack(self.delta, self.out, self.base)
+        self.assertEqual(snapshot(self.dist), snapshot(self.out))
+        self.assertEqual(snapshot(self.base), original)
+        with zipfile.ZipFile(self.delta) as bundle:
+            return json.loads(bundle.read('index.json')), bundle.read('data')
+
+    def test_sparse_change_transmits_one_block_and_no_unchanged_rows(self):
+        manifest, payload = self.roundtrip()
+        self.assertEqual(manifest[0], release.DELTA)
+        self.assertEqual(len(manifest[-1]), 1)
+        self.assertEqual(manifest[-1][0][0], 'tile')
+        self.assertEqual(payload, (self.dist / 'tile').read_bytes()[:release.BLOCK])
+        self.assertLess(self.delta.stat().st_size, release.BLOCK + 2048)
+        (self.out / 'same').write_bytes(b'new')
+        self.assertEqual((self.base / 'same').read_bytes(), b'keep')
+
+    def test_moves_deletions_empty_paths_file_directory_swap_and_reordered_blocks(self):
+        (self.base / 'deleted').write_bytes(b'delete')
+        (self.base / 'empty').mkdir()
+        (self.dist / 'empty').write_bytes(b'')
+        (self.dist / 'tile').unlink()
+        (self.dist / 'tile' / 'folder').mkdir(parents=True)
+        b = release.BLOCK
+        (self.dist / 'tile' / '文件').write_bytes(self.data[b:3*b] + self.data[:b])
+        (self.dist / 'moved').write_bytes(self.data)
+        _, payload = self.roundtrip()
+        self.assertEqual(payload, b'')
+
+    def test_changed_gzip_pair_and_alias_still_share_a_single_payload(self):
+        raw = random.Random(21).randbytes(1234)
+        for folder, contents in [(self.base, b'old'), (self.dist, raw)]:
+            (folder / 'a').write_bytes(contents)
+            (folder / 'a.gz').write_bytes(gzip.compress(contents, mtime=0))
+            (folder / 'b').write_bytes(contents)
+        (self.dist / 'tile').write_bytes(self.data)
+        _, payload = self.roundtrip()
+        self.assertEqual(payload, (self.dist / 'a.gz').read_bytes())
+
+    def test_identical_tree_has_no_data(self):
+        (self.dist / 'tile').write_bytes(self.data)
+        manifest, payload = self.roundtrip()
+        self.assertEqual(manifest[-4:], [[], [], [], []])
+        self.assertFalse(payload)
+
+    def test_wrong_base_missing_base_and_existing_output(self):
+        release.pack(self.dist, self.delta, self.base)
+        with self.assertRaises(ValueError):
+            release.unpack(self.delta, self.out)
+        with self.assertRaises(ValueError):
+            release.unpack(self.delta, self.out, self.dist)
+        with self.assertRaises(ValueError):
+            release.unpack(self.delta, self.base / 'new', self.base)
+        self.assertFalse(self.out.exists())
+        self.out.mkdir()
+        with self.assertRaises(FileExistsError):
+            release.unpack(self.delta, self.out, self.base)
+        self.assertTrue(self.out.exists())
+
+    def test_rejects_redirected_base_and_output_inside_inputs(self):
+        with self.assertRaises(ValueError):
+            release.pack(self.dist, self.base / 'patch.mu', self.base)
+        with self.assertRaises(ValueError):
+            release.pack(self.dist, self.dist / 'patch.mu', self.base)
+        (self.base / 'link').symlink_to(self.dist, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            release.pack(self.dist, self.delta, self.base)
+        self.assertFalse(self.delta.exists())
+
+    def test_tampered_index_bad_references_and_broken_data_roll_back(self):
+        release.pack(self.dist, self.delta, self.base)
+        before = snapshot(self.base)
+        with zipfile.ZipFile(self.delta) as bundle:
+            saved, body = bundle.read('index.json'), bundle.read('data')
+        for mode in ['result', 'block', 'count', 'size', 'file', 'dir', 'duplicate', 'data', 'extra']:
+            with self.subTest(mode=mode):
+                manifest = json.loads(saved)
+                row = manifest[-1][0]
+                data = body
+                if mode == 'result':
+                    manifest[2] = None
+                elif mode == 'block':
+                    row[3][1] = '../fake'
+                elif mode == 'count':
+                    row[3].pop()
+                elif mode == 'size':
+                    row[3][1] = row[3][-1]
+                elif mode == 'file':
+                    row[0] = '../escape'
+                elif mode == 'dir':
+                    manifest[4].append('../escape')
+                elif mode == 'duplicate':
+                    manifest[-1].append(row)
+                elif mode == 'data':
+                    data = body[:-1]
+                else:
+                    data += b'!'
+                with zipfile.ZipFile(self.delta, 'w') as bundle:
+                    bundle.writestr('index.json', json.dumps(manifest))
+                    bundle.writestr('data', data)
+                with self.assertRaises(ValueError):
+                    release.unpack(self.delta, self.out, self.base)
+                self.assertFalse(self.out.exists())
+                self.assertFalse((self.root / 'escape').exists())
+                self.assertEqual(snapshot(self.base), before)

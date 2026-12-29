@@ -224,7 +224,7 @@ index dd326d9c..14511e97 100644
    it('never lets Core be unticked', async () => {
      const { assetDownload } = await import('./assetDownload');
 diff --git a/src/common/assetDownload.ts b/src/common/assetDownload.ts
-index 3611725c..d670d66b 100644
+index 3611725c..02bb1f25 100644
 --- a/src/common/assetDownload.ts
 +++ b/src/common/assetDownload.ts
 @@ -1,12 +1,15 @@
@@ -279,7 +279,7 @@ index 3611725c..d670d66b 100644
 +  return assets.replace(/game-assets.*/, '') + 'assets-index' + suffix + '.json';
  }
 
-@@ -72,10 +56,7 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
+@@ -72,10 +56,9 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
  }
 
 -/**
@@ -290,10 +290,12 @@ index 3611725c..d670d66b 100644
 -  return sidecars && isCompressedAsset(url) ? url + COMPRESSED_SUFFIX : url;
 +function plan(index: AssetsIndex, groups: AssetGroup[], gzip: boolean, extras?: string[], extraBytes = 0) {
 +  const prefs = preferences(gzip, gameVersion.data.assets === './game-assets/', resolveDataUrl('') === './Data/');
-+  return downloadPlan(index, groups, prefs, url => isCompressedAsset(url), { extras, extraBytes, estimate: !extras });
++  return downloadPlan(index, groups, prefs, url => isCompressedAsset(url), {
++    extras, extraBytes, estimate: !extras, indexUrl: indexUrl(),
++  });
  }
 
-@@ -84,9 +65,8 @@ class AssetDownloadStore {
+@@ -84,9 +67,8 @@ class AssetDownloadStore {
    /** Group ids the player has ticked. */
    chosen: Set<string> = new Set(load());
 -  /** Pack id to download with them, or '' for none. */
@@ -304,7 +306,7 @@ index 3611725c..d670d66b 100644
 +  /** Planned bytes completed, including already cached files. */
    received = 0;
    /** Denominator for this run. */
-@@ -98,28 +78,39 @@ class AssetDownloadStore {
+@@ -98,28 +80,39 @@ class AssetDownloadStore {
 
    constructor() {
 -    makeAutoObservable(this);
@@ -352,7 +354,7 @@ index 3611725c..d670d66b 100644
 +      resetProgress();
      });
      save(this.chosen);
-@@ -131,5 +122,6 @@ export const assetDownload = new AssetDownloadStore();
+@@ -131,5 +124,6 @@ export const assetDownload = new AssetDownloadStore();
  function load(): string[] {
    try {
 -    return JSON.parse(localStorage.getItem(CHOSEN_KEY) ?? '[]');
@@ -360,20 +362,25 @@ index 3611725c..d670d66b 100644
 +    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
    } catch {
      return [];
-@@ -151,5 +143,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+@@ -151,8 +145,9 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
    indexPending ??= (async () => {
      try {
 -      const res = await fetch(indexUrl());
 +      const res = await fetch(indexUrl(), { cache: 'no-cache' });
        if (!res.ok) throw new Error(`HTTP ${res.status}`);
        const parsed = (await res.json()) as AssetsIndex;
-@@ -162,4 +154,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
-       // build). No index means no download screen, which is the right
-       // outcome rather than an error in the player's face.
-+      indexPending = null;
+       runInAction(() => {
++        if (assetDownload.index?.built !== parsed.built) assetDownload.cached.clear();
+         assetDownload.index = parsed;
+       });
+@@ -164,5 +159,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
        return null;
      }
-@@ -193,27 +186,18 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
+-  })();
++  })().finally(() => { indexPending = null; });
+   return indexPending;
+ }
+@@ -193,27 +188,18 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
  }
 
 -function ask<T>(worker: ServiceWorker, message: unknown): Promise<T | null> {
@@ -414,10 +421,11 @@ index 3611725c..d670d66b 100644
 +  }).catch(reportError).finally(() => { clearing = undefined; });
  }
 
-@@ -230,107 +214,77 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
+@@ -230,107 +216,85 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
  // ------------------------------------------------------------ downloading
 
 -let cancelled = false;
++let lastAttempt: AssetsIndex | undefined;
 +let active: Promise<void> | undefined;
 +let controller: AbortController | undefined;
 +
@@ -549,8 +557,15 @@ index 3611725c..d670d66b 100644
 +  const cancelled = new Promise<undefined>(resolve => {
 +    signal.addEventListener('abort', () => resolve(undefined), { once: true });
 +  });
-+  const index = assetDownload.index ?? await Promise.race([loadAssetsIndex(), cancelled]);
-+  if (!index || signal.aborted) return;
++  // Revalidate on a second run within the same open picker. The first run
++  // uses the index just fetched by the panel, and legacy catalogs still work.
++  let index = assetDownload.index;
++  if (!index || (index === lastAttempt && index.groups.some(g => g.updates))) {
++    index = await Promise.race([loadAssetsIndex(), cancelled]) ?? null;
++    if (signal.aborted) return;
++    if (!index) throw Error('Unable to refresh the asset index');
++  }
++  lastAttempt = index;
 +  const extras = typeof extraUrls === 'function'
 +    ? await Promise.race([extraUrls(signal), cancelled])
 +    : extraUrls;
@@ -11383,17 +11398,21 @@ index 610b3973..728213ce 100644
    }
  }
 diff --git a/tools/assetsIndex.ts b/tools/assetsIndex.ts
-index dd69033d..861846d6 100644
+index dd69033d..4c2a16ed 100644
 --- a/tools/assetsIndex.ts
 +++ b/tools/assetsIndex.ts
-@@ -18,4 +18,6 @@ import { existsSync, readdirSync, statSync, writeFileSync } from 'fs';
+@@ -15,7 +15,10 @@
+ // rule here would rot.
+
++import { createHash } from 'node:crypto';
+ import { existsSync, readdirSync, statSync, writeFileSync } from 'fs';
  import { join, relative, resolve, sep } from 'path';
  import { COMPRESSED_EXTENSIONS, COMPRESSED_SUFFIX } from '../src/common/compressedAssets';
-+import { detachIcons, downloadCatalog, languages } from './downloadCatalog';
++import { attachUpdates, detachIcons, downloadCatalog, languages } from './downloadCatalog';
 +import type { AssetGroup as Group, DownloadRow } from '../src/common/downloadPlan';
  import { MAP_LAYERS } from '../src/maps/layers';
 
-@@ -27,5 +29,6 @@ function arg(name: string, fallback: string): string {
+@@ -27,5 +30,6 @@ function arg(name: string, fallback: string): string {
  const ROOT = resolve(import.meta.dir, '..');
  const TREE = resolve(ROOT, arg('--root', 'dist'));
 -const OUT = resolve(ROOT, arg('--out', join(arg('--root', 'dist'), 'assets-index.json')));
@@ -11401,7 +11420,7 @@ index dd69033d..861846d6 100644
 +const OUT = resolve(ROOT, arg('--out', join(arg('--root', 'dist'), 'assets-index' + suffix + '.json')));
 
  if (!existsSync(TREE)) {
-@@ -34,29 +37,21 @@ if (!existsSync(TREE)) {
+@@ -34,29 +38,21 @@ if (!existsSync(TREE)) {
  }
 
 +if (suffix && !existsSync(join(TREE, 'game-assets' + suffix)) && !existsSync(join(TREE, 'Data' + suffix)))
@@ -11437,14 +11456,21 @@ index dd69033d..861846d6 100644
 +  if (/^game-assets(?:-v097d)?\/.*\.(jpg|jpeg|tga)$/.test(lower)) return true;
    return false;
  }
-@@ -103,5 +98,5 @@ const CORE_FOLDERS = new Set(['Player', 'Item', 'NPC', 'Effect', 'Skill', 'Instr
+@@ -70,5 +66,5 @@ function walk(dir: string): string[] {
+     else if (e.isFile()) out.push(p);
+   }
+-  return out;
++  return out.sort();
+ }
+
+@@ -103,5 +99,5 @@ const CORE_FOLDERS = new Set(['Player', 'Item', 'NPC', 'Effect', 'Skill', 'Instr
  /** Which group a tree-relative path belongs to, or null to leave it out. */
  function groupOf(rel: string): { id: string; kind: Group['kind']; world?: number } | null {
 -  const parts = rel.split('/');
 +  const parts = rel.replace(/^(game-assets|Data)-v097d\//, '$1/').split('/');
 
    if (parts[0] === 'items') return { id: 'icons', kind: 'icons' };
-@@ -118,4 +113,8 @@ function groupOf(rel: string): { id: string; kind: Group['kind']; world?: number
+@@ -118,4 +114,8 @@ function groupOf(rel: string): { id: string; kind: Group['kind']; world?: number
 
    if (parts[0] === 'Data') {
 +    const folder = parts[2];
@@ -11453,20 +11479,20 @@ index dd69033d..861846d6 100644
 +      return { id: 'language:' + folder, kind: 'language' };
      // A map's minimap lives in the original tree, not the converted one.
      const world = /^World(\d+)$/.exec(parts[1] ?? '');
-@@ -131,4 +130,5 @@ const groups = new Map<string, Group>();
+@@ -131,4 +131,5 @@ const groups = new Map<string, Group>();
 
  function nameFor(id: string, kind: Group['kind'], world?: number): string {
 +  if (kind === 'language') return languages.get(id.slice(9))!;
    if (kind === 'map') {
      const names = worldNames.get(world!) ?? [];
-@@ -142,5 +142,5 @@ function nameFor(id: string, kind: Group['kind'], world?: number): string {
+@@ -142,5 +143,5 @@ function nameFor(id: string, kind: Group['kind'], world?: number): string {
  let skipped = 0;
 
 -for (const top of ['game-assets', 'items', 'Data']) {
 +for (const top of ['game-assets' + suffix, 'items', 'Data' + suffix]) {
    const base = join(TREE, top);
    for (const abs of walk(base)) {
-@@ -176,5 +176,9 @@ for (const top of ['game-assets', 'items', 'Data']) {
+@@ -176,5 +177,9 @@ for (const top of ['game-assets', 'items', 'Data']) {
        group.dirs.push(bucket);
      }
 -    bucket[1].push([entry.name, entry.bytes]);
@@ -11477,7 +11503,7 @@ index dd69033d..861846d6 100644
 +    bucket[1].push(row);
      group.files++;
      group.bytes += entry.bytes;
-@@ -186,9 +190,12 @@ const sidecars = [...groups.values()].some(g => g.transfer < g.bytes);
+@@ -186,20 +191,19 @@ const sidecars = [...groups.values()].some(g => g.transfer < g.bytes);
 
  const ordered = [...groups.values()].sort((a, b) => {
 -  const rank = (g: Group) => ['core', 'monsters', 'audio', 'icons', 'map'].indexOf(g.kind);
@@ -11486,17 +11512,29 @@ index dd69033d..861846d6 100644
  });
  for (const g of ordered) g.dirs.sort((a, b) => a[0].localeCompare(b[0]));
 
+-writeFileSync(
+-  OUT,
+-  JSON.stringify({
+-    built: new Date().toISOString(),
+-    // Whether this deployment ships gzip sidecars. The client still reads its
+-    // own latch; this is so the screen can quote the right total before any
+-    // asset has been read.
+-    sidecars,
+-    groups: ordered,
+-  })
+-);
++// Freeze each group's row order before detaching any optional lists.
++for (const g of ordered) attachUpdates(TREE, OUT, g);
++
 +const icons = groups.get('icons');
 +if (icons) detachIcons(OUT, icons);
 +
- writeFileSync(
-   OUT,
-@@ -200,4 +207,5 @@ writeFileSync(
-     sidecars,
-     groups: ordered,
-+    variants: delivery.variants,
-   })
- );
++// Identical input must not invalidate the main index on every rebuild.
++const catalog = { sidecars, groups: ordered, variants: delivery.variants };
++const built = createHash('sha256').update(JSON.stringify(catalog)).digest('hex').slice(0, 32);
++writeFileSync(OUT, JSON.stringify({ built, ...catalog }));
+
+ const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 diff --git a/vite.config.ts b/vite.config.ts
 index d0b5b221..b55cee99 100644
 --- a/vite.config.ts
