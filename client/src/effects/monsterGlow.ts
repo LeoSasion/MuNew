@@ -309,6 +309,7 @@ function bonesOf(glow: MonsterGlow, entity: Entity): number[] {
 const origin = [0, 0, 0] as const;
 const tmpLocal = new Vector3();
 const tmpWorld = new Vector3();
+const tint = new Color4();
 
 function place(g: LiveGlow): void {
   const lumi = g.glow.breathe
@@ -317,6 +318,9 @@ function place(g: LiveGlow): void {
 
   const [r, gr, b] = g.rgb;
   const hidden = g.entity.modelObject?.OutOfView === true;
+  let bone: number | undefined;
+  let offset: GlowSprite['local'];
+  let colour: Color4 | undefined;
 
   for (const s of g.sprites) {
     let sprite = s.sprite;
@@ -330,18 +334,24 @@ function place(g: LiveGlow): void {
       sprite.isPickable = false;
       sprite.width = (px[0] * s.scale) / TILE_CM;
       sprite.height = (px[1] * s.scale) / TILE_CM;
-      sprite.color = spriteLevel(g.scene, new Color4(r * lumi, gr * lumi, b * lumi, 1));
+      if (hidden) sprite.color.copyFrom(colour ??= spriteLevel(g.scene, tint.set(r * lumi, gr * lumi, b * lumi, 1)));
       s.sprite = sprite;
     }
 
     sprite.isVisible = !hidden;
     if (hidden) continue;
 
-    const [lx, ly, lz] = s.local ?? g.glow.local ?? origin;
-    tmpLocal.set(lx, ly, lz);
-    boneLocalPos(g.entity, s.bone, tmpLocal, tmpWorld);
+    // Cards are emitted together by bone. Each offset and colour only
+    // needs transforming once per placement, never across animation frames.
+    const local = s.local ?? g.glow.local ?? origin;
+    if (s.bone !== bone || offset !== local) {
+      bone = s.bone;
+      offset = local;
+      tmpLocal.set(local[0], local[1], local[2]);
+      boneLocalPos(g.entity, bone, tmpLocal, tmpWorld);
+    }
     sprite.position.copyFrom(tmpWorld);
-    spriteLevel(g.scene, sprite.color.set(r * lumi, gr * lumi, b * lumi, 1));
+    sprite.color.copyFrom(colour ??= spriteLevel(g.scene, tint.set(r * lumi, gr * lumi, b * lumi, 1)));
   }
 }
 

@@ -58,7 +58,11 @@ let deltaBytes: Uint8Array | null = null;
 let deltaDirty = false;
 
 // The map also preserves registration order for additive and negative lights.
-const emitterTiles = new Map<TerrainLightEmitter, number>();
+type LampState = {
+  tile: number;
+  radial?: { x: number; z: number; power: number; weights: Float64Array };
+};
+const emitterTiles = new Map<TerrainLightEmitter, LampState>();
 const touched: number[] = [];
 let touchedCount = 0;
 let touchedDirty = true;
@@ -81,8 +85,8 @@ export function initTerrainDynamicLight(liftedBaked: Float32Array): void {
   resetEmitters();
   baked = liftedBaked;
   primary = liftedBaked.slice();
-  floor = new Float32Array(liftedBaked.length);
-  bodyLift = new Float32Array(liftedBaked.length);
+  // Maps with no active lamps only need the bake and openness mask.
+  floor = bodyLift = null;
   deltaBytes = new Uint8Array(TERRAIN_SIZE * TERRAIN_SIZE * 4);
   // Alpha is not light (see writeTerrainOpenness). Open sky until something
   // says otherwise, so a map whose mask has not been built yet reads as
@@ -147,10 +151,15 @@ export function getTerrainLightTexture(scene: Scene): RawTexture {
 export function writeTerrainOpenness(openness: Uint8Array): void {
   if (!deltaBytes) return;
 
-  for (let i = 0; i < TERRAIN_SIZE * TERRAIN_SIZE; i++) {
-    deltaBytes[i * 4 + 3] = openness[i];
+  const count = TERRAIN_SIZE * TERRAIN_SIZE;
+  let i = 0;
+  if (!deltaDirty) {
+    // A roof edit can leave the final mask unchanged. Skip the whole
+    // shared RGBA upload in that case, still respecting pending RGB edits.
+    while (i < count && deltaBytes[i * 4 + 3] === (openness[i] ?? 0)) i++;
+    if (i === count) return;
   }
-
+  for (; i < count; i++) deltaBytes[i * 4 + 3] = openness[i];
   deltaDirty = true;
 }
 
@@ -210,7 +219,7 @@ export function terrainLightTouchesSample(x: number, z: number): boolean {
 }
 
 export function registerTerrainLight(emitter: TerrainLightEmitter): () => void {
-  emitterTiles.set(emitter, NaN);
+  emitterTiles.set(emitter, { tile: NaN });
   touchedDirty = true;
 
   return () => {
@@ -231,7 +240,7 @@ function rebuildTouched(): void {
     const yi = Math.floor(z);
     const range = Math.ceil(emitter.range) + TOUCHED_MARGIN;
 
-    emitterTiles.set(emitter, tileKey(x, z));
+    emitterTiles.get(emitter)!.tile = tileKey(x, z);
 
     for (let y = yi - range; y <= yi + range; y++) {
       for (let x = xi - range; x <= xi + range; x++) {
@@ -277,30 +286,46 @@ function resetTouched(clearTexture: boolean): void {
  * a multiplier (`requestBodyTerrainLight`).
  */
 function addTerrainLight(
-  xf: number,
-  yf: number,
-  r: number,
-  g: number,
-  b: number,
-  range: number,
-  falloff = 1,
-  floorGain = 1,
-  share = 1
+  emitter: TerrainLightEmitter,
+  { r, g, b }: TerrainLightColor,
+  share: number
 ): void {
   if (!primary || !floor) return;
-
+  const { position: { x: xf, z: yf }, range, falloff = 1, floorGain = 1 } = emitter;
   const xi = Math.floor(xf);
   const yi = Math.floor(yf);
 
+  // Map lamps flicker without moving. Cache only their nonlinear radial
+  // weights, never the changing color, point-light share or floor gain.
+  // Small integer and half-tile radii give a fixed traversal length.
+  const width = range * 2 + 1;
+  const lamp = falloff !== 1 && range > 0 && range <= 8 && Number.isInteger(width)
+    ? emitterTiles.get(emitter) : undefined;
+  let radial = lamp?.radial;
+  if (lamp && (!radial || radial.weights.length !== width * width)) {
+    radial = lamp.radial = { x: NaN, z: NaN, power: NaN, weights: new Float64Array(width * width) };
+  }
+  const cached = radial && radial.x === xf && radial.z === yf && radial.power === falloff
+    ? radial.weights : undefined;
+  if (radial && !cached) {
+    radial.x = xf;
+    radial.z = yf;
+    radial.power = falloff;
+  }
+  let i = 0;
   for (let sy = yi - range; sy <= yi + range; sy++) {
     for (let sx = xi - range; sx <= xi + range; sx++) {
-      const xd = xf - sx;
-      const yd = yf - sy;
-      const linear = (range - Math.sqrt(xd * xd + yd * yd)) / range;
-
-      if (linear <= 0) continue;
-
-      const lf = falloff === 1 ? linear : Math.pow(linear, falloff);
+      let lf: number;
+      if (cached) {
+        lf = cached[i++];
+      } else {
+        const xd = xf - sx;
+        const yd = yf - sy;
+        const linear = (range - Math.sqrt(xd * xd + yd * yd)) / range;
+        lf = linear <= 0 ? -1 : falloff === 1 ? linear : Math.pow(linear, falloff);
+        if (radial) radial.weights[i++] = lf;
+      }
+      if (lf < 0) continue;
 
       const o = TERRAIN_INDEX_REPEAT(sx, sy) * CHANNELS;
 
@@ -348,13 +373,15 @@ export function updateTerrainDynamicLight(
     return;
   }
 
+  floor ??= new Float32Array(baked.length);
+  bodyLift ??= new Float32Array(baked.length);
   if (!wasActive) touchedVersion++;
   wasActive = true;
 
   if (!touchedDirty) {
     for (const emitter of emitterTiles.keys()) {
       const { x, z } = emitter.position;
-      if (emitterTiles.get(emitter) !== tileKey(x, z)) {
+      if (emitterTiles.get(emitter)?.tile !== tileKey(x, z)) {
         touchedDirty = true;
         break;
       }
@@ -370,19 +397,7 @@ export function updateTerrainDynamicLight(
   for (const emitter of emitterTiles.keys()) {
     const share = 1 - (held?.get(emitter) ?? 0);
 
-    const { r, g, b } = emitter.color(elapsedMs);
-
-    addTerrainLight(
-      emitter.position.x,
-      emitter.position.z,
-      r,
-      g,
-      b,
-      emitter.range,
-      emitter.falloff ?? 1,
-      emitter.floorGain ?? 1,
-      share
-    );
+    addTerrainLight(emitter, emitter.color(elapsedMs), share);
   }
 
   if (deltaBytes && floor) {
@@ -498,10 +513,16 @@ export function requestBodyTerrainLight(
 ): boolean {
   if (!requestBakedTerrainLight(x, y, out)) return false;
 
-  if (!wasActive || !bodyLift || !sampleBilinear(bodyLift, x, y, bodyDelta)) {
+  if (!wasActive || !bodyLift) return true;
+  // Away from all footprints the dynamic sample is known to be zero. The
+  // comparison still matters for negative or signed-zero baked channels.
+  if (!terrainLightTouchesSample(x, y)) {
+    if (out.x < 0) out.x = 0;
+    if (out.y < 0) out.y = 0;
+    if (out.z < 0) out.z = 0;
     return true;
   }
-
+  sampleBilinear(bodyLift, x, y, bodyDelta);
   const r = bodyDelta.x * BODY_LIFT_SHARE;
   const g = bodyDelta.y * BODY_LIFT_SHARE;
   const b = bodyDelta.z * BODY_LIFT_SHARE;

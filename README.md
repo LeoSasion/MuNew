@@ -102,6 +102,24 @@ bun run tsc
 
 仅源码模式不具备进图条件，依赖资源文件的测试也可能失败。对已经下载资源的目录使用该参数会保留现有资源。
 
+### 第 95 轮回归检查
+
+本轮修复了场景销毁后仍收到输入、特效纹理跨场景复用、切图失败后 GPU 资源未释放，以及着色器编译失败和设备恢复后光影缺失的问题。自动选型缓存中的 WebGL 无法启动时会尝试可用的 WebGPU。升级会检查本地暂存的更改及目标路径，遇到冲突时先保存自己的修改。
+
+在仓库根目录运行以下命令。仅源码模式会保留上游 Basis 解码器以验证 KTX2。完整资源校验需要在有权使用的本地资源环境执行。
+
+```bash
+python3 -B -m unittest discover -s tests
+python3 prepare.py --source-only
+cd runtime/client
+bun install
+bun run tsc
+APP_ENV=prod bunx vite build
+bunx vitest run
+```
+
+未下载资源时，地图文件名、模型、表情、文本和物品表等用例可能报缺失。可用上文的目标设备复测步骤核对真实地图帧率。本次对比中的合成场景只用于隔离光束渲染和 GPU 排队等待开销。
+
 ## 下载来源和文件位置
 
 [准备脚本](prepare.py) 固定使用客户端提交 [41147b8](https://github.com/Ignies/OpenMu-Client-Babylon/commit/41147b8171fae04825eb6ad59b0b6a973cf928f3)。首次运行通过 Git 稀疏检出下载所需文件，随后应用 `client/upstream.diff` 和 `client/src` 下的改动，并排除三个已经合并的旧 ECS 系统。默认不下载背景音乐目录和 MIDI 文件。请仅使用有权使用的资源。

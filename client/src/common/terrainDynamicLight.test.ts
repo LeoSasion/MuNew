@@ -181,6 +181,9 @@ it('skips unchanged uploads and preserves alpha when moving or clearing the last
     writeTerrainOpenness(new Uint8Array(TERRAIN_SIZE * TERRAIN_SIZE).fill(99));
     frame();
     expect(upload).toHaveBeenCalledTimes(2);
+    writeTerrainOpenness(new Uint8Array(TERRAIN_SIZE * TERRAIN_SIZE).fill(99));
+    frame();
+    expect(upload).toHaveBeenCalledTimes(2);
     torch.position.x = 45;
     frame();
     const index = (20 * TERRAIN_SIZE + 12) * 4;
@@ -196,5 +199,71 @@ it('skips unchanged uploads and preserves alpha when moving or clearing the last
   } finally {
     disposeTerrainDynamicLight();
     engine.dispose();
+  }
+});
+
+it('keeps the idle bake intact until first light and drops fields on a map change', () => {
+  const value = { x: 0, y: 0, z: 0 };
+  try {
+    initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3));
+    registerTerrainLight(emitter(7, 8, 2));
+    updateTerrainDynamicLight(1, false);
+    expect(requestBodyTerrainLight(7, 8, value)).toBe(true);
+    expect(value.x).toBe(0);
+    updateTerrainDynamicLight(2);
+    requestBodyTerrainLight(7, 8, value);
+    expect(value.x).toBeGreaterThan(0);
+    initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3).fill(.25));
+    updateTerrainDynamicLight(3);
+    requestBodyTerrainLight(7, 8, value);
+    expect(value).toEqual({ x: .25, y: .25, z: .25 });
+  } finally {
+    disposeTerrainDynamicLight();
+  }
+});
+
+it('reuses nonlinear falloff while still recomputing color, share and sub-tile motion', () => {
+  const lamp = {
+    ...emitter(20, 30, 3),
+    falloff: 1.4,
+    color: (t: number) => ({ r: t, g: 0, b: 0 }),
+  };
+  const out = { x: 0, y: 0, z: 0 };
+  initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3));
+  const off = registerTerrainLight(lamp);
+  const power = vi.spyOn(Math, 'pow');
+  try {
+    updateTerrainDynamicLight(1);
+    expect(power).toHaveBeenCalled();
+    power.mockClear();
+    updateTerrainDynamicLight(4, true, new Map([[lamp, .5]]));
+    expect(power).not.toHaveBeenCalled();
+    requestTerrainLight(20, 30, out);
+    expect(out.x).toBe(2);
+    lamp.position.x = 20.25;
+    updateTerrainDynamicLight(1);
+    expect(power).toHaveBeenCalled();
+    requestTerrainLight(20, 30, out);
+    expect(out.x).toBe(Math.fround((2.75 / 3) ** 1.4));
+  } finally {
+    power.mockRestore();
+    off();
+    disposeTerrainDynamicLight();
+  }
+});
+
+it('keeps the zero floor outside a lamp even with a negative bake', () => {
+  initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3).fill(-.25));
+  const out = { x: 1, y: 1, z: 1 };
+  try {
+    registerTerrainLight(emitter(80, 80, 4));
+    updateTerrainDynamicLight(0);
+    expect(requestBodyTerrainLight(5.75, 6, out)).toBe(true);
+    expect(out).toEqual({ x: 0, y: 0, z: 0 });
+    updateTerrainDynamicLight(1, false);
+    requestBodyTerrainLight(5.75, 6, out);
+    expect(out).toEqual({ x: -.25, y: -.25, z: -.25 });
+  } finally {
+    disposeTerrainDynamicLight();
   }
 });

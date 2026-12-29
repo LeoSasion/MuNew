@@ -16,6 +16,7 @@ import {
   additiveMaterial,
   darkCardGain,
   effectTexture,
+  reportTextureError,
   luma,
   releaseCard,
   setCardCell,
@@ -178,7 +179,7 @@ function darkSheet(scene: Scene, texture: string, cover: number): DarkSheet {
     if (!sheet.users) return;
     tex.getAlphaFromRGB = true;
     material.opacityTexture = tex;
-  });
+  }).catch(reportTextureError);
   return sheet;
 }
 

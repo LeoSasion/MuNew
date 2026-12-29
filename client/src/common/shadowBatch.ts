@@ -1,5 +1,13 @@
 import { Geometry, Mesh, VertexData } from '../libs/babylon/exports';
 
+export function mergedShadowGeometry(parts: Mesh[]): Geometry {
+  // merge allocates the combined vertex streams. Only indices can be
+  // extended in place, so protect those without duplicating each attribute.
+  const [data, ...rest] = parts.map(m => VertexData.ExtractFromMesh(m, false, false));
+  data.merge(rest, false, true);
+  return new Geometry(Geometry.RandomId(), parts[0].getScene(), data);
+}
+
 const combined = new WeakMap<Geometry, { key: string; geometry: Geometry }>();
 
 /**
@@ -27,9 +35,7 @@ export function mergeOpaqueShadows(root: Mesh): void {
   const key = parts.map(m => m.geometry!.uniqueId).join('/');
   let cached = combined.get(source);
   if (cached?.key !== key || cached.geometry.isDisposed()) {
-    const [data, ...rest] = parts.map(m => VertexData.ExtractFromMesh(m, true, true));
-    data.merge(rest);
-    cached = {key, geometry: new Geometry(Geometry.RandomId(), root.getScene(), data)};
+    cached = { key, geometry: mergedShadowGeometry(parts) };
     combined.set(source, cached);
   }
   cached.geometry.applyToMesh(first);

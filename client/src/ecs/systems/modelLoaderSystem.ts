@@ -26,7 +26,7 @@ const v3RotTemp = Vector3.Zero();
 const PLACEHOLDER_WIDTH = 0.6;
 const PLACEHOLDER_HEIGHT = 1.8;
 
-let placeholderMaterial: StandardMaterial | null = null;
+const placeholderMaterials = new WeakMap<World['scene'], StandardMaterial>();
 
 /**
  * Feeds `ModelObject.load()` a plain unlit box in place of the GLB that
@@ -39,10 +39,12 @@ function attachMissingModelPlaceholder(world: World, modelObject: ModelObject) {
 
   const scene = world.scene;
 
-  if (!placeholderMaterial || placeholderMaterial.getScene() !== scene) {
+  let placeholderMaterial = placeholderMaterials.get(scene);
+  if (!placeholderMaterial) {
     placeholderMaterial = new StandardMaterial('missingModel', scene);
     placeholderMaterial.emissiveColor = new Color3(1, 0, 1);
     placeholderMaterial.disableLighting = true;
+    placeholderMaterials.set(scene, placeholderMaterial);
   }
 
   // An empty root so `getChildMeshes()`-based code (frustum test, bounds)
@@ -127,7 +129,7 @@ function createModelObject(
   }
 
   // Leaving and re-entering range can replace the model between awaits.
-  const current = () => entity.modelObject === modelObject && world.has(entity);
+  const current = () => !world.scene.isDisposed && entity.modelObject === modelObject && world.has(entity);
   const failed = (reason: unknown) => {
     if (!current()) return;
     console.error(

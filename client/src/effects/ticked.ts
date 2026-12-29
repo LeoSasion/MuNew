@@ -22,6 +22,7 @@
  *
  * Driven by: `effects.spawn('ticked', …)` from the skill table. Read by: nobody.
  */
+import { uploadPrefix } from './strip';
 import { Mesh, Texture, VertexBuffer, VertexData, type Scene, type StandardMaterial, type Vector3 } from '../libs/babylon/exports';
 import type { TestScene } from '../scenes/testScene';
 import { TerrainDecal } from '../common/moveTargetEffect';
@@ -48,9 +49,6 @@ import type { EffectHandle } from './layer';
 
 /** Most ticks one frame may catch up on; a longer stall drops the rest rather than spiralling. */
 const MAX_CATCH_UP = 5;
-
-/** Where an unused strip segment is parked. */
-const PARKED_Y = -1000;
 
 // ---- 2. state + readers ----------------------------------------------------
 
@@ -215,34 +213,24 @@ class Slot implements TailStrip {
   }
 }
 
-/** One mesh holding `batch` strips of one kind. */
-class Batch {
+/** Dynamic strips and ribbons share one indexed quad layout. */
+class QuadMesh {
   readonly mesh: Mesh;
-  readonly slots: Slot[] = [];
-  opts: StripOptions;
-  readonly #positions: Float32Array;
-  readonly #uvs: Float32Array;
-  readonly #colors: Float32Array;
-  readonly #faces: number[];
-  readonly #material: StandardMaterial;
-  readonly #scene: Scene;
+  protected readonly positions: Float32Array;
+  protected readonly uvs: Float32Array;
+  protected readonly colors: Float32Array;
+  protected readonly material: StandardMaterial;
 
   constructor(
     scene: Scene,
     readonly key: string,
-    opts: StripOptions
+    opts: StripOptions | RibbonOptions,
+    name: 'fxTicked' | 'fxTickedRibbon',
+    verts: number
   ) {
-    this.#scene = scene;
-    this.opts = opts;
-    const faces = opts.faces ?? 'both';
-    // Corner pairs per face: RENDER_FACE_ONE draws 2/3, RENDER_FACE_TWO 0/1.
-    this.#faces = faces === 'both' ? [2, 0] : faces === 'upright' ? [2] : [0];
-    const count = Math.max(1, opts.batch ?? 1);
-    for (let i = 0; i < count; i++) this.slots.push(new Slot(this, opts.maxTails));
-    const verts = count * (opts.maxTails - 1) * this.#faces.length * 4;
-    this.#positions = new Float32Array(verts * 3);
-    this.#uvs = new Float32Array(verts * 2);
-    this.#colors = new Float32Array(verts * 4);
+    this.positions = new Float32Array(verts * 3);
+    this.uvs = new Float32Array(verts * 2);
+    this.colors = new Float32Array(verts * 4);
     const normals = new Float32Array(verts * 3);
     const indices = new Uint16Array((verts / 4) * 6);
     for (let q = 0; q < verts / 4; q++) {
@@ -255,18 +243,24 @@ class Batch {
       indices[q * 6 + 5] = v + 3;
     }
     for (let v = 0; v < verts; v++) normals[v * 3 + 1] = 1;
-    for (let i = 1; i < this.#positions.length; i += 3) this.#positions[i] = PARKED_Y;
+    // Preserve the original setup bounds used for transparent sorting.
+    if (name === 'fxTicked') {
+      for (let i = 1; i < this.positions.length; i += 3) this.positions[i] = -1000;
+    }
 
-    const mesh = new Mesh('fxTicked', scene);
+    const mesh = new Mesh(name, scene);
     const data = new VertexData();
-    data.positions = this.#positions;
+    data.positions = this.positions;
     data.normals = normals;
-    data.uvs = this.#uvs;
-    data.colors = this.#colors;
+    data.uvs = this.uvs;
+    data.colors = this.colors;
     data.indices = indices;
     data.applyToMesh(mesh, true);
-    this.#material = additiveMaterial(scene, opts.texture, opts.colour ?? WHITE);
-    mesh.material = this.#material;
+    // A trimmed index range is no longer a global submesh in Babylon.
+    // Give transparent sorting the same bounds as the full draw.
+    mesh.subMeshes[0].setBoundingInfo(mesh.getBoundingInfo());
+    this.material = additiveMaterial(scene, opts.texture, opts.colour ?? WHITE);
+    mesh.material = this.material;
     mesh.hasVertexAlpha = false;
     mesh.isPickable = false;
     mesh.alwaysSelectAsActiveMesh = true;
@@ -278,6 +272,40 @@ class Batch {
     (scene as TestScene).look?.glow.addExcludedMesh(mesh);
     addEffectGlow(scene, mesh);
     this.mesh = mesh;
+  }
+
+  protected submit(verts: number): void {
+    const mesh = this.mesh;
+    mesh.isVisible = verts > 0 && !!this.material.diffuseTexture;
+    if (!mesh.isVisible) return;
+    mesh.subMeshes[0].indexCount = (verts / 4) * 6;
+    // Keep the full arrays attached to Babylon for pool reuse and device
+    // recovery. Only the dense prefix referenced by this draw crosses the bus.
+    uploadPrefix(mesh, VertexBuffer.PositionKind, this.positions, verts * 3);
+    uploadPrefix(mesh, VertexBuffer.UVKind, this.uvs, verts * 2);
+    uploadPrefix(mesh, VertexBuffer.ColorKind, this.colors, verts * 4);
+  }
+
+  dispose(): void {
+    releaseEffectGlow(this.mesh);
+    (this.mesh.getScene() as TestScene).look?.glow.removeExcludedMesh(this.mesh);
+    this.mesh.dispose(false, false);
+  }
+}
+
+/** One mesh holding `batch` strips of one kind. */
+class Batch extends QuadMesh {
+  readonly slots: Slot[] = [];
+  readonly #faces: number[];
+
+  constructor(scene: Scene, key: string, public opts: StripOptions) {
+    const faces = opts.faces ?? 'both';
+    // Corner pairs per face: RENDER_FACE_ONE draws 2/3, RENDER_FACE_TWO 0/1.
+    const corners = faces === 'both' ? [2, 0] : faces === 'upright' ? [2] : [0];
+    const count = Math.max(1, opts.batch ?? 1);
+    super(scene, key, opts, 'fxTicked', count * (opts.maxTails - 1) * corners.length * 4);
+    this.#faces = corners;
+    for (let i = 0; i < count; i++) this.slots.push(new Slot(this, opts.maxTails));
   }
 
   /** A free slot as a fresh joint, or null when all are taken. */
@@ -300,36 +328,25 @@ class Batch {
 
   commit(): void {
     const o = this.opts;
-    const tex = this.#material.diffuseTexture as Texture | null;
-    // Until the sheet is in, the faces would be flat squares of the tint.
-    this.mesh.isVisible = !!tex;
+    const tex = this.material.diffuseTexture as Texture | null;
     if (tex && (o.uScroll || (o.uScale ?? 1) !== 1) && tex.wrapU !== Texture.WRAP_ADDRESSMODE) tex.wrapU = Texture.WRAP_ADDRESSMODE;
-    const segments = o.maxTails - 1;
     const denom = o.maxTails - 1;
     const uScale = o.uScale ?? 1;
     const scroll = o.uScroll ? fxNow() % 1 : 0;
-    const pos = this.#positions;
-    const uv = this.#uvs;
-    const col = this.#colors;
+    const pos = this.positions;
+    const uv = this.uvs;
+    const col = this.colors;
     let v = 0;
     for (const slot of this.slots) {
+      if (!slot.used || slot.numTails <= 0) continue;
       const t = slot.tails;
-      const drawn = slot.used ? slot.numTails : 0;
+      const drawn = Math.min(denom, slot.numTails);
       for (const a of this.#faces) {
         // RENDER_FACE_ONE maps corner 2 to V = 1; RENDER_FACE_TWO maps corner 0 to V = 0. Thunder's
         // scroll runs back on face one and forward on face two (`L -= Scroll`, then `+= Scroll * 2`).
         const va = a === 2 ? 1 : 0;
         const shift = a === 0 ? scroll : -scroll;
-        for (let j = 0; j < segments; j++, v += 4) {
-          if (j >= drawn) {
-            for (let k = 0; k < 4; k++) {
-              pos[(v + k) * 3] = 0;
-              pos[(v + k) * 3 + 1] = PARKED_Y;
-              pos[(v + k) * 3 + 2] = 0;
-              col[(v + k) * 4] = col[(v + k) * 4 + 1] = col[(v + k) * 4 + 2] = 0;
-            }
-            continue;
-          }
+        for (let j = 0; j < drawn; j++, v += 4) {
           const c = j * 12 + a * 3;
           const n = (j + 1) * 12 + a * 3;
           // cur a, cur b, next b, next a
@@ -357,16 +374,7 @@ class Batch {
         }
       }
     }
-    this.mesh.updateVerticesData(VertexBuffer.PositionKind, pos);
-    this.mesh.updateVerticesData(VertexBuffer.UVKind, uv);
-    this.mesh.updateVerticesData(VertexBuffer.ColorKind, col);
-  }
-
-  dispose(): void {
-    releaseEffectGlow(this.mesh);
-    (this.#scene as TestScene).look?.glow.removeExcludedMesh(this.mesh);
-    // The material is core.ts's cache: never disposed with the mesh.
-    this.mesh.dispose(false, false);
+    this.submit(v);
   }
 }
 
@@ -403,59 +411,17 @@ function releaseBatch(scene: Scene, b: Batch): void {
 }
 
 /** One object blur and its mesh (`RenderObjectBlurs` / `RenderBlurSegment`). */
-class RibbonMesh implements Ribbon {
+class RibbonMesh extends QuadMesh implements Ribbon {
   number = 0;
   light = 1;
-  readonly mesh: Mesh;
   readonly #max: number;
   readonly #p1: Float32Array;
   readonly #p2: Float32Array;
-  readonly #positions: Float32Array;
-  readonly #uvs: Float32Array;
-  readonly #colors: Float32Array;
-  readonly #material: StandardMaterial;
-  readonly #scene: Scene;
-
-  constructor(
-    scene: Scene,
-    readonly key: string,
-    opts: RibbonOptions
-  ) {
-    this.#scene = scene;
+  constructor(scene: Scene, key: string, opts: RibbonOptions) {
+    super(scene, key, opts, 'fxTickedRibbon', (opts.maxSamples - 1) * 4);
     this.#max = opts.maxSamples;
     this.#p1 = new Float32Array(this.#max * 3);
     this.#p2 = new Float32Array(this.#max * 3);
-    const verts = (this.#max - 1) * 4;
-    this.#positions = new Float32Array(verts * 3);
-    this.#uvs = new Float32Array(verts * 2);
-    this.#colors = new Float32Array(verts * 4);
-    const normals = new Float32Array(verts * 3);
-    const indices = new Uint16Array((verts / 4) * 6);
-    for (let q = 0; q < verts / 4; q++) {
-      const v = q * 4;
-      indices.set([v, v + 1, v + 2, v, v + 2, v + 3], q * 6);
-    }
-    for (let v = 0; v < verts; v++) normals[v * 3 + 1] = 1;
-    const mesh = new Mesh('fxTickedRibbon', scene);
-    const data = new VertexData();
-    data.positions = this.#positions;
-    data.normals = normals;
-    data.uvs = this.#uvs;
-    data.colors = this.#colors;
-    data.indices = indices;
-    data.applyToMesh(mesh, true);
-    this.#material = additiveMaterial(scene, opts.texture, opts.colour ?? WHITE);
-    mesh.material = this.#material;
-    mesh.hasVertexAlpha = false;
-    mesh.isPickable = false;
-    mesh.alwaysSelectAsActiveMesh = true;
-    mesh.doNotSyncBoundingInfo = true;
-    mesh.renderingGroupId = EFFECT_RENDERING_GROUP;
-    mesh.metadata = { brightMesh: true };
-    keepDepthForEffects(scene);
-    (scene as TestScene).look?.glow.addExcludedMesh(mesh);
-    addEffectGlow(scene, mesh);
-    this.mesh = mesh;
   }
 
   reset(): void {
@@ -483,20 +449,14 @@ class RibbonMesh implements Ribbon {
   }
 
   commit(): void {
-    const tex = this.#material.diffuseTexture;
-    this.mesh.isVisible = !!tex && this.number >= 2;
-    if (!this.mesh.isVisible) return;
+    if (!this.material.diffuseTexture || this.number < 2) return this.submit(0);
     const n = this.number;
-    const pos = this.#positions;
-    const uv = this.#uvs;
-    const col = this.#colors;
+    const pos = this.positions;
+    const uv = this.uvs;
+    const col = this.colors;
     const p1 = this.#p1;
     const p2 = this.#p2;
-    for (let j = 0, v = 0; j < this.#max - 1; j++, v += 4) {
-      if (j >= n - 1) {
-        for (let k = 0; k < 4; k++) pos[(v + k) * 3 + 1] = PARKED_Y;
-        continue;
-      }
+    for (let j = 0, v = 0; j < n - 1; j++, v += 4) {
       // firstTop, firstBottom, secondBottom, secondTop (ZzzEffectBlurSpark.cpp:105-114)
       copy3(p1, j * 3, pos, v * 3);
       copy3(p2, j * 3, pos, (v + 1) * 3);
@@ -523,15 +483,7 @@ class RibbonMesh implements Ribbon {
         col[(v + k) * 4 + 3] = 1;
       }
     }
-    this.mesh.updateVerticesData(VertexBuffer.PositionKind, pos);
-    this.mesh.updateVerticesData(VertexBuffer.UVKind, uv);
-    this.mesh.updateVerticesData(VertexBuffer.ColorKind, col);
-  }
-
-  dispose(): void {
-    releaseEffectGlow(this.mesh);
-    (this.#scene as TestScene).look?.glow.removeExcludedMesh(this.mesh);
-    this.mesh.dispose(false, false);
+    this.submit((n - 1) * 4);
   }
 }
 

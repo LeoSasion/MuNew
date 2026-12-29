@@ -37,7 +37,7 @@ import {
 import { loadGLTF } from '../common/modelLoader';
 import { Store } from '../store';
 import type { TestScene } from '../scenes/testScene';
-import { LiveList, setupEffectMaterial, darkCardGain, darkRibbonSheet, fadeOut, luma, type PointSource, type RGB } from './core';
+import { LiveList, setupEffectMaterial, darkCardGain, darkRibbonSheet, reportTextureError, fadeOut, luma, type PointSource, type RGB } from './core';
 import { inPlaceLines, type InPlaceLines } from './greasedLineInPlace';
 import { releaseGreasedLineMaterial } from './greasedLineRelease';
 import type { TaperShape } from './joint';
@@ -192,7 +192,7 @@ function darkRibbon(scene: Scene, at: Vector3, count: number, n: number, widths:
     if (mesh.isDisposed()) return;
     std.opacityTexture = tex;
     if (glMat) glMat.visibility = 1;
-  });
+  }).catch(reportTextureError);
   (scene as TestScene).look?.glow.addExcludedMesh(mesh);
   return { mesh, lines: inPlaceLines(mesh, n, count), std, spec: r, gain };
 }
@@ -204,9 +204,9 @@ function releaseRibbon(scene: Scene, r: Ribbon): void {
   r.mesh.dispose();
 }
 
-/** Catmull-Rom through `count` points of `src` from `si`, `steps` pieces per segment, into `out` from `oi` (joint.ts resampleCurve). */
-function resample(src: Float32Array, si: number, count: number, out: Float32Array, oi: number, steps: number): void {
-  let o = oi;
+/** Catmull-Rom through `count` points of `src` from `si`, `steps` pieces per segment, into `out` (joint.ts resampleCurve). */
+function resample(src: Float32Array, si: number, count: number, out: Float32Array, steps: number): void {
+  let o = 0;
   for (let i = 0; i < count - 1; i++) {
     const a = si + Math.max(0, i - 1) * 3;
     const b = si + i * 3;
@@ -232,16 +232,16 @@ function resample(src: Float32Array, si: number, count: number, out: Float32Arra
 }
 
 /** Flat unit normals across a curve of `n` points (0 where it has no heading), two per point. */
-function normals(curve: Float32Array, ci: number, n: number, out: Float32Array, oi: number): void {
-  out[oi] = 0;
-  out[oi + 1] = 0;
+function normals(curve: Float32Array, n: number, out: Float32Array): void {
+  out[0] = 0;
+  out[1] = 0;
   for (let p = 1; p < n; p++) {
-    const a = ci + Math.min(n - 1, p + 1) * 3;
-    const b = ci + (p - 1) * 3;
+    const a = Math.min(n - 1, p + 1) * 3;
+    const b = (p - 1) * 3;
     const tx = curve[a] - curve[b];
     const tz = curve[a + 2] - curve[b + 2];
     const len = Math.sqrt(tx * tx + tz * tz);
-    const o = oi + p * 2;
+    const o = p * 2;
     if (len < 1e-5) {
       out[o] = 0;
       out[o + 1] = 0;
@@ -269,9 +269,7 @@ function waveTable(w: SwarmWave, n: number): Float32Array {
 /** The curve swayed sideways by a wave travelling down it, into `out` from `oi`. */
 function sway(
   curve: Float32Array,
-  ci: number,
   nrm: Float32Array,
-  ni: number,
   n: number,
   table: Float32Array,
   cosC: number,
@@ -280,12 +278,12 @@ function sway(
   oi: number
 ): void {
   for (let p = 0; p < n; p++) {
-    const c = ci + p * 3;
+    const c = p * 3;
     const o = oi + p * 3;
     const off = table[p * 2] * cosC - table[p * 2 + 1] * sinC;
-    out[o] = curve[c] + nrm[ni + p * 2] * off;
+    out[o] = curve[c] + nrm[p * 2] * off;
     out[o + 1] = curve[c + 1];
-    out[o + 2] = curve[c + 2] + nrm[ni + p * 2 + 1] * off;
+    out[o + 2] = curve[c + 2] + nrm[p * 2 + 1] * off;
   }
 }
 
@@ -313,13 +311,17 @@ interface SkullMesh {
 /** One wave's meshes: the body + wisps ribbon, the spine ribbon, the skull meshes. Pooled between casts. */
 interface Rig {
   scene: Scene;
-  opts: SpiritSwarmOptions;
+  // Pooled rigs must never retain the cast's seek/track callbacks.
+  opts: Pick<SpiritSwarmOptions, 'body' | 'wisps' | 'spine' | 'skull'>;
+  curve: Float32Array;
+  nrm: Float32Array;
   count: number;
   n: number;
   body: Ribbon;
   spine: Ribbon;
   bodyTable: Float32Array;
   wispTables: Float32Array[];
+  wispPhases: Float64Array;
   skulls: SkullMesh[];
   skullMats: { mat: StandardMaterial; colour: RGB; max: number; cover: number }[];
   active: boolean;
@@ -337,32 +339,37 @@ const skullMatrix = new Matrix();
 function buildRig(scene: Scene, at: Vector3, opts: SpiritSwarmOptions, count: number, n: number): Rig {
   const wisps = opts.wisps.waves.length;
   const wispRatio = opts.wisps.width / opts.body.width;
-  const bodyWidths: number[] = [];
-  const spineWidths: number[] = [];
-  for (let i = 0; i < count; i++) {
+  const stride = n * 2;
+  const group = stride * (1 + wisps);
+  const bodyWidths = new Array<number>(count * group);
+  const spineWidths = new Array<number>(count * stride);
+  const wispShape = opts.wisps.taper ?? {};
+  // Taper is identical for all spirits and wisps within a wave.
+  if (count) {
     for (let p = 0; p < n; p++) {
-      const w = taper(p / (n - 1), opts.body.taper);
-      bodyWidths.push(w, w);
+      const u = p / (n - 1);
+      const j = p * 2;
+      bodyWidths[j] = bodyWidths[j + 1] = taper(u, opts.body.taper);
+      spineWidths[j] = spineWidths[j + 1] = taper(u, opts.spine.taper);
+      if (wisps) bodyWidths[stride + j] = bodyWidths[stride + j + 1] = taper(u, wispShape) * wispRatio;
     }
-    for (let k = 0; k < wisps; k++) {
-      for (let p = 0; p < n; p++) {
-        const w = taper(p / (n - 1), opts.wisps.taper ?? {}) * wispRatio;
-        bodyWidths.push(w, w);
-      }
-    }
-    for (let p = 0; p < n; p++) {
-      const w = taper(p / (n - 1), opts.spine.taper);
-      spineWidths.push(w, w);
+    for (let k = 2; k <= wisps; k++) bodyWidths.copyWithin(k * stride, stride, 2 * stride);
+    for (let i = 1; i < count; i++) {
+      bodyWidths.copyWithin(i * group, 0, group);
+      spineWidths.copyWithin(i * stride, 0, stride);
     }
   }
   const rig: Rig = {
     scene,
-    opts,
+    opts: { body: opts.body, wisps: opts.wisps, spine: opts.spine, skull: opts.skull },
+    curve: new Float32Array(n * 3),
+    nrm: new Float32Array(n * 2),
     count,
     n,
     body: darkRibbon(scene, at, count * (1 + wisps), n, bodyWidths, opts.body),
     spine: darkRibbon(scene, at, count, n, spineWidths, opts.spine),
     bodyTable: waveTable(opts.body.wave, n),
+    wispPhases: new Float64Array(wisps * 2),
     wispTables: opts.wisps.waves.map(w => waveTable(w, n)),
     skulls: [],
     skullMats: [],
@@ -527,12 +534,8 @@ function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandl
     hist[i * 3 + 2] = at.z;
   }
   const fhist = hist.slice();
-  const curve = new Float32Array(count * n * 3);
-  const fcurve = new Float32Array(count * n * 3);
-  const nrm = new Float32Array(count * n * 2);
-  const fnrm = new Float32Array(count * n * 2);
   const rig = acquireRig(scene, at, opts, count, n);
-  const { body, spine, bodyTable, wispTables, skulls, skullMats } = rig;
+  const { curve, nrm, body, spine, bodyTable, wispTables, wispPhases, skulls, skullMats } = rig;
 
   let t = 0;
   let sinceSample = 0;
@@ -626,22 +629,30 @@ function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandl
       const cb = t * opts.body.wave.speed;
       const cosB = Math.cos(cb);
       const sinB = Math.sin(cb);
+      if (bodyPts) {
+        for (let k = 0; k < wisps; k++) {
+          const cw = t * opts.wisps.waves[k].speed;
+          wispPhases[k * 2] = Math.cos(cw);
+          wispPhases[k * 2 + 1] = Math.sin(cw);
+        }
+      }
       for (let i = 0; i < count; i++) {
-        const ci = i * n * 3;
-        const ni = i * n * 2;
-        resample(hist, i * hn * 3, hn, curve, ci, steps);
-        normals(curve, ci, n, nrm, ni);
-        resample(fhist, i * hn * 3, hn, fcurve, ci, steps);
-        normals(fcurve, ci, n, fnrm, ni);
+        const bi = i * perSpirit * n * 3;
+        // Commit the head before reusing the rig's single curve for its followers.
         if (bodyPts) {
-          const bi = i * perSpirit * n * 3;
-          sway(curve, ci, nrm, ni, n, bodyTable, cosB, sinB, bodyPts, bi);
+          resample(hist, i * hn * 3, hn, curve, steps);
+          normals(curve, n, nrm);
+          sway(curve, nrm, n, bodyTable, cosB, sinB, bodyPts, bi);
+        }
+        if (!spinePts && !(bodyPts && wisps)) continue;
+        resample(fhist, i * hn * 3, hn, curve, steps);
+        normals(curve, n, nrm);
+        if (bodyPts) {
           for (let k = 0; k < wisps; k++) {
-            const cw = t * opts.wisps.waves[k].speed;
-            sway(fcurve, ci, fnrm, ni, n, wispTables[k], Math.cos(cw), Math.sin(cw), bodyPts, bi + (k + 1) * n * 3);
+            sway(curve, nrm, n, wispTables[k], wispPhases[k * 2], wispPhases[k * 2 + 1], bodyPts, bi + (k + 1) * n * 3);
           }
         }
-        if (spinePts) sway(fcurve, ci, fnrm, ni, n, bodyTable, cosB, sinB, spinePts, ci);
+        if (spinePts) sway(curve, nrm, n, bodyTable, cosB, sinB, spinePts, i * n * 3);
       }
       body.lines?.write();
       spine.lines?.write();

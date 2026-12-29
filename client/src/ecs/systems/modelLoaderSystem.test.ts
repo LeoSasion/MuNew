@@ -29,7 +29,7 @@ function setup(count: number) {
   }
   const hero = { x: 0, z: 0 };
   const world = Object.assign(new ECSWorld<any>(), {
-    terrain: {},
+    terrain: {}, scene: { isDisposed: false },
     playerEntity: { transform: { pos: hero } },
   });
   const entities = Array.from({ length: count }, (_, id) =>
@@ -58,7 +58,7 @@ it('matches stable distance sorting at warp, on movement and on the final partia
   }
 });
 
-it.each(['replace', 'remove'])('disposes stale GLTF instances after %s', async action => {
+it.each(['replace', 'remove', 'dispose scene'])('disposes stale GLTF instances after %s', async action => {
   const { tick, entities: [entity], world } = setup(1);
   let finish!: (value: unknown) => void;
   loadGLTF.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
@@ -72,6 +72,8 @@ it.each(['replace', 'remove'])('disposes stale GLTF instances after %s', async a
     entity.visibility.state = 'visible';
     tick(0);
     expect(entity.modelObject).not.toBe(old);
+  } else if (action === 'dispose scene') {
+    world.scene.isDisposed = true;
   } else {
     world.remove(entity);
   }

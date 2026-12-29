@@ -121,31 +121,27 @@ export const RenderSystem: ISystemFactory = world => {
           ultraOutlaw,
           world.gameTime.TotalGameTime.TotalSeconds * 1000
         );
-        const debuffLight =
-          debuffBodyLight(entity.buffs, player) ??
-          (ultraOutlaw ? OUTLAW_ULTRA_LIGHT : outlawLight);
-        modelObject.setBrightBody(debuffBrightBody(entity.buffs, player));
-        if (debuffLight) {
-          modelObject.Light.set(debuffLight[0], debuffLight[1], debuffLight[2]);
-        } else if (!modelObject.FixedLight) {
-          const light = world.getTerrainLight(transform.pos.x, transform.pos.z);
-          const self = modelObject.SelfLight;
-
-          modelObject.Light.set(
-            light.x + self.x,
-            light.y + self.y,
-            light.z + self.z
-          );
-        }
-
-        // Poison and Freeze replace the body's light while they hold: monsters (0.3, 1, 0.8) with both,
-        // player parts (0.3, 1, 1) (ZzzObject.cpp:1083-1094, :10134-10159).
         const buffs = entity.buffs;
-        if (buffs && (buffs.has(POISONED) || buffs.has(FROZEN)) && (entity.playerAnimation || entity.monsterAnimation)) {
-          const both = buffs.has(POISONED) && buffs.has(FROZEN);
-          if (both) modelObject.Light.set(0.3, 1, entity.playerAnimation ? 1 : 0.8);
-          else if (buffs.has(POISONED)) modelObject.Light.set(0.3, 1, 0.5);
+        modelObject.setBrightBody(debuffBrightBody(buffs, player));
+        // These overrides replace the terrain/outlaw result. Resolve them
+        // before sampling the terrain and write the body's light only once.
+        const animated = player || !!entity.monsterAnimation;
+        const poison = animated && buffs?.has(POISONED);
+        const frozen = animated && buffs?.has(FROZEN);
+        if (poison || frozen) {
+          if (poison && frozen) modelObject.Light.set(0.3, 1, player ? 1 : 0.8);
+          else if (poison) modelObject.Light.set(0.3, 1, 0.5);
           else modelObject.Light.set(0.3, 0.5, 1);
+        } else {
+          const tint = debuffBodyLight(buffs, player) ??
+            (ultraOutlaw ? OUTLAW_ULTRA_LIGHT : outlawLight);
+          if (tint) {
+            modelObject.Light.set(tint[0], tint[1], tint[2]);
+          } else if (!modelObject.FixedLight) {
+            const light = world.getTerrainLight(transform.pos.x, transform.pos.z);
+            const self = modelObject.SelfLight;
+            modelObject.Light.set(light.x + self.x, light.y + self.y, light.z + self.z);
+          }
         }
 
         toRenderAngles(transform.rot, v3Temp);

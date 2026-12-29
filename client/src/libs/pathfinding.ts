@@ -30,7 +30,7 @@ export type Pathfinding<TValue> = {
 export function createPathfinding<TValue = number>(
   mapInfo: MapInfo
 ): Pathfinding<TValue> {
-  // Graph copies each column, so construction needs only one input column.
+  // Equal columns share one internal snapshot until first use.
   const open = new Array<number>(mapInfo.height).fill(1);
   const graph = new Graph(new Array(mapInfo.width).fill(open), { diagonal: true });
 
@@ -39,14 +39,16 @@ export function createPathfinding<TValue = number>(
    * the edge (the camera sees beyond tile 255) becomes a walk to the edge
    * tile instead of an out-of-range read that threw.
    */
-  function posToIndex(v3: IVector2Like): [number, number] {
-    let { x, y } = v3;
-    x += 0.5;
-    y += 0.5;
-    const i = Math.min(Math.max(Math.floor(x), 0), mapInfo.width - 1);
-    const j = Math.min(Math.max(Math.floor(y), 0), mapInfo.height - 1);
-    return [i, j];
+  function tile(value: number, size: number) {
+    return Math.min(Math.max(Math.floor(value + 0.5), 0), size - 1);
   }
+
+  function posToIndex({ x, y }: IVector2Like): [number, number] {
+    return [tile(x, mapInfo.width), tile(y, mapInfo.height)];
+  }
+
+  const nodeAt = ({ x, y }: IVector2Like) =>
+    graph.getNode(tile(x, mapInfo.width), tile(y, mapInfo.height));
 
   function indexToV3(ind: [number, number]): IVector2Like {
     return { x: ind[0], y: ind[1] };
@@ -72,24 +74,22 @@ export function createPathfinding<TValue = number>(
     posToIndex,
     indexToPos: indexToV3,
     search: (from, to, options) => {
-      const startPoint = posToIndex(from);
-      const finishPoint = posToIndex(to);
-      const start = graph.getNode(...startPoint)!;
-      const finish = graph.getNode(...finishPoint)!;
+      const start = nodeAt(from)!;
+      const finish = nodeAt(to)!;
       // `closest`: a click on (or walled off from) an unwalkable tile still
       // walks the hero as far toward it as the map allows, the way the
       // original's `PathFinding2` does, instead of ignoring the click.
-      const result = astar.search(graph, start, finish, {
-        closest: true,
-        ...options,
-      });
-
-      const path = [indexToV3(startPoint)];
-      for (const node of result) path.push({ x: node.x, y: node.y });
-      return path;
+      const goal = astar.searchEnd(graph, start, finish, { closest: true, ...options });
+      // Project the parent chain directly into the caller-owned path, including
+      // the origin even when the exact destination could not be reached.
+      const path: IVector2Like[] = [];
+      for (let node: GridNode | null = goal ?? start; node; node = node.parent) {
+        path.push({ x: node.x, y: node.y });
+      }
+      return path.reverse();
     },
     getNode,
-    findNode: point => getNode(...posToIndex(point)),
+    findNode: point => nodeAt(point) as GridNode<TValue> | undefined,
     generateString: () => {
       let s = '';
       for (let x = 0; x < mapInfo.width; x++) {
@@ -117,10 +117,6 @@ export function createPathfinding<TValue = number>(
     indexToId,
     applyOpenedPatch: ids => patch(ids, 1),
     applyClosedPatch: ids => patch(ids, 0),
-    clear: () => {
-      for (let x = 0; x < mapInfo.width; x++) {
-        for (let y = 0; y < mapInfo.height; y++) graph.setWeight(x, y, 1);
-      }
-    },
+    clear: () => graph.resetOpen(),
   };
 }

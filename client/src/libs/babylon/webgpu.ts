@@ -33,6 +33,16 @@ async function compiler(name: 'glslang' | 'twgsl', script: string, wasm: string)
 // terrain sampling would blend in black for every other layer. Complete
 // the chain on the same encoder on upload, quality changes and restore.
 class ClientWebGPUEngine extends WebGPUEngine {
+  // Babylon 7.51.1 restores uniforms and storage buffers on WebGPU, but
+  // only Engine (WebGL) rebuilds the scenes' vertex and index buffers.
+  override _rebuildBuffers(): void {
+    for (const scene of [...this.scenes, ...this._virtualScenes]) {
+      scene.resetCachedMaterial();
+      scene._rebuildGeometries();
+    }
+    super._rebuildBuffers();
+  }
+
   override _generateMipmaps(texture: InternalTexture, encoder?: GPUCommandEncoder) {
     super._generateMipmaps(texture, encoder);
     if (!texture.is2DArray) return;

@@ -131,6 +131,17 @@ describe('renderer selection', () => {
     expect(compare).toHaveBeenCalledTimes(2);
   });
 
+  it('recovers if the cached WebGL winner can no longer initialize', async () => {
+    compare.mockResolvedValueOnce(samples(10, 15));
+    expect(await auto()).toBe(webgl);
+    gl.mockImplementationOnce(() => { throw Error('no gl'); });
+    expect(await auto()).toBe(webgpu);
+    expect(JSON.parse(data.get(result)!).backend).toBe('webgpu');
+    expect(await auto()).toBe(webgpu);
+    expect(gl).toHaveBeenCalledTimes(2);
+    expect(compare).toHaveBeenCalledOnce();
+  });
+
   it('keeps the available backend if WebGL cannot initialize', async () => {
     gl.mockImplementationOnce(() => { throw Error('no gl'); });
     expect(await auto()).toBe(webgpu);

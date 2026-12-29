@@ -148,6 +148,16 @@ interface Layer {
   matrices: Float32Array;
 }
 
+// Keep Babylon's full CPU copy intact for context restoration. Stamps
+// never move after placement, so no older matrices need to be sent again.
+function upload(layer: Layer, first: number): void {
+  const buffer = layer.mesh.getVertexBuffer('world0')?.getBuffer();
+  if (!buffer) return;
+  const start = first * 16;
+  const data = layer.matrices.subarray(start, layer.count * 16);
+  layer.mesh.getEngine().updateDynamicVertexBuffer(buffer, data, data.byteOffset);
+}
+
 function spawn(scene: Scene, _at: Vector3, opts: StampsOptions): StampsHandle {
   const world = Store.world;
   const scale = opts.scale ?? 1;
@@ -185,21 +195,22 @@ function spawn(scene: Scene, _at: Vector3, opts: StampsOptions): StampsHandle {
     return layer;
   };
 
-  const place = (at: Vector3, angle: readonly [number, number, number], alpha: number): void => {
+  const place = (at: Vector3, angle: readonly [number, number, number], alpha: number, immediate: boolean): void => {
     const layer = layerFor(alpha);
     if (!layer || layer.count >= CAPACITY) return;
     Matrix.ComposeToRef(s, muAngle(angle, q), at, m);
     m.copyToArray(layer.matrices, layer.count * 16);
     layer.count++;
     layer.mesh.thinInstanceCount = layer.count;
-    layer.mesh.thinInstanceBufferUpdated('matrix');
+    if (immediate) upload(layer, layer.count - 1);
   };
 
   void bake(scene, opts.model, opts.mesh).then(b => {
     if (disposed || !b) return;
     baked = b;
-    for (const e of queued) place(e.at, e.angle, e.alpha);
+    for (const e of queued) place(e.at, e.angle, e.alpha, false);
     queued.length = 0;
+    for (const layer of layers) upload(layer, 0);
   });
 
   const handle = live.push({
@@ -228,7 +239,7 @@ function spawn(scene: Scene, _at: Vector3, opts: StampsOptions): StampsHandle {
     stop: () => handle.stop(),
     add(at, angle, alpha = 1) {
       if (!handle.alive || alpha <= 0) return;
-      if (baked) place(at, angle, alpha);
+      if (baked) place(at, angle, alpha, true);
       else queued.push({ at: at.clone(), angle: [angle[0], angle[1], angle[2]], alpha });
     },
   };

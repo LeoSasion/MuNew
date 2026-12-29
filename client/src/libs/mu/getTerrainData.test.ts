@@ -1,0 +1,114 @@
+import { beforeEach, expect, it, vi } from 'vitest';
+import type { Scene } from '../babylon/exports';
+
+const io = vi.hoisted(() => ({
+  gpu: false, light: vi.fn(), tiles: vi.fn(), array: vi.fn(), ground: vi.fn(),
+  water: vi.fn(), grass: vi.fn(), onDispose: vi.fn(),
+}));
+vi.mock('../../common/devSeams', () => ({ devQuery: () => io.gpu ? 'gpu' : null }));
+vi.mock('../../common/lightingQuality', () => ({ lightingTier: () => null }));
+vi.mock('../../common/worldAssets', () => ({ assetWorldNum: () => 1 }));
+vi.mock('../../common/terrain/getTilesList', () => ({ getTilesList: () => ['a', 'b'] }));
+vi.mock('../../common/utils', () => ({
+  createOZJTexture: io.tiles, readOJZBufferAsJPEGBuffer: io.light,
+}));
+vi.mock('./prefetchWorld', () => ({
+  terrainFilesFor: () => Array(7).fill(0), consumeTerrainFile: () => new Uint8Array(32),
+}));
+vi.mock('./terrainParseClient', () => ({
+  parseTerrainBulk: async () => ({}), parseTerrainLightOffThread: async () => new Float32Array(),
+  parseTerrainLightJpegOffThread: async () => new Float32Array(), buildGroundOffThread: io.ground,
+}));
+vi.mock('./terrainMaterial', () => ({ USE_TILE_TEXTURE_ARRAY: true, createTerrainMaterial() {} }));
+vi.mock('./tileTextureArray', () => ({ createTileTextureArray: io.array }));
+vi.mock('./terrainWater', () => ({
+  terrainWaterFor: () => ({}), loadTerrainWaterFlipbook: io.water, createTerrainWaterRuntime() {},
+  disposeTerrainWaterFrames: (frames: { dispose(): void }[]) => frames.forEach(f => f.dispose()),
+}));
+vi.mock('./terrainGrassCards', () => ({ loadGrassCards: io.grass }));
+vi.mock('./terrainGrass', () => ({ installGrassField() {} }));
+vi.mock('./terrainPick', () => ({ TerrainPicker: class {}, TERRAIN_MESH_PICK: false }));
+vi.mock('./terrainHeightMap', () => ({ updateTerrainHeightMap() {} }));
+vi.mock('./terrainOverlay', () => ({ terrainOverlaysFor() {} }));
+vi.mock('./terrainEdge', () => ({}));
+vi.mock('./customGroundMesh', () => ({
+  createGroundMesh: () => ({ onDisposeObservable: { addOnce: io.onDispose } }),
+}));
+vi.mock('../../common/terrainDynamicLight', () => ({ initTerrainDynamicLight() {}, packBakedTerrainLight() {} }));
+vi.mock('../../maps', () => ({ maps: { cutoutTileFor() {} } }));
+vi.mock('../../consts', () => ({ DEBUG_SHOW_TERRAIN_ATTRIBUTES: false }));
+vi.mock('../babylon/exports', () => ({ Vector3: class {} }));
+
+const scene = {} as Scene;
+const texture = () => ({ dispose: vi.fn() });
+const array = texture(), frame = texture(), ramp = texture(), tile = texture(), light = texture();
+beforeEach(() => {
+  vi.resetModules();
+  vi.resetAllMocks();
+  io.gpu = false;
+  io.array.mockResolvedValue({ texture: array });
+  io.water.mockResolvedValue([frame]);
+  io.grass.mockResolvedValue({ ramp });
+  io.ground.mockResolvedValue({});
+  io.light.mockResolvedValue({ Texture: light, BufferFloat: new Float32Array() });
+  io.tiles.mockResolvedValue(tile);
+});
+
+it('releases all prepared textures when superseded before installation', async () => {
+  const { prepareTerrain, disposePreparedTerrain } = await import('./getTerrainData');
+  const data = await prepareTerrain(scene, 0);
+  expect(io.tiles).not.toHaveBeenCalled();
+  disposePreparedTerrain(data);
+  for (const t of [array, frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the grass ramp alive until its terrain is unloaded', async () => {
+  const { getTerrainData } = await import('./getTerrainData');
+  await getTerrainData({ scene } as Parameters<typeof getTerrainData>[0], 0);
+  expect(ramp.dispose).not.toHaveBeenCalled();
+  for (const [callback] of io.onDispose.mock.calls) callback();
+  expect(ramp.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('observes a ground failure while grass is still loading and frees late resources', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  const failure = new Error('ground');
+  io.ground.mockRejectedValue(failure);
+  io.grass.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ramp }), 5)));
+  await expect(prepareTerrain(scene, 0)).rejects.toBe(failure);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  for (const t of [array, frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('releases water if grass fails', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  io.grass.mockRejectedValue(new Error('grass'));
+  await expect(prepareTerrain(scene, 0)).rejects.toThrow('grass');
+  expect(frame.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('handles a synchronous malformed tile after a valid decode has started', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  io.array.mockResolvedValue(null);
+  io.tiles.mockResolvedValueOnce(tile).mockImplementationOnce(() => { throw new Error('bad tile'); });
+  await expect(prepareTerrain(scene, 0)).rejects.toThrow('bad tile');
+  expect(tile.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('frees GPU light data if tile loading fails', async () => {
+  io.gpu = true;
+  const { prepareTerrain } = await import('./getTerrainData');
+  io.tiles.mockRejectedValueOnce(new Error('tile'));
+  await expect(prepareTerrain(scene, 0)).rejects.toThrow('tile');
+  for (const t of [tile, light]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('frees both tiles if GPU light loading fails', async () => {
+  io.gpu = true;
+  const { prepareTerrain } = await import('./getTerrainData');
+  const second = texture();
+  io.tiles.mockResolvedValueOnce(second);
+  io.light.mockRejectedValue(new Error('light'));
+  await expect(prepareTerrain(scene, 0)).rejects.toThrow('light');
+  for (const t of [tile, second]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});

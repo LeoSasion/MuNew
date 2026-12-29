@@ -33,6 +33,7 @@ import {
   WHITE,
   darkCardGain,
   effectTexture,
+  reportTextureError,
   keepDepthForEffects,
   lightCardGain,
   luma,
@@ -136,7 +137,7 @@ function materialFor(scene: Scene, texture: string, dark: boolean): StandardMate
     } else {
       mat.diffuseTexture = tex;
     }
-  });
+  }).catch(reportTextureError);
   mat.onDisposeObservable.addOnce(() => {
     dead = true;
     own?.dispose();
