@@ -72,12 +72,12 @@ type ModelDownload = Original & { group: string; catalog: string; parts: string[
 // group, so repeated images are charged once and a single expensive atlas
 // cannot turn a small map selection into a larger download.
 function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
-  if (!prefs.models || group.kind !== 'map') return;
+  if (!prefs.models || !['core', 'monsters', 'map'].includes(group.kind)) return;
   const choices = new Map<string, Variant[]>();
   const unique = new Set<string>();
   let old = 0, cost = 0;
   for (const [dir, rows] of group.dirs) {
-    const match = /^\.\/game-assets\/(Object[0-9]+)\/$/.exec(dir);
+    const match = /^\.\/game-assets\/(Object[0-9]+|Monster|NPC)\/$/.exec(dir);
     if (!match) continue;
     for (const [name, bytes, packed, ids] of rows) {
       if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 ||

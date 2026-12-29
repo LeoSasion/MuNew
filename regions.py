@@ -19,7 +19,7 @@ FORMAT = 'munew-regions-1'
 WORLD = re.compile(r'World[0-9]{1,10}')
 NATIVE = re.compile(r'(?:game-assets(?:-v097d)?/(?:World|Object)|Data(?:-v097d)?/World)'
                     r'([0-9]{1,10})(?:/|$)')
-INDEX = re.compile(r'munew-(models/Object|terrain/World)([0-9]{1,10})\.json')
+INDEX = re.compile(r'munew-(?:(models/Object|terrain/World)([0-9]{1,10})|models/(?:Monster|NPC))\.json')
 MAX_CATALOG = 4 * 1024 * 1024
 
 
@@ -62,7 +62,7 @@ def cache_owners(root, files):
                     tile = re.fullmatch(r'world([0-9]{1,10})/mini_map\.ozt', path.lower())
                     claim(prefix + image, 'World' + tile[1] if tile else 'core')
                 continue
-            group = 'World' + match[2]
+            group = 'World' + match[2] if match[2] else 'core'
             claim(name, group)
             if prefix == 'munew-terrain/':
                 for key, *_ in data['files'].values():

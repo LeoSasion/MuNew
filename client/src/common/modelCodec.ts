@@ -1,0 +1,120 @@
+// Lossless counterpart of model_codec.py. The output is still the original
+// GLB, including JSON spelling, alignment, signed zeros and all key times.
+export const maxModel = 8 * 1024 * 1024;
+const bindings = new Map<string, Uint8Array>();
+let retained = 0;
+
+function integer(value: unknown, low: number, high: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= low && value <= high;
+}
+
+// Only immutable serialized skin/channel maps are reusable between models.
+// Never share the live joints, transforms, animation state or returned bytes.
+function binding(signature: unknown) {
+  if (!Array.isArray(signature) || !integer(signature.length, 1, 1024)) return;
+  const skin = signature[0] === -1;
+  if (skin ? signature.length !== 3 || !integer(signature[1], 0, 65535) ||
+      !integer(signature[2], 1, 1024) : !signature.every(n => integer(n, 0, 131071))) return;
+  const key = signature.join(',');
+  let result = bindings.get(key);
+  if (result) {
+    bindings.delete(key);
+  } else {
+    const value = skin ? {
+      skeleton: signature[1],
+      joints: Array.from({ length: signature[2] }, (_, i) => signature[1] + i),
+    } : signature.map((code, sampler) => ({
+      sampler, target: { node: code >> 1, path: code & 1 ? 'rotation' : 'translation' },
+    }));
+    result = new TextEncoder().encode(JSON.stringify(value));
+    retained += result.length;
+    while (retained > 256 * 1024 || bindings.size >= 128) {
+      const [id, bytes] = bindings.entries().next().value!;
+      bindings.delete(id);
+      retained -= bytes.length;
+    }
+  }
+  bindings.set(key, result);
+  return result;
+}
+
+type Table = {
+  width: number; count: number; unique: number; unit: number;
+  ids: number; data: number; row: number; next: number;
+};
+
+export function decodeModelBody(source: Uint8Array, size: number): Uint8Array | undefined {
+  if (!integer(size, 28, maxModel) || !integer(source.length, 5, maxModel)) return;
+  const length = new DataView(source.buffer, source.byteOffset, 4).getUint32(0, true);
+  if (!integer(length, 1, Math.min(1024 * 1024, source.length - 4))) return;
+  let header;
+  try {
+    header = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(source.subarray(4, 4 + length)));
+  } catch {
+    return;
+  }
+  if (!Array.isArray(header) || header.length !== 3) return;
+  const [layouts, signatures, ranges] = header;
+  if (!Array.isArray(layouts) || layouts.length > 64 ||
+      !Array.isArray(signatures) || signatures.length > 256 ||
+      !Array.isArray(ranges) || !integer(ranges.length, 1, 32768)) return;
+
+  const tables: Table[] = [];
+  let literal = 4 + length, bytes = 0;
+  for (const layout of layouts) {
+    if (!Array.isArray(layout) || layout.length !== 4) return;
+    const [width, count, unique, unit] = layout;
+    if ((width !== 4 && !integer(width, 12, 64)) || !integer(count, 1, 262144) ||
+        !integer(unique, 0, Math.min(65535, count - 1)) ||
+        (unit !== width && unit !== 4 && unit !== 1) || width % unit) return;
+    const ids = literal;
+    const data = ids + (unique ? count * (unique <= 255 ? 1 : 2) : 0);
+    literal = data + width * (unique || count);
+    bytes += width * count;
+    if (literal > source.length || bytes > size) return;
+    tables.push({ width, count, unique, unit, ids, data, row: 0, next: 0 });
+  }
+
+  const maps = new Map<number, Uint8Array>();
+  const out = new Uint8Array(size);
+  let pos = 0;
+  for (const span of ranges) {
+    if (!Array.isArray(span) || span.length !== 3) return;
+    const [gap, n, id] = span;
+    if (!integer(gap, 0, source.length - literal) || !integer(n, 1, size - pos - gap) ||
+        !integer(id, -signatures.length, tables.length - 1)) return;
+    out.set(source.subarray(literal, literal + gap), pos);
+    literal += gap;
+    pos += gap;
+    if (id < 0) {
+      const value = maps.get(id) ?? binding(signatures[-id - 1]);
+      if (value?.length !== n) return;
+      maps.set(id, value);
+      out.set(value, pos);
+      pos += n;
+      continue;
+    }
+
+    const t = tables[id];
+    const { width, count, unique, unit, ids, data } = t;
+    if (n % width || n / width > count - t.row) return;
+    const end = pos + n;
+    const stride = unit * (unique || count);
+    while (pos < end) {
+      let index = t.row++;
+      if (unique) {
+        const distance = source[ids + index] | (unique > 255 ? source[ids + count + index] << 8 : 0);
+        index = distance ? t.next - distance : t.next++;
+        if (index < 0 || index >= unique) return;
+      }
+      // Rows are stored verbatim or split into byte/word columns. Read
+      // straight into the final buffer, even when a table spans many clips.
+      for (let p = data + unit * index, j = 0; j < width; j += unit, p += stride)
+        for (let b = 0; b < unit; b++) out[pos++] = source[p + b];
+    }
+  }
+  if (maps.size !== signatures.length || tables.some(t => t.row !== t.count || t.next !== t.unique) ||
+      size - pos !== source.length - literal) return;
+  out.set(source.subarray(literal), pos);
+  return out;
+}

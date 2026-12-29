@@ -1,19 +1,30 @@
-const maxModel = 8 * 1024 * 1024;
+import { decodeModelBody, maxModel } from './modelCodec.ts';
+
 const keyPattern = /^[0-9a-f]{32}$/;
 const maxBundle = 256 * 1024;
 // A string body is a v96 standalone model with empty image slots. Bundles
 // omit those slots. Numeric image references address the same inflated bundle.
 export type Bundle = readonly [key: string, offset: number, total: number];
+type PackedBody = readonly [key: string, inflated: number];
 export type Part = readonly [offset: number, length: number, image: string | number];
-export type Recipe = readonly [sha: string, body: string | Bundle, size: number, parts: readonly Part[]];
+export type Recipe = readonly [sha: string, body: string | Bundle | PackedBody, size: number, parts: readonly Part[]];
+
+export function bodySize(body: Recipe[1], size: number) {
+  return typeof body === 'string' ? size : body.length === 2 ? body[1] : body[2];
+}
 
 export function valid(value: unknown): value is Recipe {
   if (!Array.isArray(value) || value.length !== 4) return false;
   const [sha, body, size, parts] = value;
   if (!Number.isSafeInteger(size) || size < 28 || size > maxModel ||
       typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha) ||
-      !Array.isArray(parts) || parts.length < 1 || parts.length > 64) return false;
-  if (typeof body === 'string') {
+      !Array.isArray(parts) || parts.length > 64) return false;
+  const packed = Array.isArray(body) && body.length === 2;
+  if (!packed && !parts.length) return false;
+  if (packed) {
+    if (typeof body[0] !== 'string' || !keyPattern.test(body[0]) ||
+        !Number.isSafeInteger(body[1]) || body[1] < 5 || body[1] > maxModel) return false;
+  } else if (typeof body === 'string') {
     if (!keyPattern.test(body)) return false;
   } else if (!Array.isArray(body) || body.length !== 3 || typeof body[0] !== 'string' ||
       !keyPattern.test(body[0]) || !Number.isSafeInteger(body[1]) || body[1] < 0 ||
@@ -28,14 +39,14 @@ export function valid(value: unknown): value is Recipe {
     if (typeof key === 'string') {
       if (!keyPattern.test(key)) return false;
     } else {
-      if (typeof body === 'string' || !Number.isSafeInteger(key) || key < 0 || key + n > body[2])
+      if (packed || typeof body === 'string' || !Number.isSafeInteger(key) || key < 0 || key + n > body[2])
         return false;
       firstImage = Math.min(firstImage, key);
     }
     end = at + n;
     compact -= n;
   }
-  if (typeof body === 'string') return true;
+  if (packed || typeof body === 'string') return true;
   const last = body[1] + compact;
   return last <= body[2] && last <= firstImage;
 }
@@ -47,7 +58,17 @@ export function restoreModel(
   source: Uint8Array,
   tiles: readonly (Uint8Array | undefined)[]
 ): Uint8Array | undefined {
-  if (source.length !== (typeof body === 'string' ? size : body[2])) return;
+  if (source.length !== bodySize(body, size)) return;
+  if (typeof body !== 'string' && body.length === 2) {
+    const model = decodeModelBody(source, size);
+    if (!model) return;
+    for (const [i, [at, n]] of parts.entries()) {
+      const image = tiles[i];
+      if (image?.length !== n) return;
+      model.set(image, at);
+    }
+    return model;
+  }
   // The caller may mutate or transfer the result. Never expose the shared buffer.
   const model = new Uint8Array(size);
   let cursor = typeof body === 'string' ? 0 : body[1];

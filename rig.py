@@ -8,10 +8,10 @@ from pathlib import Path
 PLAYER_SHA256 = "34bf609f29b3587fb51140e83a5ed43bee3c9dfa2b3d7ad35d26a3be58c844a5"
 
 
-def _encode(header, data):
+def _encode(header, data, level=6):
     meta = json.dumps(dict(header, size=len(data)), separators=(',', ':')).encode()
     meta += b' ' * (-len(meta) % 4)
-    return gzip.compress(struct.pack("<I", len(meta)) + meta + data, compresslevel=6, mtime=0)
+    return gzip.compress(struct.pack("<I", len(meta)) + meta + data, compresslevel=level, mtime=0)
 
 
 def _pack(header, data):
@@ -43,6 +43,55 @@ def _pack(header, data):
     return min(original, candidate, key=len)
 
 
+def _pack_frames(header, data):
+    """Share frame-aligned prefixes and seams using ordinary v1 float offsets."""
+    widths = [1] + [4 if rotation else 3 for _, rotation in header["targets"]]
+    rows = []
+    unique = {}
+    for _, time, count, values in header["clips"]:
+        row = []
+        for width, pos in zip(widths, [time, *values]):
+            key = width, bytes(data[4*pos:4*(pos + count*width)])
+            row.append(unique.setdefault(key, key))
+        rows.append(row)
+
+    def order(key):
+        width, track = key
+        # Group similar starting poses inside gzip's history window. Sort
+        # unsigned bits to leave signed zero and every floating payload intact.
+        return width, struct.unpack_from(f"<{width}I", track), track
+
+    bank = bytearray()
+    offsets = {}
+    previous = None
+    # Descending order places a track before all of its shorter prefixes.
+    for key in sorted(unique, key=order, reverse=True):
+        width, track = key
+        overlap = 0
+        if previous and previous[0] == width:
+            if previous[1].startswith(track):
+                offsets[key] = offsets[previous]
+                continue
+            # Consecutive actions often return to a common pose. Reference
+            # that exact tail again without removing any frame from playback.
+            step = 4 * width
+            overlap = min(len(track), len(bank) // step * step)
+            while overlap and not bank.endswith(track[:overlap]):
+                overlap -= step
+        offsets[key] = (len(bank) - overlap) // 4
+        bank.extend(track[overlap:])
+        previous = key
+
+    clips = [[name, offsets[row[0]], count, [offsets[k] for k in row[1:]]]
+             for (name, _, count, _), row in zip(header["clips"], rows)]
+    return _encode(dict(header, clips=clips), bank, level=9)
+
+
+def _smallest(header, data):
+    # A smaller bank can cost more once gzip has compressed the offset table.
+    return min(_pack(header, data), _pack_frames(header, data), key=len)
+
+
 def pack_rig(client):
     folder = Path(client) / "public/game-assets/Player"
     glb = folder / "player.glb"
@@ -72,7 +121,7 @@ def pack_rig(client):
     header = dict(scene={k: gltf[k] for k in ("asset", "nodes", "scenes")},
                   targets=[[nodes[c["target"]["node"]]["name"], c["target"]["path"] == "rotation"]
                            for c in channels], clips=clips)
-    payload = _pack(header, data)
+    payload = _smallest(header, data)
     if not packed.exists() or packed.read_bytes() != payload:
         tmp = packed.with_suffix(".rig.tmp")
         tmp.write_bytes(payload)

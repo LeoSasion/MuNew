@@ -134,7 +134,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-only", action="store_true", help="skip large client assets")
     parser.add_argument("--shared-models", action="store_true",
-                        help="generate the experimental lossless map model cache")
+                        help="generate the lossless S6 prop, monster and NPC cache")
     parser.add_argument("--shared-terrain", action="store_true",
                         help="generate the optional S6 terrain and grass cache")
     parser.add_argument("--shared-gear", action="store_true",

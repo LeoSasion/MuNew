@@ -10,15 +10,15 @@ const root = fileURLToPath(new URL('../runtime/client/public/', import.meta.url)
 const read = path => readFileSync(join(root, path));
 const requested = process.argv.slice(2);
 const windowSize = requested[0]?.startsWith('--window=') ? Number(requested.shift().slice(9)) : 0;
-assert.ok(Number.isSafeInteger(windowSize) && windowSize >= 0, 'Expected --window=N before map names');
+assert.ok(Number.isSafeInteger(windowSize) && windowSize >= 0, 'Expected --window=N before folder names');
 const maps = requested.length ? requested : readdirSync(join(root, 'game-assets'))
-  .filter(name => /^Object[0-9]+$/.test(name)).sort();
-assert.ok(maps.length && maps.every(name => /^Object[0-9]+$/.test(name)), 'Expected Object1 Object2 ...');
+  .filter(name => /^(?:Object[0-9]+|Monster|NPC)$/.test(name)).sort();
+assert.ok(maps.length && maps.every(name => /^(?:Object[0-9]+|Monster|NPC)$/.test(name)), 'Expected Object1 Object2 ... Monster NPC');
 
 let requests = 0, files = 0, restored = 0, baseline = 0, after = 0;
 globalThis.location = { search: '?sharedModels=1' };
 globalThis.fetch = async path => {
-  assert.match(path, /^\.\/munew-models\/(?:Object[0-9]+\.json|[a-f0-9]{32}\.(?:img|bin))$/);
+  assert.match(path, /^\.\/munew-models\/(?:(?:Object[0-9]+|Monster|NPC)\.json|[a-f0-9]{32}\.(?:img|bin))$/);
   const data = read(path);
   requests++;
   after += data.length;

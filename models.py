@@ -1,4 +1,4 @@
-"""Optional, lossless shared-image cache for local S6 map props."""
+"""Optional, lossless model cache for local S6 props, monsters and NPCs."""
 import base64
 from collections import Counter, defaultdict
 import gzip
@@ -9,11 +9,13 @@ import re
 import struct
 from typing import NamedTuple, Union
 
+import model_codec
 from art import publish, read_index
 
 # Keep small textures inline: a separate request can cost more than it saves.
 MIN_TEXTURE = 2048
-MAX_MODEL = 8 * 1024 * 1024
+MAX_MODEL = model_codec.MAX_MODEL
+FOLDER = re.compile(r'Object[0-9]+|Monster|NPC')
 MAX_IMAGES = 64
 MAX_BUNDLE = 256 * 1024
 MAX_EXTRA = 8 * 1024
@@ -83,7 +85,7 @@ def images(raw):
 
 class Recipe(NamedTuple):
     sha: str
-    body: Union[str, list]  # single key or [bundle key, compact offset, inflated size]
+    body: Union[str, list]  # key, [packed key, inflated size] or [bundle key, offset, total]
     size: int
     parts: list
 
@@ -207,6 +209,25 @@ def encode_catalog(entries):
     return min(raw, packed, key=len)
 
 
+def packed_model(path, raw, previous=None):
+    """Keep a transformed body only when it also pays for its catalog entry."""
+    spans = model_codec.inspect(raw)
+    if not spans:
+        return
+    # Preserve the existing texture slots and their exact offsets.
+    body = gzip.decompress(previous.data) if previous else raw
+    result = model_codec.encode(body, spans)
+    if not result:
+        return
+    data, length = result
+    old = (len(previous.data) + previous.overhead if previous
+           else len(gzip.compress(raw, compresslevel=9, mtime=0)))
+    entry = Recipe(digest(raw), [digest(data)[:32], length], len(raw),
+                   previous.entry.parts if previous else [])
+    if len(data) + entry_cost(path, entry) + 128 < old:
+        return old, data, entry
+
+
 def pack_models(client):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-models'
@@ -216,13 +237,15 @@ def pack_models(client):
     # Count across folders without keeping every map's GLBs in memory.
     uses = Counter()
     sources = {}
-    for folder in sorted(root.glob('Object*')):
-        if not re.fullmatch('Object[0-9]+', folder.name) or folder.is_symlink():
+    paths = []
+    for folder in sorted(root.glob('*')):
+        if not FOLDER.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
         sources[folder.name] = {}
         for path in sorted(folder.glob('*.glb')):
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MODEL:
                 continue
+            paths.append(path)
             regions = images(path.read_bytes())
             if regions:
                 uses.update({key for _, _, key in regions})
@@ -262,7 +285,15 @@ def pack_models(client):
 
     baseline = sum(c.old for c in candidates.values())
     chunks = set()
+    bodies = Counter(c.entry.body for c in candidates.values())
     for key, data, entries in groups(candidates, uses):
+        # Do not break up bundles or bodies already shared across files.
+        if len(entries) == 1 and bodies[key] == 1:
+            path = next(iter(entries))
+            better = packed_model(path, checked_model(path, entries[path].sha), candidates[path])
+            if better:
+                _, data, entry = better
+                key, entries = entry.body[0], {path: entry}
         name = key + '.bin'
         publish(dest / name, data)
         chunks.add(name)
@@ -274,11 +305,24 @@ def pack_models(client):
                     chunks.add(image + '.img')
             manifests[path.parent.name + '.json'][path.name] = entry
 
+    # Geometry and animation reuse also work without shared images.
+    for path in paths:
+        if path in candidates:
+            continue
+        result = packed_model(path, path.read_bytes())
+        if result:
+            old, data, entry = result
+            name = entry.body[0] + '.bin'
+            baseline += old
+            publish(dest / name, data)
+            chunks.add(name)
+            manifests[path.parent.name + '.json'][path.name] = entry
+
     # Retire only our own old files, after all new chunks and indexes are live.
     state = Path(client) / '.git/munew-models.json'
     old = read_index(state)
     for index in old:
-        if re.fullmatch(r'Object[0-9]+\.json', index):
+        if index.endswith('.json') and FOLDER.fullmatch(index[:-5]):
             manifests.setdefault(index, {})
     total = sum((dest / name).stat().st_size for name in chunks)
     for index, entries in manifests.items():

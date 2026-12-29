@@ -1,7 +1,7 @@
 import { decodeSized, matchesSha256 } from './sharedCache.ts';
-import { type Recipe, restoreModel, valid } from './modelRecipe.ts';
+import { type Recipe, bodySize, restoreModel, valid } from './modelRecipe.ts';
 
-// Optional local S6 map cache. Keep the original GLB loader, including all
+// Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
 type Catalog = Record<string, unknown>;
@@ -13,7 +13,7 @@ export const sharedModelsEnabled = (() => {
   return params.get('sharedModels') === '1' && !params.has('nogz');
 })();
 
-const catalogs = new Map<string, Promise<Catalog | null> | null>();
+const catalogs = new Map<string, Promise<Catalog | null> | number>();
 const bodies = chunkCache(6 * 1024 * 1024, true);
 const images = chunkCache(8 * 1024 * 1024, false);
 
@@ -43,10 +43,13 @@ async function decodeCatalog(response: Response): Promise<Catalog> {
 
 function catalog(folder: string, entering = false) {
   const hit = catalogs.get(folder);
-  if (hit || (hit === null && !entering)) return hit;
+  if (typeof hit === 'number') {
+    if (!entering && Date.now() < hit) return;
+  } else if (hit) return hit;
   const pending = read(folder + '.json').then(decodeCatalog).catch(() => {
-    // Retry a missing cache on the next visit to this map.
-    catalogs.set(folder, null);
+    // Character folders have no map entry event. Allow another attempt
+    // after a short cooldown, without retrying once per visible monster.
+    catalogs.set(folder, Date.now() + 30000);
     return null;
   });
   catalogs.set(folder, pending);
@@ -117,7 +120,7 @@ async function restore(entry: Recipe) {
   const [sha, body, size, parts] = entry;
   const id = typeof body === 'string' ? body : body[0];
   const [source, ...tiles] = await Promise.all([
-    bodies.get(id, typeof body === 'string' ? size : body[2]),
+    bodies.get(id, bodySize(body, size)),
     ...parts.map(([, n, key]) => typeof key === 'string' ? images.get(key, n) : undefined),
   ] as const);
   const model = restoreModel(entry, source, tiles);
@@ -130,16 +133,16 @@ async function restore(entry: Recipe) {
 }
 
 export async function sharedModel(path: string): Promise<Uint8Array | undefined> {
-  const match = /^\.\/game-assets\/(Object[0-9]+)\/([^/?#]+\.glb)$/.exec(path);
+  const match = /^\.\/game-assets\/(Object[0-9]+|Monster|NPC)\/([^/?#]+\.glb)$/.exec(path);
   if (!match || !sharedModelsEnabled) return;
   try {
-    const entry = (await catalog(match[1]))?.[match[2]];
-    if (!valid(entry)) return;
     // Preserve the download screen's warmed URLs when its worker is active.
     if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
       const options = { cacheName: 'mu-assets-v1' };
       if (await caches.match(path + '.gz', options) || await caches.match(path, options)) return;
     }
+    const entry = (await catalog(match[1]))?.[match[2]];
+    if (!valid(entry)) return;
     return await restore(entry);
   } catch {
     // Missing cache, older host, or damaged file: use normal gzip/GLB.

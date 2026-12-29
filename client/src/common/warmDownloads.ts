@@ -16,7 +16,11 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
     const bytes = await decodeSized(response, packed, false);
     if (await sha256Hex(bytes) !== key) return false;
     const raw = await decodeSized(new Response(bytes as BodyInit), decoded, true);
-    const [first, extra, links] = JSON.parse(new TextDecoder().decode(raw));
+    const graph = JSON.parse(new TextDecoder().decode(raw));
+    if (!Array.isArray(graph)) return false;
+    if (graph[0] === 'models-v2') graph.shift();
+    if (graph.length !== 3) return false;
+    const [first, extra, links] = graph;
     if (first !== index.variants.length || !Array.isArray(extra) || !Array.isArray(links)) return false;
     const entries = new Map<DownloadRow, number[]>();
     for (const [g, d, r, ...ids] of links) {
@@ -36,6 +40,16 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
   } catch {
     return false; // Missing optional index: leave every original in place.
   }
+}
+
+// Keep a single reader. Cancelling a clone on a size mismatch waits for
+// the unread sibling and can stall an upgrade to a smaller asset forever.
+// Store only the verified bytes, without transport encoding or range headers.
+function verifiedResponse(response: Response, bytes: Uint8Array) {
+  const type = response.headers.get('content-type');
+  const headers = new Headers({ 'Content-Length': String(bytes.length) });
+  if (type) headers.set('Content-Type', type);
+  return new Response(bytes as BodyInit, { headers });
 }
 
 export async function expandIcons(
@@ -65,16 +79,17 @@ export async function expandIcons(
       }
     }
     if (files !== group!.files) throw Error('Incomplete icon list');
-    return dirs;
+    return { dirs, bytes };
   }
   const hit = await cache.match(url);
-  let dirs = hit && await parse(hit).catch(() => undefined);
-  if (!dirs) {
+  let list = hit && await parse(hit).catch(() => undefined);
+  if (!list) {
     const response = await fetch(url, { signal });
-    dirs = await parse(response.clone());
-    if (!signal.aborted) await cache.put(url, response);
+    list = await parse(response);
+    if (!signal.aborted) await cache.put(url, verifiedResponse(response, list.bytes));
   }
-  return groups.map(g => g === group ? { ...g, dirs: dirs! } : g);
+  const { dirs } = list;
+  return groups.map(g => g === group ? { ...g, dirs } : g);
 }
 
 // Share each physical request across all selected groups. A failed pack is
@@ -116,32 +131,33 @@ export async function warmDownloads(
   async function store(url: string, size?: number, expected?: string): Promise<boolean> {
     if (signal.aborted) return false;
     const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear|models)\/([a-f0-9]+)\./.exec(url)?.[1];
-    async function valid(response: Response) {
-      if (!response.ok || response.headers.get('content-type')?.includes('text/html')) return false;
-      if (!key || !size) return true;
-      if (!Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024) return false;
+    async function validate(response: Response) {
+      if (!response.ok || response.headers.get('content-type')?.includes('text/html')) return;
+      if (!key || !size) return response;
+      if (!Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024) return;
       try {
-        const bytes = await decodeSized(response.clone(), size, false);
-        if (globalThis.crypto?.subtle && !(await sha256Hex(bytes)).startsWith(key)) return false;
+        const bytes = await decodeSized(response, size, false);
+        if (globalThis.crypto?.subtle && !(await sha256Hex(bytes)).startsWith(key)) return;
         if (url.endsWith('.json')) {
           const parsed = JSON.parse(new TextDecoder().decode(bytes));
-          return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
         }
-        return true;
+        return bytes;
       } catch {
-        return false;
+        return;
       }
     }
     try {
       const rev = revisions.get(url);
       if (rev) return await updateAsset(url, rev, cache, signal);
       const hit = await cache.match(url);
-      if (hit && await valid(hit)) return true;
+      if (hit && await validate(hit)) return true;
       if (signal.aborted) return false;
       if (hit) await cache.delete(url);
       const response = await fetch(url, { cache: key ? 'reload' : 'no-store', signal });
-      if (!await valid(response) || signal.aborted) return false;
-      await cache.put(url, response);
+      const checked = await validate(response);
+      if (!checked || signal.aborted) return false;
+      await cache.put(url, checked instanceof Uint8Array ? verifiedResponse(response, checked) : checked);
       return true;
     } catch {
       return false;

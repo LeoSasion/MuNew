@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { restoreModel, valid } from '../src/common/modelRecipe.ts';
+import { bodySize, restoreModel, valid } from '../src/common/modelRecipe.ts';
 import { dirname, join } from 'node:path';
 import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
@@ -73,7 +73,7 @@ export function downloadCatalog(root: string) {
     return variants.push(row) - 1;
   }
 
-  // Each GLB needs a map catalog, a body and zero or more external
+  // Each GLB needs a folder catalog, a body and zero or more external
   // images. Check the complete reconstruction before offering any of them.
   // A stale cache must never displace a working original in the downloader.
   function model(path: string, folder: string, name: string) {
@@ -97,7 +97,7 @@ export function downloadCatalog(root: string) {
         return bytes;
       }
       const source = gunzipSync(readChunk(typeof body === 'string' ? body : body[0], '.bin'),
-        { maxOutputLength: typeof body === 'string' ? size : body[2] });
+        { maxOutputLength: bodySize(body, size) });
       const tiles = parts.map(([, n, key]) => typeof key === 'string' ? readChunk(key, '.img', n) : undefined);
       const raw = restoreModel(entry, source, tiles);
       if (!raw || createHash('sha256').update(raw).digest('hex') !== sha ||
@@ -108,7 +108,7 @@ export function downloadCatalog(root: string) {
         if (id === undefined) return;
         result.push(id);
       }
-      return result;
+      return { ids: result, packed: typeof body !== 'string' && body.length === 2 };
     } catch {
       return; // Optional cache not present, unreadable or invalid.
     }
@@ -146,22 +146,28 @@ export function downloadCatalog(root: string) {
     if (!existsSync(join(root, 'munew-models'))) return;
     const first = variants.length;
     const links: number[][] = [];
+    let packedBodies = false;
     for (const [g, group] of groups.entries()) {
-      if (group.kind !== 'map') continue;
+      if (!['core', 'monsters', 'map'].includes(group.kind)) continue;
       for (const [d, [dir, rows]] of group.dirs.entries()) {
-        const folder = /^\.\/(game-assets\/(Object[0-9]+)\/)$/.exec(dir);
+        const folder = /^\.\/(game-assets\/(Object[0-9]+|Monster|NPC)\/)$/.exec(dir);
         if (!folder) continue;
         for (const [r, [name]] of rows.entries()) {
           if (!/^[^/\\?#]+\.glb$/.test(name)) continue;
-          const ids = model(folder[1] + name, folder[2], name);
-          if (ids) links.push([g, d, r, ...ids]);
+          const entry = model(folder[1] + name, folder[2], name);
+          if (!entry) continue;
+          packedBodies ||= entry.packed;
+          links.push([g, d, r, ...entry.ids]);
         }
       }
     }
     const extra = variants.splice(first);
     for (const [name, id] of ids) if (id >= first) ids.delete(name);
     if (!links.length) return;
-    const raw = Buffer.from(JSON.stringify([first, extra, links]));
+    // Older clients require a numeric first field. They will keep the GLBs
+    // instead of preloading a body they cannot decode offline.
+    const graph = packedBodies ? ['models-v2', first, extra, links] : [first, extra, links];
+    const raw = Buffer.from(JSON.stringify(graph));
     if (raw.length > 16 * 1024 * 1024) throw Error('Model index too large');
     const packed = gzipSync(raw, { level: 9 });
     const hash = createHash('sha256').update(packed).digest('hex');

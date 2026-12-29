@@ -11,7 +11,7 @@ const enabled = params.get('sharedGear') === '1' && !params.has('nogz') &&
 
 type Entry = [key: string, size: number, packed: number, costs: number[]];
 type Catalog = { sets: Record<string, Entry>; bytes: number };
-type Part = number | [length: number, stride: number, unique: number];
+type Part = number | [length: number, stride: number, unique: number, relative?: 1];
 type Recipe = [length: number, hash: string, ids: number[]];
 type Requests = Map<string, number>;
 type Models = Map<string, Uint8Array>;
@@ -64,28 +64,38 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
       check(offset <= data.length);
       return data.subarray(start, offset);
     }
-    check(Array.isArray(part) && part.length === 3);
-    const [, stride, unique] = part;
+    check(Array.isArray(part) && (part.length === 3 || (part.length === 4 && part[3] === 1)));
+    const [, stride, unique, relative] = part;
     positive(stride, 64);
     check(stride >= 24 && length % stride === 0);
     const count = length / stride;
     positive(unique, count);
-    const width = unique <= 256 ? 1 : 2;
+    const width = unique <= (relative ? 255 : 256) ? 1 : 2;
     const table = start + count * width;
     offset = table + unique * stride;
     check(offset <= data.length);
     const out = new Uint8Array(length);
-    const cuts = [0, 12, 16, 24, stride];
+    const cuts = [0, 12, 16, relative ? 23 : 24, stride];
+    // Legacy IDs are little endian. Relative distances have separate
+    // low/high bytes and zero introduces the next dictionary row.
+    const step = relative ? 1 : width;
+    const high = relative ? count : 1;
+    let next = 0;
     for (let i = 0; i < count; i++) {
-      const at = start + i * width;
-      const id = data[at] + (width === 2 ? data[at + 1] * 256 : 0);
-      check(id < unique);
+      const at = start + i * step;
+      const value = data[at] + (width === 2 ? data[at + high] * 256 : 0);
+      const id = relative ? next - value : value;
+      check(id >= 0 && id < unique);
+      if (relative && value === 0) next++;
       for (let j = 1; j < cuts.length; j++) {
         const a = cuts[j - 1], n = cuts[j] - a;
         const from = table + a * unique + id * n;
-        out.set(data.subarray(from, from + n), i * stride + a);
+        // Avoid allocating four short-lived subarray views per vertex.
+        const to = i * stride + a;
+        for (let k = 0; k < n; k++) out[to + k] = data[from + k];
       }
     }
+    check(!relative || next === unique);
     return out;
   });
   check(offset === data.length);

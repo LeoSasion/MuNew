@@ -119,6 +119,20 @@ class RegionTests(unittest.TestCase):
         regions.unpack(self.packs, full)
         self.assertEqual(snapshot(full), snapshot(self.source))
 
+    def test_prop_and_character_shared_files_belong_to_core(self):
+        body, image = 'a' * 32, 'b' * 32
+        data = json.dumps({'m.glb': ['', [body, 88], 123, [[32, 16, image]]]}).encode()
+        for folder in ('Object1', 'Monster', 'NPC'):
+            self.write(f'munew-models/{folder}.json', data)
+        self.write(f'munew-models/{body}.bin', b'body')
+        self.write(f'munew-models/{image}.img', b'image')
+        regions.pack(self.source, self.packs)
+        regions.unpack(self.packs, self.target, core_only=True)
+        common = snapshot(self.target)
+        self.assertNotIn('munew-models/Object1.json', common)
+        for name in ('Monster.json', 'NPC.json', body + '.bin', image + '.img'):
+            self.assertIn('munew-models/' + name, common)
+
     def test_unknown_cache_schema_keeps_whole_family_in_core(self):
         key = 'a' * 32
         self.write('munew-models/Object1.json', json.dumps({'m': ['', key, 123, []]}).encode())

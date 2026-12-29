@@ -50,6 +50,40 @@ class GearTests(unittest.TestCase):
             self.assertEqual(len(packed), count * width * 2 + len(data))
             self.assertEqual(int.from_bytes(packed[(count-1)*width:count*width], 'little'), count - 1)
 
+    def test_relative_distances_and_byte_ranges(self):
+        for count, stride in ((255, 24), (256, 32), (257, 36)):
+            rows = random.Random(count).randbytes(count * stride)
+            spec, packed = gear.vertices(rows * 2, stride, relative=True)
+            self.assertEqual(spec, [len(rows) * 2, stride, count, 1])
+            # The second pass reaches all the way back to row zero.
+            distances = [0] * count + list(range(count, 0, -1))
+            expected = bytes(d & 255 for d in distances)
+            if count > 255:
+                expected += bytes(d >> 8 for d in distances)
+            for a, b in ((0, 12), (12, 16), (16, 23), (23, stride)):
+                expected += b''.join(rows[i+a:i+b] for i in range(0, len(rows), stride))
+            self.assertEqual(packed, expected)
+
+    def test_rig_fragments_reused_without_reserializing_json(self):
+        rig = b'"skins":[{"skeleton":1,"joints":[1, 2]}],'
+        originals = {}
+        for i, slot in enumerate(gear.SLOTS):
+            header = (bytes([i]) * 20 + b'{"nodes":[{"name":"bone_0_root"}],' + rig +
+                      b'"animations":[{"name":"' + slot.encode() + b'"}]}  ')
+            originals[slot] = len(header), gear.digest(header), [(0, 0, header)]
+        (archive, _), = gear.candidates(originals, relative=True)
+        data = gzip.decompress(archive)
+        self.assertEqual(data.count(rig), 1)
+        start = 4 + gear.LENGTH.unpack_from(data)[0]
+        layout, files = json.loads(data[4:start])
+        blocks = []
+        for length in layout:
+            blocks.append(data[start:start+length])
+            start += length
+        for name, (_, _, ids) in files.items():
+            restored = b''.join(blocks[index] for index in ids)
+            self.assertEqual(restored, originals[name][2][0][2])
+
     def test_dedup_and_repeat_build(self):
         original = {p: p.read_bytes() for p in self.player.iterdir()}
         gear.pack_gear(self.root)

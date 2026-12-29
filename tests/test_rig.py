@@ -88,6 +88,57 @@ class RigTests(unittest.TestCase):
                 length = n * (16 if rotate else 12)
                 self.assertEqual(data[4*new:4*new+length], source[4*old:4*old+length])
 
+    def test_shared_boundary_retains_each_action_length_and_its_timestamps(self):
+        # With unsigned first-key ordering, the left motion precedes the
+        # right one. Both reference the exact same middle pose in the bank.
+        timestamps = struct.pack('<2f', 0, 1/60)
+        first, middle, last = (struct.pack('<3f', x, -0., 0.) for x in (30, 20, 10))
+        data = timestamps + first + middle + last
+        header = dict(targets=[['root', False]], clips=[
+            ['left', 0, 2, [2]], ['right', 0, 2, [5]], ['short', 0, 1, [2]],
+        ])
+        raw = gzip.decompress(rig._pack_frames(header, data))
+        size = struct.unpack_from('<I', raw)[0]
+        meta = json.loads(raw[4:4+size])
+        bank = raw[4+size:]
+        self.assertEqual(len(bank), len(data))
+        left, right, short = meta['clips']
+        self.assertEqual(left[3][0] + 3, right[3][0])
+        self.assertEqual(left[3], short[3])
+        self.assertEqual(left[1], short[1])
+        for before, after in zip(header['clips'], meta['clips']):
+            name, t, count, positions = after
+            self.assertEqual((name, count), (before[0], before[2]))
+            self.assertEqual(bank[4*t:4*(t+count)], timestamps[:4*count])
+            i, j = 4 * before[3][0], 4 * positions[0]
+            self.assertEqual(data[i:i+12*count], bank[j:j+12*count])
+
+    def test_distinguishes_bit_patterns_in_signed_zero_and_nan_frames(self):
+        # Distinct floating-point payloads must never be merged by value.
+        first = struct.pack('<4I', 0, 0x80000000, 0x7fc00001, 0x3f800000)
+        second = struct.pack('<4I', 0, 0, 0x7fc00001, 0x3f800000)
+        third = struct.pack('<4I', 0, 0, 0x7fc00002, 0x3f800000)
+        data = bytes(4) + first + second + third
+        header = dict(targets=[['root', True]], clips=[
+            [name, 0, 1, [p]] for name, p in [('a', 1), ('b', 5), ('c', 9), ('d', 1)]
+        ])
+        raw = gzip.decompress(rig._pack_frames(header, data))
+        size = struct.unpack_from('<I', raw)[0]
+        clips = json.loads(raw[4:4+size])['clips']
+        bank = raw[4+size:]
+        self.assertEqual(len(bank), len(data))
+        self.assertEqual(clips[0][3], clips[3][3])
+        for clip, expected in zip(clips, (first, second, third, first)):
+            pos = 4*clip[3][0]
+            self.assertEqual(bank[pos:pos+16], expected)
+
+    def test_compare_compressed_results_and_prefer_previous_layout_on_tie(self):
+        with patch.object(rig, '_pack', return_value=b'old'):
+            for alternative in (b'larger', b'tie', b'ok'):
+                with patch.object(rig, '_pack_frames', return_value=alternative):
+                    expected = alternative if len(alternative) < 3 else b'old'
+                    self.assertEqual(rig._smallest({}, b''), expected)
+
     def test_keep_original_when_compaction_costs_more(self):
         _, header, data = fixture(15, 2)
         with patch.object(rig, "_encode", side_effect=[b"old", b"larger"]) as encode:

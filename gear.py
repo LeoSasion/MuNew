@@ -63,29 +63,49 @@ def sections(raw):
     return result
 
 
-def vertices(data, stride):
+def split_header(header):
+    """Expose repeated rig, accessor and animation JSON without rewriting a byte."""
+    # These are split hints for the S6 exporter, not a JSON parser. An absent
+    # marker or an unexpected ordering can only change compression efficiency.
+    markers = (b'{"type":"VEC', b'{"name":"bone_0_', b'"skins":', b'"animations":',
+               b'"samplers":[{"input":', b'"channels":', b'"scenes":')
+    cuts = sorted({0, 20, len(header), *(header.find(key, 20) for key in markers)} - {-1})
+    # Sort like sections together across slots before the binary payload.
+    return [(i - len(cuts), 0, header[a:b]) for i, (a, b) in enumerate(zip(cuts, cuts[1:]))]
+
+
+def vertices(data, stride, relative=False):
     """Index identical rows, then group corresponding byte ranges for gzip."""
     rows = {}
     indices = []
     for i in range(0, len(data), stride):
         row = data[i:i+stride]
-        indices.append(rows.setdefault(row, len(rows)))
-    width = 1 if len(rows) <= 256 else 2
+        next_id = len(rows)
+        index = rows.setdefault(row, next_id)
+        # Zero introduces a row. Repeated rows tend to be nearby, even on
+        # meshes with thousands of distinct vertices.
+        indices.append(next_id - index if relative else index)
+    width = 1 if len(rows) <= (255 if relative else 256) else 2
     if len(rows) * stride + len(indices) * width >= len(data):
         return len(data), data
     packed = bytearray(struct.pack(f'<{len(indices)}{"B" if width == 1 else "H"}', *indices))
-    # Position, UV, normal and any remaining attributes. These are just
-    # contiguous bytes, so other layouts round-trip identically as well.
-    for a, b in ((0, 12), (12, 16), (16, 24), (24, stride)):
-        if b > a:
-            packed.extend(b''.join(row[a:b] for row in rows))
-    return [len(data), stride, len(rows)], packed
+    if relative and width == 2:
+        packed = packed[::2] + packed[1::2]
+    # Group normal padding with the following attributes on S6 meshes.
+    # Cuts are byte ranges only, so arbitrary layouts also round-trip.
+    tail = 23 if relative else 24
+    for a, b in ((0, 12), (12, 16), (16, tail), (tail, stride)):
+        packed.extend(b''.join(row[a:b] for row in rows))
+    spec = [len(data), stride, len(rows)]
+    if relative:
+        spec.append(1)
+    return spec, packed
 
 
-def encode(files, blocks, indexed):
+def encode(files, blocks, indexed, relative=False):
     layout, payload = [], bytearray()
     for _, stride, data in blocks:
-        spec, encoded = vertices(data, stride) if indexed and stride else (len(data), data)
+        spec, encoded = vertices(data, stride, relative) if indexed and stride else (len(data), data)
         layout.append(spec)
         payload.extend(encoded)
     header = json.dumps([layout, files], separators=(',', ':')).encode()
@@ -94,29 +114,40 @@ def encode(files, blocks, indexed):
         return compress(raw), len(raw)
 
 
-def build_group(paths):
-    if sum(p.stat().st_size for p in paths.values()) > LIMIT:
-        return
-    costs = [0] * len(SLOTS)
-    # Keep headers close together so the shared skeleton descriptions fit
-    # inside gzip's history window. Each unique section appears just once.
-    blocks, originals = {}, {}
-    for slot, path in sorted(paths.items()):
-        raw = path.read_bytes()
-        pieces = sections(raw)
-        if not pieces or len(pieces) > 128:
+def candidates(originals, relative):
+    blocks, recipes = {}, {}
+    for name, (size, sha, pieces) in originals.items():
+        if relative:
+            pieces = split_header(pieces[0][2]) + pieces[1:]
+        if len(pieces) > 128:
             return
-        costs[slot] = len(compress(raw))
-        originals[path.name] = (len(raw), digest(raw), pieces)
+        recipes[name] = size, sha, pieces
         blocks.update(dict.fromkeys(pieces))
     if len(blocks) > 256:
         return
     ordered = sorted(blocks, key=lambda p: p[0])
     ids = {block: i for i, block in enumerate(ordered)}
     files = {name: [size, sha, [ids[p] for p in pieces]]
-             for name, (size, sha, pieces) in originals.items()}
-    trials = [encode(files, ordered, indexed) for indexed in (False, True)]
-    choices = [choice for choice in trials if choice]
+             for name, (size, sha, pieces) in recipes.items()}
+    if not relative:
+        yield encode(files, ordered, False)
+    yield encode(files, ordered, True, relative)
+
+
+def build_group(paths):
+    if sum(p.stat().st_size for p in paths.values()) > LIMIT:
+        return
+    costs = [0] * len(SLOTS)
+    originals = {}
+    for slot, path in sorted(paths.items()):
+        raw = path.read_bytes()
+        pieces = sections(raw)
+        if not pieces:
+            return
+        costs[slot] = len(compress(raw))
+        originals[path.name] = (len(raw), digest(raw), pieces)
+    # Always include both old layouts. A new layout must beat their gzip cost.
+    choices = [trial for relative in (False, True) for trial in candidates(originals, relative) if trial]
     if choices:
         data, size = min(choices, key=lambda choice: len(choice[0]))
         if len(data) + 512 < sum(costs):

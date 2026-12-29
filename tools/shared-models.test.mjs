@@ -200,7 +200,7 @@ for (const search of ['', '?sharedModels=1&nogz']) {
   });
 }
 
-test('ignores other versions, URLs and non-map assets', async t => {
+test('ignores other versions, URLs and unsupported model folders', async t => {
   const { sharedModel, seen } = await setup(t);
   for (const url of ['https://cdn/game-assets/Object1/a.glb', './game-assets/Player/a.glb',
     './game-assets-v097d/Object1/a.glb', path + '?v=1', './game-assets/Object1/../a.glb'])
@@ -214,7 +214,22 @@ test('leaves pre-downloaded gzip URLs to the service worker', async t => {
   globalThis.caches = { match: async url => url === path + '.gz' ? new Response() : undefined };
   t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
   assert.equal(await sharedModel(path), undefined);
-  assert.deepEqual(seen, ['Object1.json']);
+  assert.deepEqual(seen, []);
+});
+
+test('retries missing monster catalogs after a cooldown without a map event', async t => {
+  let now = 0, calls = 0;
+  t.mock.method(Date, 'now', () => now);
+  const { sharedModel } = await setup(t, {
+    'Monster.json': () => new Response(++calls === 1 ? '{' : JSON.stringify({ 'tree.glb': recipe })),
+  });
+  const monster = path.replace('Object1', 'Monster');
+  assert.equal(await sharedModel(monster), undefined);
+  assert.equal(await sharedModel(monster), undefined);
+  assert.equal(calls, 1);
+  now += 30001;
+  assert.deepEqual(await sharedModel(monster), raw);
+  assert.equal(calls, 2);
 });
 
 for (const [label, override] of Object.entries({

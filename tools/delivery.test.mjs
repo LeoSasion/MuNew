@@ -163,6 +163,28 @@ test('warms one rig, one sprite, one armour and one shared terrain pack plus the
   assert.deepEqual(calls.slice(8), ['./munew-gear/Class.json']);
 });
 
+test('a smaller rig replaces a larger cached version without stalling on stream cancellation',
+  { timeout: 3000 }, async t => {
+    const { plan, run, stored, calls, file } = build(t);
+    const path = './game-assets/Player/player-v1.rig';
+    const bytes = readFileSync(file(path));
+    stored.set(path, Buffer.alloc(bytes.length + 1024));
+    const all = plan();
+    assert.equal((await run(all)).failed.size, 0);
+    assert.deepEqual(stored.get(path), bytes);
+    await run(all);
+    assert.equal(calls.filter(url => url === path).length, 1);
+  });
+
+test('oversized rig on the server falls back to the original player', { timeout: 3000 }, async t => {
+  const { plan, run, stored, write } = build(t);
+  const all = plan();
+  write('game-assets/Player/player-v1.rig', Buffer.alloc(1024));
+  assert.equal((await run(all)).failed.size, 0);
+  assert.ok(!stored.has('./game-assets/Player/player-v1.rig'));
+  assert.deepEqual(stored.get('./game-assets/Player/player.glb'), Buffer.from('glb'));
+});
+
 test('chooses original URLs with no decoder or alternate roots, and understands old indexes', t => {
   const { plan, groups } = build(t);
   globalThis.location = { search: '?sharedGear=1&sharedTerrain=1&nogz' };
@@ -251,7 +273,9 @@ test('defers the shared icon list until selected, validates and reuses it', asyn
   await expandIcons([v097d], './assets-index-v097d.json', cache, signal);
   assert.equal(calls.length, 1);
   stored.clear();
-  t.mock.method(globalThis, 'fetch', async () => new Response('broken'));
-  await assert.rejects(expandIcons([icons], './assets-index.json', cache, signal));
+  for (const bad of ['broken', 'x'.repeat(icons.iconList[1] + 1)]) {
+    t.mock.method(globalThis, 'fetch', async () => new Response(bad));
+    await assert.rejects(expandIcons([icons], './assets-index.json', cache, signal));
+  }
   assert.equal(stored.size, 0);
 });
