@@ -53,6 +53,28 @@ class ModelTests(unittest.TestCase):
         index = self.dest / (path.parent.name + '.json')
         return json.loads(index.read_text()).get(path.name)
 
+    def test_nested_item_and_effect_keep_distinct_names(self):
+        files = {}
+        for name in ('Item/a.glb', 'Item/Event/a.glb', 'Effect/Fire/a.glb', 'Skill/a.glb', 'Logo/a.glb'):
+            source = self.first.parents[1] / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            data = glb(noise(0), noise(3), label=name)
+            source.write_bytes(data)
+            files[name] = models.digest(data)
+        (self.first.parents[1] / 'Item/Alias').symlink_to(self.first.parent, target_is_directory=True)
+        models.pack_models(self.client)
+        self.assertFalse((self.dest / 'Item.json').exists())
+        models.pack_models(self.client, core=True)
+        for name, sha in files.items():
+            folder, key = name.split('/', 1)
+            entries = json.loads((self.dest / (folder + '.json')).read_bytes())
+            self.assertEqual(entries[key][0], sha)
+            self.assertNotIn('Alias/tree.glb', entries)
+        # Opting out unlinks generated chunks only after publishing empty catalogs.
+        models.pack_models(self.client, core=False, scene=False)
+        self.assertEqual(json.loads((self.dest / 'Item.json').read_bytes()), {})
+        self.assertFalse(list(self.dest.glob('*.bin')))
+
     def test_shared_across_maps_round_trip(self):
         models.pack_models(self.client)
         self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
@@ -387,6 +409,20 @@ class ModelTests(unittest.TestCase):
             build.assert_called_once_with(self.client)
             prepare.install({}, json.loads(state.read_text()), True)
             self.assertEqual(build.call_count, 2)
+
+    def test_core_only_persists_and_can_be_disabled(self):
+        state = self.client / '.git/state'
+        with patch.multiple(prepare, WORK=self.client, STATE=state), patch.object(prepare, 'git', return_value=''), \
+                patch.object(prepare, 'pack_models') as build:
+            prepare.install({}, {}, True, shared_core=True)
+            build.assert_called_once_with(self.client, core=True, scene=False)
+            prepare.install({}, json.loads(state.read_text()), True)
+            build.assert_called_with(self.client, core=True, scene=False)
+            prepare.install({}, json.loads(state.read_text()), True, shared_core=False)
+            build.assert_called_with(self.client, core=False, scene=False)
+            build.reset_mock()
+            prepare.install({}, json.loads(state.read_text()), True)
+            build.assert_not_called()
 
     def test_install_passes_published_textures_only_with_shared_gear(self):
         state = self.client / '.git/state'

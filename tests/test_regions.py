@@ -137,10 +137,19 @@ class RegionTests(unittest.TestCase):
         self.assertIn('munew-models/Object11.json', groups['World11'])
         self.assertNotIn('munew-models/Object1.json', groups['core'])
 
+    def test_nested_item_keeps_map_texture_in_core(self):
+        image = 'a' * 32
+        for folder, key in [('Object1', 'tree.glb'), ('Item', 'Shop/tree.glb')]:
+            entry = {key: ['', 'b' * 32, 123, [[32, 16, image]]]}
+            self.write(f'munew-models/{folder}.json', json.dumps(entry).encode())
+        self.write(f'munew-models/{image}.img', bytes(16))
+        groups = {name: files for name, files, _ in regions.partition(self.source)}
+        self.assertIn(f'munew-models/{image}.img', groups['core'])
+
     def test_prop_and_character_shared_files_belong_to_core(self):
         body, image = 'a' * 32, 'b' * 32
         data = json.dumps({'m.glb': ['', [body, 88], 123, [[32, 16, image]]]}).encode()
-        for folder in ('Object1', 'Monster', 'NPC'):
+        for folder in ('Object1', 'Monster', 'NPC', 'Item', 'Effect', 'Skill', 'Logo'):
             self.write(f'munew-models/{folder}.json', data)
         self.write(f'munew-models/{body}.bin', b'body')
         self.write(f'munew-models/{image}.img', b'image')
@@ -148,7 +157,8 @@ class RegionTests(unittest.TestCase):
         regions.unpack(self.packs, self.target, core_only=True)
         common = snapshot(self.target)
         self.assertNotIn('munew-models/Object1.json', common)
-        for name in ('Monster.json', 'NPC.json', body + '.bin', image + '.img'):
+        for name in ('Monster.json', 'NPC.json', 'Item.json', 'Effect.json', 'Skill.json', 'Logo.json',
+                     body + '.bin', image + '.img'):
             self.assertIn('munew-models/' + name, common)
 
     def test_split_shared_caches_follow_exact_world_sets_and_v5_labels(self):

@@ -1,3 +1,5 @@
+import { modelPath, modelScope } from './modelPath.ts';
+
 // Old builds have two fields per file. In v2 a zero gzip size explicitly
 // means no sidecar. Optional replacements point into a shared URL table.
 export type DownloadRow = [name: string, bytes: number, gzip?: number, variant?: number | number[]];
@@ -28,7 +30,7 @@ export type Preferences = {
   sprites: boolean;
   gear: boolean;
   terrain: boolean;
-  models?: boolean;
+  models?: boolean | 'core';
 };
 
 export function preferences(gzip: boolean, localAssets: boolean, localData: boolean): Preferences {
@@ -40,7 +42,7 @@ export function preferences(gzip: boolean, localAssets: boolean, localData: bool
     rig,
     sprites: localData,
     gear: shared && query.get('sharedGear') === '1',
-    models: shared && query.get('sharedModels') === '1',
+    models: shared && modelScope(query),
     terrain: shared && query.get('sharedTerrain') === '1',
   };
 }
@@ -77,15 +79,15 @@ function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
   const unique = new Set<string>();
   let old = 0, cost = 0;
   for (const [dir, rows] of group.dirs) {
-    const match = /^\.\/game-assets\/(Object[0-9]+|Monster|NPC)\/$/.exec(dir);
-    if (!match) continue;
     for (const [name, bytes, packed, ids] of rows) {
       if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 ||
           !ids.every(Number.isSafeInteger) || !/^[^/?#]+\.glb$/.test(name)) continue;
+      const location = modelPath(dir + name);
+      if (!location || (prefs.models === 'core' && !location.predownloadOnly)) continue;
       const items = ids.map(id => table[id]);
       if (!items.every(row => row && Number.isSafeInteger(row[1]) && row[1] > 0 &&
           row[1] <= 16 * 1024 * 1024) ||
-          items[0][0] !== './munew-models/' + match[1] + '.json' ||
+          items[0][0] !== './munew-models/' + location.folder + '.json' ||
           !/^[a-f0-9]{32}$/.test(items[0][3] ?? '') ||
           !/^\.\/munew-models\/[a-f0-9]{32}\.bin$/.test(items[1][0]) ||
           !items.slice(2).every(([url]) => /^\.\/munew-models\/[a-f0-9]{32}\.img$/.test(url))) continue;

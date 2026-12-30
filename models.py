@@ -1,4 +1,4 @@
-"""Optional, lossless model cache for local S6 props, monsters and NPCs."""
+"""Optional, lossless model cache for local S6 models."""
 import base64
 from collections import Counter, defaultdict
 import gzip
@@ -16,7 +16,8 @@ from art import publish, read_index
 MIN_TEXTURE = 2048
 SMALL_GATE = 1024  # One extra URL needs to amortize headers and per-model metadata.
 MAX_MODEL = model_codec.MAX_MODEL
-FOLDER = re.compile(r'Object[0-9]+|Monster|NPC')
+SCENE = re.compile(r'Object[0-9]+|Monster|NPC')
+CORE = {'Item', 'Skill', 'Effect', 'Logo'}
 MAX_IMAGES = 64
 MAX_BUNDLE = 256 * 1024
 MAX_EXTRA = 8 * 1024
@@ -186,8 +187,16 @@ def bundle(paths, candidates, uses, common, *, views=None, refining=False):
         return name, data, entries
 
 
+def catalog_key(path):
+    # Match the top-level S6 directory, even for two identically named
+    # models in different shop or event subdirectories.
+    if path.parent.parent.name in ('Item', 'Effect'):
+        return path.parent.parent.name, path.parent.name + '/' + path.name
+    return path.parent.name, path.name
+
+
 def entry_cost(path, entry):
-    return len(json.dumps({path.name: entry}, separators=(',', ':')))
+    return len(json.dumps({catalog_key(path)[1]: entry}, separators=(',', ':')))
 
 
 def refine_bundle(paths, candidates, uses, common, best=None):
@@ -484,7 +493,16 @@ def share_map_body(key, data, entries, labels, seen, edits):
     return source_key, None, shared
 
 
-def pack_models(client, *, gear_textures=frozenset()):
+def model_files(folder):
+    yield from sorted(folder.glob('*.glb'))
+    if folder.name in ('Item', 'Effect'):
+        for child in sorted(folder.iterdir()):
+            if (not child.is_symlink() and child.is_dir() and
+                    re.fullmatch(r'[A-Za-z0-9_-]+', child.name)):
+                yield from sorted(child.glob('*.glb'))
+
+
+def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-models'
     if public.is_symlink() or root.is_symlink() or dest.is_symlink():
@@ -496,10 +514,11 @@ def pack_models(client, *, gear_textures=frozenset()):
     small = defaultdict(list)
     paths = []
     for folder in sorted(root.glob('*')):
-        if not FOLDER.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
+        selected_folder = (scene and SCENE.fullmatch(folder.name)) or (core and folder.name in CORE)
+        if not selected_folder or folder.is_symlink() or not folder.is_dir():
             continue
         sources[folder.name] = {}
-        for path in sorted(folder.glob('*.glb')):
+        for path in model_files(folder):
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MODEL:
                 continue
             paths.append(path)
@@ -562,9 +581,14 @@ def pack_models(client, *, gear_textures=frozenset()):
         chunks.add(key + '.bin')
         return entries
 
+    def catalog_slot(path):
+        folder, name = catalog_key(path)
+        return manifests[folder + '.json'], name
+
     def record(path, entry):
         result = [*entry, edits[path]] if path in edits else entry
-        manifests[path.parent.name + '.json'][path.name] = result
+        catalog, name = catalog_slot(path)
+        catalog[name] = result
 
     for key, data, entries in groups(candidates, uses):
         # Do not break up bundles or bodies already shared across files.
@@ -587,7 +611,8 @@ def pack_models(client, *, gear_textures=frozenset()):
 
     # Geometry and animation reuse also work without shared images.
     for path in paths:
-        if path.name in manifests[path.parent.name + '.json']:
+        catalog, name = catalog_slot(path)
+        if name in catalog:
             continue
         result = packed_model(path, path.read_bytes())
         if result:
@@ -599,7 +624,7 @@ def pack_models(client, *, gear_textures=frozenset()):
     state = Path(client) / '.git/munew-models.json'
     old = read_index(state)
     for index in old:
-        if index.endswith('.json') and FOLDER.fullmatch(index[:-5]):
+        if index.endswith('.json') and (SCENE.fullmatch(index[:-5]) or index[:-5] in CORE):
             manifests.setdefault(index, {})
     total = sum((dest / name).stat().st_size for name in chunks)
     for index, entries in manifests.items():

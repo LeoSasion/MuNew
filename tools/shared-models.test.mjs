@@ -499,3 +499,29 @@ test('leaving the map before the directory arrives does not dispatch a late body
   await warm;
   assert.deepEqual(seen, ['Object1.json']);
 });
+
+test('nested S6 pickups can use a warmed cache without any catalog or chunk fetch', async t => {
+  const { sharedModel, seen, warmModelCatalog, primeMapBody } = await setup(t, {}, '?sharedCore=1');
+  warmModelCatalog(1);
+  assert.equal(await primeMapBody(1, 1), false);
+  assert.equal(await sharedModel(path), undefined);
+  const url = './game-assets/Item/Event/tree.glb';
+  assert.equal(await sharedModel(url), undefined);
+  const cache = new Map();
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async (key, opts) => {
+    assert.equal(opts.cacheName, 'mu-assets-v1');
+    return cache.has(key) ? new Response(cache.get(key)) : undefined;
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  assert.equal(await sharedModel(url), undefined);
+  cache.set(root + 'Item.json', JSON.stringify({ 'Event/tree.glb': recipe }));
+  cache.set(root + body + '.bin', gzipSync(new Uint8Array(raw.length)));
+  assert.equal(await sharedModel(url), undefined); // missing image must not trigger a download
+  cache.set(root + key + '.img', image);
+  assert.deepEqual(await sharedModel(url, true), raw);
+  assert.equal(await sharedModel(url.replace('Event/', '')), undefined);
+  cache.set(url + '.gz', gzipSync(raw));
+  assert.equal(await sharedModel(url), undefined);
+  assert.deepEqual(seen, []);
+});

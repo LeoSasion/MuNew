@@ -1,29 +1,37 @@
 // Verify the generated S6 cache locally with the client's decoder, without
 // a browser or a game server. Compare response bodies, not time or headers.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { modelPath } from '../client/src/common/modelPath.ts';
 
 const root = fileURLToPath(new URL('../runtime/client/public/', import.meta.url));
 const read = path => readFileSync(join(root, path));
 const requested = process.argv.slice(2);
 const windowSize = requested[0]?.startsWith('--window=') ? Number(requested.shift().slice(9)) : 0;
 assert.ok(Number.isSafeInteger(windowSize) && windowSize >= 0, 'Expected --window=N before folder names');
+const supported = folder => modelPath('./game-assets/' + folder + '/file.glb')?.folder === folder;
 const maps = requested.length ? requested : readdirSync(join(root, 'game-assets'))
-  .filter(name => /^(?:Object[0-9]+|Monster|NPC)$/.test(name)).sort();
-assert.ok(maps.length && maps.every(name => /^(?:Object[0-9]+|Monster|NPC)$/.test(name)), 'Expected Object1 Object2 ... Monster NPC');
+  .filter(name => supported(name) && existsSync(join(root, 'munew-models', name + '.json'))).sort();
+assert.ok(maps.length && maps.every(supported), 'Expected a supported S6 model folder');
 
 let requests = 0, files = 0, restored = 0, baseline = 0, after = 0;
 globalThis.location = { search: '?sharedModels=1' };
-globalThis.fetch = async path => {
-  assert.match(path, /^\.\/munew-models\/(?:(?:Object[0-9]+|Monster|NPC)\.json|[a-f0-9]{32}\.(?:img|bin))$/);
+// Include the cost of pre-downloaded files even when the renderer
+// reads them from Cache Storage. A lookup for an original or old index misses.
+Object.defineProperty(navigator, 'serviceWorker', { value: { controller: {} } });
+globalThis.caches = { match: async path =>
+  path.startsWith('./munew-models/') && !path.includes('?') ? response(path) : undefined };
+globalThis.fetch = response;
+async function response(path) {
+  assert.match(path, /^\.\/munew-models\/(?:(?:Object[0-9]+|Monster|NPC|Item|Skill|Effect|Logo)\.json|[a-f0-9]{32}\.(?:img|bin))$/);
   const data = read(path);
   requests++;
   after += data.length;
   return new Response(data);
-};
+}
 
 const { sharedModel } = await import('../client/src/common/sharedModels.ts');
 for (const folder of maps) {
@@ -33,7 +41,11 @@ for (const folder of maps) {
     ? JSON.parse(gunzipSync(Buffer.from(index.gzip, 'base64'), { maxOutputLength: 1024 * 1024 }))
     : index;
   const path = './game-assets/' + folder + '/';
-  const names = readdirSync(join(root, path)).filter(name => name.endsWith('.glb')).sort();
+  const predownload = modelPath(path + 'file.glb').predownloadOnly;
+  const names = readdirSync(join(root, path), { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile())
+    .map(entry => relative(join(root, path), join(entry.parentPath, entry.name)).replaceAll('\\', '/'))
+    .filter(name => modelPath(path + name)).sort();
   const costs = [];
   const indexBytes = indexFile.length;
   for (const name of names) {
@@ -89,7 +101,7 @@ for (const folder of maps) {
       shared += bytes;
       // An isolated map preview uses its gzip directly when no map entry
       // has warmed the catalog. Character folders still consult their index.
-      if (windowSize === 1 && folder.startsWith('Object')) {
+      if (windowSize === 1 && (predownload || folder.startsWith('Object'))) {
         avoidedBytes += indexBytes + (unique.size ? bytes - costs[i].old : 0);
         avoidedReads += unique.size || 1;
       } else if (windowSize === 1 && costs[i].single) {

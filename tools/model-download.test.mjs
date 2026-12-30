@@ -81,7 +81,7 @@ function fixture(t) {
     const result = await warmDownloads(p, cache, controller.signal, 4, n => { count += n; });
     return { ...result, count };
   }
-  return { build, index, paths, cacheFiles, read, write, plan, run, tile, bodies, offline };
+  return { root, build, index, paths, cacheFiles, read, write, plan, run, tile, bodies, offline };
 }
 
 test('shared model costs agree with the download, repeat requests and offline decoder', async t => {
@@ -397,4 +397,37 @@ test('an atlas-only upgrade reuses verified local slices and repairs them after 
   assert.equal((await f.run(p)).failed.size, 0);
   assert.deepEqual(f.paths, [after.url]);
   assert.ok(after.atlas.equals(f.cacheFiles.get(after.url)));
+});
+
+test('nested S6 models use distinct keys and the core switch skips scene catalogs', async t => {
+  const { root, read, write, plan, run, cacheFiles, index: scenes } = fixture(t);
+  globalThis.location.search = '?sharedCore=1';
+  assert.ok(await expandModels(scenes, indexUrl));
+  assert.equal(plan(scenes).models.size, 0);
+  const dir = './game-assets/Item/';
+  const raw = read(model(1)), gz = read(model(1) + '.gz');
+  const recipe = JSON.parse(read(folder + 'Object1.json'))['tree.glb'];
+  const dirs = ['Shop/', 'Event/'].map(sub => {
+    write(dir + sub + 'tree.glb', raw);
+    write(dir + sub + 'tree.glb.gz', gz);
+    return [dir + sub, [['tree.glb', raw.length, gz.length]]];
+  });
+  write(folder + 'Item.json', JSON.stringify({ 'Shop/tree.glb': recipe, 'Event/tree.glb': recipe }));
+  const group = { kind: 'core', id: 'core', dirs };
+  const out = join(root, indexUrl);
+  attachUpdates(root, out, group);
+  const catalog = downloadCatalog(root);
+  const index = { variants: catalog.variants, groups: [group], modelList: catalog.modelList(out, [group]) };
+  assert.ok(await expandModels(index, indexUrl));
+  const p = plan(index);
+  assert.deepEqual([...p.models.keys()], dirs.map(([d]) => d + 'tree.glb'));
+  assert.equal((await run(p)).failed.size, 0);
+  assert.ok(cacheFiles.has(folder + 'Item.json'));
+  assert.equal(plan(index, preferences(true, false, true)).models.size, 0);
+  globalThis.location.search = '?sharedCore=1&nogz';
+  assert.equal(plan(index).models.size, 0);
+  globalThis.location.search = '?sharedModels=1';
+  assert.equal(plan(index).models.size, 2);
+  dirs[0][0] = './game-assets-v097d/Item/Shop/';
+  assert.equal(plan(index).models.size, 0);
 });

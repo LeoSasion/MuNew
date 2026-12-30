@@ -1029,7 +1029,7 @@ index 70f24ef5..9a90ab82 100644
  }
 
 diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
-index 351fae0b..4a176b34 100644
+index 351fae0b..eef79bf1 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
 @@ -14,4 +14,7 @@ import {
@@ -1229,7 +1229,7 @@ index 351fae0b..4a176b34 100644
      );
 
 +  const packed = sharedGear(filePath) ??
-+    (sharedModelsEnabled && /^\.\/game-assets\/(?:Object[0-9]+|Monster|NPC)\//.test(filePath)
++    (sharedModelsEnabled
 +      ? sharedModel(filePath, sidecarsAvailable()) : undefined);
 +  if (packed) {
 +    const restored = await packed;

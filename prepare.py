@@ -83,7 +83,8 @@ def checkout_patterns(assets, full_data):
     return patterns
 
 
-def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False):
+def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
+            shared_core=None):
     WORK.mkdir(parents=True, exist_ok=True)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
@@ -119,10 +120,11 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
             baked = Path(tmp) / 'localGrass.ts'
             bake_grass(WORK / 'public/game-assets', files[key], baked)
             files[key] = baked
-        install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data)
+        install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data, shared_core)
 
 
-def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False):
+def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
+            shared_core=None):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -147,20 +149,24 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
     shared_gear = assets and (shared_gear or old.get("shared_gear", False))
     shared_terrain = assets and (shared_terrain or old.get("shared_terrain", False))
     shared_models = assets and (shared_models or old.get("shared_models", False))
+    if shared_core is None:
+        shared_core = old.get("shared_core", False)
+    shared_core = assets and shared_core
     if assets:
         pack_rig(WORK)
         pack_art(WORK)
         textures = pack_gear(WORK) if shared_gear else None
-        if shared_models:
-            if textures:
-                pack_models(WORK, gear_textures=textures)
-            else:
-                pack_models(WORK)
+        # Rebuild once on opt-out to retire any previously generated core chunks.
+        if shared_models or shared_core or old.get("shared_core"):
+            options = {"gear_textures": textures} if textures else {}
+            if shared_core or not shared_models:
+                options.update(core=shared_core, scene=shared_models)
+            pack_models(WORK, **options)
         if shared_terrain:
             pack_terrain(WORK)
     STATE.write_text(json.dumps({"assets": assets, "full_data": full_data, "files": hashes,
                                  "shared_models": shared_models, "shared_terrain": shared_terrain,
-                                 "shared_gear": shared_gear}), encoding="utf-8")
+                                 "shared_gear": shared_gear, "shared_core": shared_core}), encoding="utf-8")
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets}, full_data={full_data})")
 
 
@@ -171,11 +177,15 @@ if __name__ == "__main__":
     scope.add_argument("--full-data", action="store_true", help="also fetch original S6 conversion inputs")
     parser.add_argument("--shared-models", action="store_true",
                         help="generate the lossless S6 prop, monster and NPC cache")
+    parser.add_argument("--shared-core", action=argparse.BooleanOptionalAction,
+                        help="generate S6 pre-download caches for Item, Effect, Skill and Logo")
     parser.add_argument("--shared-terrain", action="store_true",
                         help="generate the optional S6 terrain and grass cache")
     parser.add_argument("--shared-gear", action="store_true",
                         help="generate the optional lossless S6 armour set cache")
     args = parser.parse_args()
-    if args.source_only and (args.shared_models or args.shared_terrain or args.shared_gear):
+    if args.source_only and (args.shared_models or args.shared_terrain or args.shared_gear or
+                             args.shared_core is not None):
         parser.error("asset cache options require runtime assets")
-    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear, args.full_data)
+    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear, args.full_data,
+            args.shared_core)

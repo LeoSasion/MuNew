@@ -5,9 +5,11 @@ import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import { localCatalog, localModel, reuseSuffix } from '../client/src/common/modelReuse.ts';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
 import { expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
+import { modelPath } from '../client/src/common/modelPath.ts';
 
 const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
   allowPositionals: true,
@@ -15,7 +17,7 @@ const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
     dist: { type: 'string', default: fileURLToPath(new URL('../runtime/client/dist/', import.meta.url)) },
     origin: { type: 'string' }, from: { type: 'string' },
     monsters: { type: 'boolean' }, 'all-maps': { type: 'boolean' },
-    'no-range': { type: 'boolean' }, v097d: { type: 'boolean' },
+    'no-range': { type: 'boolean' }, v097d: { type: 'boolean' }, 'core-models': { type: 'boolean' },
   },
 });
 
@@ -52,9 +54,52 @@ for (const id of selected) {
 }
 if (before) assert.ok(current.index.groups.every(g => g.updates), 'Rebuild the new version with update indexes');
 
+// These core models may only use local chunks. Start with a fresh renderer
+// for each build and verify both restored GLBs and worker-served originals.
+let session = 0;
+async function offlineCore(groups, read, cache) {
+  const network = globalThis.fetch;
+  const misses = [];
+  globalThis.fetch = async url => { misses.push(url); throw Error('Offline'); };
+  globalThis.location = { search: '?sharedCore=1' };
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = cache;
+  let restored = 0, originals = 0;
+  try {
+    const { sharedModel } = await import('../client/src/common/sharedModels.ts?offline=' + session++);
+    for (const group of groups) {
+      for (const [dir, rows] of group.dirs) {
+        for (const [name] of rows) {
+          const url = dir + name;
+          if (!modelPath(url)?.predownloadOnly) continue;
+          let bytes = await sharedModel(url, true);
+          if (bytes) restored++;
+          else {
+            const compressed = await cache.match(url + '.gz');
+            const hit = compressed ?? await cache.match(url);
+            assert.ok(hit, 'Missing offline model: ' + url);
+            const data = Buffer.from(await hit.arrayBuffer());
+            bytes = compressed && data.readUInt16BE(0) === 0x1f8b ? gunzipSync(data) : data;
+            originals++;
+          }
+          assert.ok(read(url).equals(bytes), 'Offline mismatch: ' + url);
+        }
+      }
+    }
+    assert.deepEqual(misses, [], 'Unexpected core model requests');
+    return { restored, originals };
+  } finally {
+    globalThis.fetch = network;
+    delete globalThis.location;
+    delete navigator.serviceWorker;
+    delete globalThis.caches;
+  }
+}
+
 async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   const prefs = preferences(index.sidecars, true, true);
-  prefs.gear = prefs.terrain = prefs.models = shared;
+  prefs.gear = prefs.terrain = shared && !values['core-models'];
+  prefs.models = shared && (values['core-models'] ? 'core' : true);
   const indexUrl = values.v097d ? './assets-index-v097d.json' : './assets-index.json';
   if (request) {
     const res = await request(indexUrl);
@@ -134,7 +179,7 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
     required.add(model.catalog);
     const pair = catalogs.get(model.catalog);
     if (pair) {
-      const name = model.url.split('/').at(-1);
+      const { name } = modelPath(model.url);
       const raw = await localModel(pair[0][name], pair[1][name], cache.match);
       if (raw) {
         assert.ok(read(model.url).equals(raw), 'Wrong local GLB: ' + model.url);
@@ -151,7 +196,8 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   const first = requests;
   await warm();
   assert.equal(requests, first, 'Repeated network reads');
-  return { shared, groups: groups.length, requests: first + 1, bytes: bytes + indexBytes,
+  const offline = shared && index.modelList ? await offlineCore(groups, read, cache) : undefined;
+  return { shared, groups: groups.length, ...(offline && { offline }), requests: first + 1, bytes: bytes + indexBytes,
     indexBytes, revisionBytes, ranges, rangeBytes, reusedModels, repeatPayloadRequests: requests - first };
 }
 

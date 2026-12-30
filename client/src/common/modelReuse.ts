@@ -2,6 +2,7 @@
 // recipes whose cached inputs still reconstruct the current file exactly.
 import { bodySize, imageSize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
 import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
+import { modelPath } from './modelPath.ts';
 
 export type Catalog = Record<string, unknown>;
 type Match = (path: string) => Promise<Response | undefined>;
@@ -79,7 +80,8 @@ export async function reuseModels(
   const reused: string[] = [];
   for (const url of urls) {
     if (signal.aborted) return [];
-    const name = url.slice(url.lastIndexOf('/') + 1);
+    const name = modelPath(url)?.name;
+    if (!name) continue;
     const entry = current[name];
     if (!valid(entry)) continue;
     for (const old of [saved?.[name], previous?.[name]]) {

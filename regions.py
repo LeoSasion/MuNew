@@ -21,7 +21,7 @@ WORLD = re.compile(r'World[0-9]{1,10}')
 SHARED = re.compile(r'Shared[1-9][0-9]{0,9}')
 NATIVE = re.compile(r'(?:game-assets(?:-v097d)?/(?:World|Object)|Data(?:-v097d)?/World)'
                     r'([0-9]{1,10})(?:/|$)')
-INDEX = re.compile(r'munew-(?:(models/Object|terrain/World)([0-9]{1,10})|models/(?:Monster|NPC))\.json')
+INDEX = re.compile(r'munew-(?:(models/Object|terrain/World)([0-9]{1,10})|models/(?:Monster|NPC|Item|Skill|Effect|Logo))\.json')
 MAX_CATALOG = 4 * 1024 * 1024
 
 

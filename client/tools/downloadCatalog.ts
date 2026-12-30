@@ -7,6 +7,7 @@ import { bodySize, imageSize, restoreModel, valid } from '../src/common/modelRec
 import { dirname, join } from 'node:path';
 import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
+import { modelPath } from '../src/common/modelPath.ts';
 
 // Only the final production index knows which worlds have all four gzip
 // inputs. Put that small hint in the entry page, avoiding a manifest fetch.
@@ -182,11 +183,11 @@ export function downloadCatalog(root: string) {
     for (const [g, group] of groups.entries()) {
       if (!['core', 'monsters', 'map'].includes(group.kind)) continue;
       for (const [d, [dir, rows]] of group.dirs.entries()) {
-        const folder = /^\.\/(game-assets\/(Object[0-9]+|Monster|NPC)\/)$/.exec(dir);
-        if (!folder) continue;
         for (const [r, [name]] of rows.entries()) {
-          if (!/^[^/\\?#]+\.glb$/.test(name)) continue;
-          const entry = model(folder[1] + name, folder[2], name);
+          const path = dir + name;
+          const location = modelPath(path);
+          if (!location || name.includes('/')) continue;
+          const entry = model(path.slice(2), location.folder, location.name);
           if (!entry) continue;
           version = Math.max(version, entry.version);
           links.push([g, d, r, ...entry.ids]);
