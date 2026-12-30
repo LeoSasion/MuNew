@@ -151,6 +151,71 @@ class RegionTests(unittest.TestCase):
         for name in ('Monster.json', 'NPC.json', body + '.bin', image + '.img'):
             self.assertIn('munew-models/' + name, common)
 
+    def test_split_shared_caches_follow_exact_world_sets_and_v5_labels(self):
+        body, image, terrain = [k * 32 for k in 'abc']
+        for world in ('70', '71'):
+            entry = ['sha', body, 200, [[120, 80, image]]]
+            if world == '71':
+                entry.append(['70', '71', [64]])
+            self.write(f'munew-models/Object{world}.json', json.dumps({'x.glb': entry}).encode())
+        for world in ('71', '72'):
+            tiles = {'files': {'Tile': [terrain, 20]}}
+            self.write(f'munew-terrain/World{world}.json', json.dumps(tiles).encode())
+        model = f'munew-models/{body}.bin'
+        tile = f'munew-terrain/{terrain}.bin'
+        self.write(model, b'model')
+        self.write(model + '.gz', b'sidecar')
+        self.write(f'munew-models/{image}.img', b'pixels')
+        self.write(tile, b'ground')
+        original = dict((key, members) for key, members, _ in regions.partition(self.source))
+        self.assertIn(model, original['core'])
+        self.assertIn('munew-models/Object71.json', original['World71'])
+
+        regions.pack(self.source, self.packs, split_shared=True)
+        _, shared = regions.read_index(self.packs)
+        self.assertCountEqual(shared.values(), [['World70', 'World71'], ['World71', 'World72']])
+        self.assertEqual(set(regions.selection(self.packs, ['World1'])), {'core', 'World1'})
+        self.assertEqual(len(regions.selection(self.packs, ['World70', 'World71'])), 5)
+        with self.assertRaises(ValueError):
+            regions.selection(self.packs, ['Shared1'])
+        regions.unpack(self.packs, self.target)
+        self.assertEqual(snapshot(self.source), snapshot(self.target))
+        # Only keep the archives named by list for one map.
+        needed = regions.selection(self.packs, ['World70'])
+        for archive in self.packs.glob('*.mu'):
+            if archive.stem not in needed:
+                archive.unlink()
+        partial = self.root / 'partial'
+        regions.unpack(self.packs, partial, ['World70'])
+        chosen = snapshot(partial)
+        self.assertIn(model, chosen)
+        self.assertIn(model + '.gz', chosen)
+        self.assertIn(f'munew-models/{image}.img', chosen)
+        self.assertNotIn('munew-models/Object71.json', chosen)
+        self.assertNotIn(tile, chosen)
+
+    def test_split_shared_minimaps_and_invalid_dependencies(self):
+        tile = 'a' * 24 + '.webp'
+        sprites = {f'world{n}/mini_map.ozt': tile for n in (80, 81)}
+        self.write('munew-sprites/index.json', json.dumps(sprites).encode())
+        self.write('munew-sprites/' + tile, b'pixels')
+        regions.pack(self.source, self.packs, split_shared=True)
+        regions.unpack(self.packs, self.target, ['World80'])
+        self.assertIn('munew-sprites/' + tile, snapshot(self.target))
+        index = self.packs / 'regions.json'
+        data = json.loads(index.read_bytes())
+        for users in [[], ['World80'], ['World80', 'World80'], ['World1', 'World999'],
+                      ['World80', 'core'], ['World80', 'Shared1'], [None, {}]]:
+            with self.subTest(users=users):
+                data['shared']['Shared1'] = users
+                index.write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    regions.selection(self.packs)
+        del data['shared']
+        index.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            regions.selection(self.packs)
+
     def test_unknown_cache_schema_keeps_whole_family_in_core(self):
         key = 'a' * 32
         self.write('munew-models/Object1.json', json.dumps({'m': ['', key, 123, []]}).encode())

@@ -147,7 +147,7 @@ def atlas_hints(root, files):
         for filename, entry in entries.items():
             model = (path.parent.parent / 'game-assets' / path.stem / filename).as_posix()
             if (model not in files or not model.lower().endswith('.glb') or
-                    not isinstance(entry, list) or len(entry) != 4 or
+                    not isinstance(entry, list) or len(entry) not in (4, 5) or
                     not isinstance(entry[3], list) or len(entry[3]) > MAX_SLICES):
                 continue
             groups = {}

@@ -16,14 +16,34 @@ export function imageSize(part: Part) {
   return part.length === 5 ? part[4] : part[1];
 }
 
-export type Recipe = readonly [sha: string, body: string | Bundle | PackedBody, size: number, parts: readonly Part[]];
+type MapLabels = readonly [from: string, to: string, offsets: readonly number[]];
+export type Recipe = readonly [
+  sha: string, body: string | Bundle | PackedBody, size: number, parts: readonly Part[], labels?: MapLabels
+];
+
+// Only equal-width map numbers inside an exact JSON name field can differ.
+// Offsets refer to the restored GLB's bytes, never UTF-16 string positions.
+const labelPrefix = '"name":"Object';
+function validLabels(value: unknown, end: number): value is MapLabels {
+  if (!Array.isArray(value) || value.length !== 3) return false;
+  const [from, to, offsets] = value;
+  if (typeof from !== 'string' || !/^[0-9]{1,4}$/.test(from) ||
+      typeof to !== 'string' || !/^[0-9]{1,4}$/.test(to) || from.length !== to.length || from === to ||
+      !Array.isArray(offsets) || !offsets.length || offsets.length > 64) return false;
+  let next = 20 + labelPrefix.length;
+  for (const at of offsets) {
+    if (!Number.isSafeInteger(at) || at < next || at + from.length >= end) return false;
+    next = at + from.length + 1 + labelPrefix.length;
+  }
+  return true;
+}
 
 export function bodySize(body: Recipe[1], size: number) {
   return typeof body === 'string' ? size : typeof body[2] === 'number' ? body[2] : body[1];
 }
 
 export function valid(value: unknown): value is Recipe {
-  if (!Array.isArray(value) || value.length !== 4) return false;
+  if (!Array.isArray(value) || (value.length !== 4 && value.length !== 5)) return false;
   const [sha, body, size, parts] = value;
   if (!Number.isSafeInteger(size) || size < 28 || size > maxModel ||
       typeof sha !== 'string' || !/^[0-9a-f]{64}$/.test(sha) ||
@@ -67,6 +87,7 @@ export function valid(value: unknown): value is Recipe {
     end = at + n;
     compact -= n;
   }
+  if (value.length === 5 && !validLabels(value[4], (parts[0]?.[0] ?? size) - 8)) return false;
   // Every consumer uses the whole image file. A malformed index must not
   // make a tiny GLB fetch an unrelated tail or overlapping image ranges.
   for (const { total, slices } of images.values()) {
@@ -85,6 +106,32 @@ export function valid(value: unknown): value is Recipe {
 // Both the build and the runtime use the same validated recipe. Sources
 // are immutable, and each caller checks the result against the original.
 export function restoreModel(
+  entry: Recipe,
+  source: Uint8Array,
+  tiles: readonly (Uint8Array | undefined)[]
+): Uint8Array | undefined {
+  const model = restoreBody(entry, source, tiles);
+  if (!model || entry.length === 4) return model;
+  if (entry.length !== 5 || model.length < 28) return;
+  const header = new DataView(model.buffer, model.byteOffset, model.length);
+  const end = 20 + header.getUint32(12, true);
+  if (header.getUint32(0) !== 0x676c5446 || header.getUint32(4, true) !== 2 ||
+      header.getUint32(8, true) !== model.length || header.getUint32(16) !== 0x4a534f4e ||
+      end % 4 || end + 8 > model.length || header.getUint32(end + 4) !== 0x42494e00 ||
+      header.getUint32(end, true) !== model.length - end - 8 ||
+      entry[3].some(([at]) => at < end + 8) || !validLabels(entry[4], end)) return;
+  const [from, to, offsets] = entry[4];
+  const expected = labelPrefix + from + '/';
+  for (const at of offsets) {
+    const start = at - labelPrefix.length;
+    for (let i = 0; i < expected.length; i++)
+      if (model[start + i] !== expected.charCodeAt(i)) return;
+    for (let i = 0; i < to.length; i++) model[at + i] = to.charCodeAt(i);
+  }
+  return model;
+}
+
+function restoreBody(
   [, body, size, parts]: Recipe,
   source: Uint8Array,
   tiles: readonly (Uint8Array | undefined)[]

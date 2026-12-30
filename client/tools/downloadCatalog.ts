@@ -109,7 +109,7 @@ export function downloadCatalog(root: string) {
         result.push(id);
       }
       const v4 = parts.some(part => part.length === 5) || (typeof body !== 'string' && body[2] === 'pred');
-      const version = v4 ? 4 : typeof body === 'string' ? 1 :
+      const version = entry.length === 5 ? 5 : v4 ? 4 : typeof body === 'string' ? 1 :
         body[2] === 'xyz' || body.length === 4 ? 3 : body.length === 2 ? 2 : 1;
       return { ids: result, version };
     } catch {

@@ -1,8 +1,9 @@
 // Run only against Vite's generated dist, after copy-data and before gzip.
 // Never touch either source tree. A custom file with a familiar name is
 // still an input: keep it unless its contents match its known counterpart.
+import { createHash } from 'node:crypto';
 import {
-  existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync,
+  existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +64,103 @@ function trimWorlds(suffix) {
   console.log(`trim-dist: game-assets${suffix} removed ${removed} verified copies (${bytes} bytes)`);
 }
 
-// Keep the optional packs intact as a separate payload. On subsequent builds
+function manifest(path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 2 * 1024 * 1024) return;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+  }
+}
+
+// The label (including its dimensions and container) is part of the game's
+// lookup key. Only the path on the right of that lookup may be shared.
+function planPack(root, info) {
+  const dir = join(root, info.id);
+  if (!directory(dir)) return;
+  const path = join(dir, 'pack.json');
+  const pack = manifest(path);
+  if (pack?.id !== info.id || pack.name !== info.name || !pack.textures ||
+      typeof pack.textures !== 'object' || Array.isArray(pack.textures)) return;
+  const textures = Object.entries(pack.textures);
+  const names = [...new Set(Object.values(pack.textures))];
+  if (textures.length !== info.textures || names.length !== textures.length) return;
+  const seen = new Set();
+  for (const name of names) {
+    if (typeof name !== 'string' || !name.endsWith('.webp') ||
+        !name.split('/').every(part => /^[\w-][\w .-]*$/.test(part) && !/[ .]$/.test(part))) return;
+    // Never unlink a differently cased spelling of the retained file.
+    if (seen.has(name.toLowerCase())) return;
+    seen.add(name.toLowerCase());
+  }
+
+  const byContent = new Map(), aliases = new Map();
+  let total = 0, bytes = 0;
+  // Use an existing, short URL to keep old downloads useful. Resolve ties
+  // in manifest order so a rebuild does not depend on directory order.
+  for (const name of names.sort((a, b) => a.length - b.length)) {
+    const parts = name.split('/');
+    const file = parts.pop();
+    let parent = dir;
+    for (const part of parts) {
+      parent = join(parent, part);
+      if (!directory(parent)) return;
+    }
+    const source = join(parent, file);
+    const stat = lstatSync(source, { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size || stat.size > 16 * 1024 * 1024) return;
+    const data = readFileSync(source);
+    const hash = createHash('sha256').update(data).digest('hex');
+    total += data.length;
+    const first = byContent.get(hash);
+    if (first) {
+      if (!data.equals(readFileSync(join(dir, first)))) return;
+      aliases.set(name, first);
+    } else {
+      byContent.set(hash, name);
+      bytes += data.length;
+    }
+  }
+  if (!aliases.size || total !== info.bytes || bytes > total * 0.9) return;
+  for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
+  return { path, pack, bytes, copies: [...aliases.keys()].map(name => join(dir, name)) };
+}
+
+// Replace the directory entry rather than modifying any hard-linked source.
+function publish(path, data) {
+  const temp = path + '.munew-tmp';
+  writeFileSync(temp, JSON.stringify(data), { flag: 'wx' });
+  renameSync(temp, path);
+}
+
+function sharePacks() {
+  const root = join(dist, 'packs');
+  if (!directory(root)) return;
+  const path = join(root, 'index.json');
+  const index = manifest(path);
+  if (!Array.isArray(index?.packs)) return;
+  const plans = [];
+  for (const info of index.packs) {
+    if (!['upscaled-512', 'upscaled-1024'].includes(info?.id) ||
+        info.name !== 'Upscaled ' + info.id.slice(9) ||
+        index.packs.some(other => other !== info && other?.id === info.id)) continue;
+    const plan = planPack(root, info);
+    if (!plan) continue;
+    console.log(`trim-dist: ${info.id} shares ${plan.copies.length} images (${info.bytes} -> ${plan.bytes} bytes)`);
+    info.bytes = plan.bytes;
+    plans.push(plan);
+  }
+  if (!plans.length) return;
+  for (const plan of plans) publish(plan.path, plan.pack);
+  publish(path, index);
+  // Older clients may still be running with a cached pack.json. Only prune
+  // physical copies on deployments using a fresh versioned path.
+  if (process.env.MU_PRUNE_PACKS === '1')
+    for (const plan of plans) for (const file of plan.copies) unlinkSync(file);
+}
+
+// Keep the optional packs as a separate payload. On subsequent builds
 // reuse only an identical export, never overwrite a locally edited pack.
 function splitPacks() {
   const from = join(dist, 'packs');
@@ -94,5 +191,6 @@ if (!directory(dist) || !existsSync(join(dist, 'index.html'))) throw Error('Expe
 if (process.env.MU_FULL_DIST !== '1') {
   trimWorlds('');
   trimWorlds('-v097d');
+  sharePacks();
   if (process.env.MU_SPLIT_PACKS === '1') splitPacks();
 }

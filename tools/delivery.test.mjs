@@ -28,7 +28,7 @@ function fixture(t) {
   mkdirSync(dirname(script));
   copyFileSync(trim, script);
   const run = opts => execFileSync(process.execPath, [script], {
-    env: { ...process.env, MU_FULL_DIST: '', MU_SPLIT_PACKS: '', ...opts }, stdio: 'pipe',
+    env: { ...process.env, MU_FULL_DIST: '', MU_SPLIT_PACKS: '', MU_PRUNE_PACKS: '', ...opts }, stdio: 'pipe',
   });
   return { root, dist, file, write, run };
 }
@@ -91,6 +91,135 @@ test('separates HD packs only by request and refuses to overwrite a different ex
   assert.throws(() => run(split));
   assert.equal(readFileSync(join(root, 'dist-packs/hd/icon.webp'), 'utf8'), 'hd1');
   assert.equal(readFileSync(file('packs/hd/icon.webp'), 'utf8'), 'hd2');
+});
+
+function hdPack({ write }, size = 512) {
+  const id = 'upscaled-' + size;
+  const name = 'Upscaled ' + size;
+  const textures = {
+    'Object71/stone|64x128|ozj': 'Object71/stone.ozj.webp',
+    'Object71/stone|64x128|ozt': 'Object71/stone.ozt.webp',
+    'Object8/tile|512x512': 'tile.webp',
+    'Player/LuckyItem|32x16': 'Player/Lucky item.webp',
+  };
+  const base = 'packs/' + id + '/';
+  write(base + 'pack.json', JSON.stringify({ id, name, built: 'fixture', textures }));
+  for (const file of Object.values(textures))
+    write(base + file, file.endsWith('.ozt.webp') ? 'blue' : 'grey');
+  write(base + 'unused.webp', 'grey');
+  return { id, name, textures: 4, bytes: 16 };
+}
+
+test('HD pack aliases keep every lookup, preserve old URLs, and match cold and warm traffic', async t => {
+  const tree = fixture(t);
+  const { file, write, run } = tree;
+  const packs = [hdPack(tree), hdPack(tree, 1024), { id: 'custom', bytes: 19 }];
+  write('packs/index.json', JSON.stringify({ packs }));
+  write('packs/custom/pack.json', 'custom manifest');
+  const read = path => JSON.parse(readFileSync(file(path)));
+  const original = read('packs/upscaled-512/pack.json');
+  run({ MU_FULL_DIST: '1', MU_PRUNE_PACKS: '1' });
+  assert.deepEqual(read('packs/upscaled-512/pack.json'), original);
+  assert.deepEqual(read('packs/index.json'), { packs });
+  run();
+  const index = read('packs/index.json');
+  const updated = read('packs/upscaled-512/pack.json');
+  run();
+  assert.deepEqual(read('packs/index.json'), index);
+  assert.deepEqual(read('packs/upscaled-512/pack.json'), updated);
+  assert.equal(readFileSync(file('packs/custom/pack.json'), 'utf8'), 'custom manifest');
+  assert.deepEqual(index.packs[2], packs[2]);
+
+  for (const info of index.packs.slice(0, 2)) {
+    assert.equal(info.textures, 4);
+    assert.equal(info.bytes, 8);
+    const base = './packs/' + info.id + '/';
+    const { textures } = read(base + 'pack.json');
+    assert.deepEqual(Object.keys(textures), Object.keys(original.textures));
+    for (const [key, name] of Object.entries(textures)) {
+      assert.deepEqual(readFileSync(file(base + name)), readFileSync(file(base + original.textures[key])));
+    }
+    assert.equal(textures['Player/LuckyItem|32x16'], 'tile.webp');
+    assert.equal(textures['Object71/stone|64x128|ozt'], 'Object71/stone.ozt.webp');
+  }
+
+  const plan = (pack, info) => downloadPlan({}, [], { gzip: false }, () => false, {
+    extras: Object.values(pack.textures).map(name => './packs/' + info.id + '/' + name),
+    extraBytes: info.bytes,
+  });
+  const stored = new Map();
+  const cache = {
+    match: async url => stored.get(url)?.clone(),
+    put: async (url, response) => stored.set(url, response),
+  };
+  let bytes = 0, requests = 0;
+  t.mock.method(globalThis, 'fetch', async path => {
+    requests++;
+    const data = readFileSync(file(path));
+    bytes += data.length;
+    return new Response(data);
+  });
+  const verify = async (jobs, count) => {
+    bytes = requests = 0;
+    let credited = 0;
+    const result = await warmDownloads(jobs, cache, new AbortController().signal, 4, n => credited += n);
+    assert.equal(result.failed.size, 0);
+    assert.equal(credited, jobs.total);
+    assert.equal(bytes, count ? jobs.total : 0);
+    assert.equal(requests, count);
+  };
+  const fresh = plan(updated, index.packs[0]);
+  await verify(plan(original, packs[0]), 4);
+  await verify(fresh, 0); // Upgrade can reuse originals.
+  stored.clear();
+  await verify(fresh, 2);
+  await verify(fresh, 0);
+});
+
+test('prune removes only remapped HD copies and repeated split exports are stable', t => {
+  const tree = fixture(t);
+  const { root, file, write, run } = tree;
+  const populate = () => write('packs/index.json', JSON.stringify({ packs: [hdPack(tree)] }));
+  const opts = { MU_PRUNE_PACKS: '1' };
+  populate();
+  run(opts);
+  run(opts);
+  const dir = 'packs/upscaled-512/';
+  assert.ok(!existsSync(file(dir + 'Object71/stone.ozj.webp')));
+  assert.ok(!existsSync(file(dir + 'Player/Lucky item.webp')));
+  for (const name of ['tile.webp', 'unused.webp', 'Object71/stone.ozt.webp'])
+    assert.ok(existsSync(file(dir + name)));
+  const split = { ...opts, MU_SPLIT_PACKS: '1' };
+  run(split);
+  populate();
+  run(split);
+  assert.ok(existsSync(join(root, 'dist-packs/upscaled-512/tile.webp')));
+  assert.ok(!existsSync(join(root, 'dist-packs/upscaled-512/Player/Lucky item.webp')));
+});
+
+test('a malformed, redirected or incomplete pack cannot authorize deleting any image', t => {
+  const tree = fixture(t);
+  const { file, write, run } = tree;
+  const info = hdPack(tree);
+  const path = 'packs/upscaled-512/pack.json';
+  const data = JSON.parse(readFileSync(file(path)));
+  write('packs/index.json', JSON.stringify({ packs: [info] }));
+  const key = 'Player/LuckyItem|32x16';
+  const opts = { MU_PRUNE_PACKS: '1' };
+  write('packs/outside.webp', 'grey');
+  write('packs/external/file.webp', 'grey');
+  symlinkSync('../external', file('packs/upscaled-512/link'), 'dir');
+  symlinkSync('../outside.webp', file('packs/upscaled-512/alias.webp'));
+  for (const target of ['../outside.webp', 'missing.webp', 'alias.webp', 'TILE.webp', 'link/file.webp']) {
+    data.textures[key] = target;
+    write(path, JSON.stringify(data));
+    if (target.startsWith('link/')) assert.throws(() => run(opts));
+    else run(opts);
+    assert.deepEqual(JSON.parse(readFileSync(file(path))), data);
+    assert.deepEqual(JSON.parse(readFileSync(file('packs/index.json'))), { packs: [info] });
+    for (const name of ['outside.webp', 'external/file.webp', 'upscaled-512/Object71/stone.ozj.webp'])
+      assert.equal(readFileSync(file('packs/' + name), 'utf8'), 'grey');
+  }
 });
 
 function build(t) {

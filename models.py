@@ -416,6 +416,74 @@ def publish_images(dest, selected, chunks, gear_textures):
                           for at, n, k in entry.parts]
 
 
+def map_labels(path, raw):
+    """Fingerprint a complete GLB with only the map digits in its labels masked."""
+    match = re.fullmatch(r'Object([0-9]{1,4})', path.parent.name)
+    if not match or len(raw) < 28:
+        return
+    magic, version, size, length, kind = struct.unpack_from('<4sIII4s', raw)
+    if (magic != b'glTF' or version != 2 or size != len(raw) or kind != b'JSON'
+            or length % 4 or length > model_codec.MAX_HEADER or length + 28 > size
+            or struct.unpack_from('<I4s', raw, length + 20) != (size - length - 28, b'BIN\0')):
+        return
+    prefix = b'"name":"Object'
+    digits = match[1].encode()
+    label = prefix + digits + b'/'
+    header = raw[20:20+length]
+    if not 1 <= header.count(label) <= MAX_IMAGES:
+        return
+    offsets = tuple(m.start() + 20 + len(prefix) for m in re.finditer(label, header))
+    # The binary chunk is included verbatim. Even a single changed vertex,
+    # animation key, UV, padding byte or embedded pixel splits the group.
+    masked = hashlib.sha256(header.replace(label, prefix + b'#' * len(digits) + b'/'))
+    masked.update(memoryview(raw)[20+length:])
+    return (masked.digest(), offsets), match[1]
+
+
+def share_map_body(key, data, entries, labels, seen, edits):
+    """Reuse only a whole, matching request. Never add files to a single map."""
+    if not all(p in labels for p in entries):
+        return key, data, entries
+    paths = sorted(entries, key=lambda p: p.name)
+    # Include all external references and inline slices. A bundle with a
+    # different neighbour must not impose that neighbour on this map.
+    signature = tuple((labels[p][0], tuple(entries[p].parts)) for p in paths)
+    prior = seen.get(signature)
+    if not prior:
+        seen[signature] = key, len(data), [(p, entries[p]) for p in paths]
+        return key, data, entries
+    source_key, cost, sources = prior
+    if key == source_key or cost > len(data) + 128:
+        return key, data, entries
+    changes, shared = {}, {}
+    for path, (base, source) in zip(paths, sources):
+        entry = entries[path]
+        (_, offsets), target = labels[path]
+        origin = labels[base][1]
+        restored = bytearray(checked_model(base, source.sha))
+        for at in offsets:
+            restored[at:at+len(origin)] = target.encode()
+        raw = checked_model(path, entry.sha)
+        if restored != raw:
+            return key, data, entries
+        body = source.body
+        if isinstance(body, list) and len(body) >= 3 and isinstance(body[2], int):
+            # Both gzip lengths can change by a few bytes with the new
+            # label. Preserve the original per-member cold download limit.
+            images = {k: n for _, n, k in entry.parts if isinstance(k, str)}
+            extra = cost + sum(images.values()) - len(gzip.compress(raw, compresslevel=9, mtime=0))
+            if extra > MAX_EXTRA:
+                return key, data, entries
+            body = body[:3] + ([extra] if extra > 512 else [])
+        if origin != target:
+            changes[path] = [origin, target, offsets]
+        shared[path] = entry._replace(body=body)
+    if len(data) <= 128 + sum(len(json.dumps(edit)) for edit in changes.values()):
+        return key, data, entries
+    edits.update(changes)
+    return source_key, None, shared
+
+
 def pack_models(client, *, gear_textures=frozenset()):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-models'
@@ -424,6 +492,7 @@ def pack_models(client, *, gear_textures=frozenset()):
     dest.mkdir(parents=True, exist_ok=True)
     # Count across folders without keeping every map's GLBs in memory.
     sources = {}
+    labels, seen, edits = {}, {}, {}
     small = defaultdict(list)
     paths = []
     for folder in sorted(root.glob('*')):
@@ -435,6 +504,9 @@ def pack_models(client, *, gear_textures=frozenset()):
                 continue
             paths.append(path)
             raw = path.read_bytes()
+            info = map_labels(path, raw)
+            if info:
+                labels[path] = info
             regions = images(raw, minimum=128)
             if regions:
                 sources[folder.name][path] = regions
@@ -482,6 +554,18 @@ def pack_models(client, *, gear_textures=frozenset()):
     chunks = set()
     bodies = Counter(c.entry.body for c in candidates.values())
     selected = {}
+
+    def store_body(key, data, entries):
+        key, data, entries = share_map_body(key, data, entries, labels, seen, edits)
+        if data is not None:
+            publish(dest / (key + '.bin'), data)
+        chunks.add(key + '.bin')
+        return entries
+
+    def record(path, entry):
+        result = [*entry, edits[path]] if path in edits else entry
+        manifests[path.parent.name + '.json'][path.name] = result
+
     for key, data, entries in groups(candidates, uses):
         # Do not break up bundles or bodies already shared across files.
         if len(entries) == 1 and bodies[key] == 1:
@@ -490,21 +574,16 @@ def pack_models(client, *, gear_textures=frozenset()):
             if better:
                 _, data, entry = better
                 key, entries = entry.body[0], {path: entry}
-        name = key + '.bin'
-        publish(dest / name, data)
-        chunks.add(name)
-        selected.update(entries)
+        selected.update(store_body(key, data, entries))
 
     publish_images(dest, selected, chunks, gear_textures)
     for path, entry in selected.items():
-        manifests[path.parent.name + '.json'][path.name] = entry
+        record(path, entry)
 
     for old, (key, data, entries) in small_bundles(small):
         baseline += old
-        publish(dest / (key + '.bin'), data)
-        chunks.add(key + '.bin')
-        for path, entry in entries.items():
-            manifests[path.parent.name + '.json'][path.name] = entry
+        for path, entry in store_body(key, data, entries).items():
+            record(path, entry)
 
     # Geometry and animation reuse also work without shared images.
     for path in paths:
@@ -513,11 +592,8 @@ def pack_models(client, *, gear_textures=frozenset()):
         result = packed_model(path, path.read_bytes())
         if result:
             old, data, entry = result
-            name = entry.body[0] + '.bin'
             baseline += old
-            publish(dest / name, data)
-            chunks.add(name)
-            manifests[path.parent.name + '.json'][path.name] = entry
+            record(path, store_body(entry.body[0], data, {path: entry})[path])
 
     # Retire only our own old files, after all new chunks and indexes are live.
     state = Path(client) / '.git/munew-models.json'
