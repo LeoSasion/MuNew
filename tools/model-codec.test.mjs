@@ -210,3 +210,76 @@ test('round-trips both index widths, shared bindings and image slots through the
   writeFileSync(path, original);
   assert.ok(read('./game-assets/Monster/' + file).equals(await fresh.sharedModel('./game-assets/Monster/' + file)));
 });
+
+test('v4 predicts animation metadata with or without XYZ and keeps v2 and v3 siblings readable', async t => {
+  const temp = mkdtempSync('./model-predictions-');
+  t.after(() => { rmSync(temp, { recursive: true, force: true }); delete globalThis.location; });
+  execFileSync('python3', ['-B', '-c', [
+    'import sys, models',
+    'from pathlib import Path',
+    'sys.path.insert(0, "tests")',
+    'import test_model_codec as m',
+    'folder = Path(sys.argv[1]) / "public/game-assets/Monster"',
+    'folder.mkdir(parents=True)',
+    'for i in range(4):',
+    '    data = m.model(0, positions=bool(i & 1), predictions=bool(i & 2))',
+    '    (folder / f"{i}.glb").write_bytes(data)',
+    'models.pack_models(sys.argv[1])',
+  ].join('\n'), join(process.cwd(), temp)], { cwd: fileURLToPath(new URL('../', import.meta.url)) });
+
+  const root = join(temp, 'public');
+  const dir = './game-assets/Monster/';
+  const read = name => readFileSync(join(root, name));
+  const manifest = 'munew-models/Monster.json';
+  const entries = JSON.parse(read(manifest));
+  globalThis.location = { search: '?sharedModels=1' };
+  t.mock.method(globalThis, 'fetch', async path => new Response(read(path)));
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?predictions');
+  const rows = [];
+  for (const [i, tag] of [undefined, 'xyz', 'pred', 'pred'].entries()) {
+    const name = i + '.glb';
+    const raw = read(dir + name);
+    rows.push([name, raw.length, gzipSync(raw).length]);
+    const entry = entries[name];
+    assert.ok(valid(entry));
+    assert.equal(entry[1][2], tag);
+    const src = gunzipSync(read('munew-models/' + entry[1][0] + '.bin'));
+    assert.ok(raw.equals(restoreModel(entry, src, [])));
+    assert.ok(raw.equals(await sharedModel(dir + name, true)));
+    if (tag !== 'pred') {
+      assert.equal(decodeModelBody(src, raw.length, 'pred'), undefined);
+      continue;
+    }
+    for (const old of [true, false]) assert.equal(decodeModelBody(src, raw.length, old), undefined);
+    const at = 4 + src.readUInt32LE();
+    const header = JSON.parse(src.subarray(4, at));
+    assert.equal(header[0].some(row => row.length === 5), !!(i & 1));
+    const bytes = src.subarray(at);
+    for (const [kind, field, value] of [
+      [-2, 1, 65536], [-2, 2, -1], [-2, 3, 0], [-2, 4, 8388608], [-2, 5, 131072],
+      [-3, 1, -1], [-3, 2, -1], [-3, 2, 65536], [-3, 3, 65535], [-3, 3, 1.5],
+    ]) {
+      const bad = structuredClone(header);
+      bad[1].find(sig => sig[0] === kind)[field] = value;
+      assert.equal(decodeModelBody(payload(bad, bytes), raw.length, 'pred'), undefined);
+    }
+  }
+
+  async function check(version, count) {
+    const groups = [{ kind: 'monsters', id: 'monsters', dirs: [[dir, structuredClone(rows)]] }];
+    const catalog = downloadCatalog(root);
+    const modelList = catalog.modelList(join(root, 'assets-index.json'), groups);
+    const index = { modelList, variants: catalog.variants, groups };
+    const graph = JSON.parse(gunzipSync(read('models-index-' + modelList[0] + '.bin')));
+    assert.equal(graph[0], version);
+    assert.ok(await expandModels(index, './assets-index.json'));
+    const plan = downloadPlan(index, groups, preferences(true, true, true), () => false);
+    assert.equal(plan.models.size, count);
+  }
+  await check('models-v4', 4);
+  // A legacy tag on either predicted stream must exclude it from preloading.
+  entries['2.glb'][1].pop();
+  entries['3.glb'][1][2] = 'xyz';
+  writeFileSync(join(root, manifest), JSON.stringify(entries));
+  await check('models-v3', 2);
+});

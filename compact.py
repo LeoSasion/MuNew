@@ -1,20 +1,24 @@
 """Optional compact deployment of a built MuNew client, with reversible file aliases."""
 import argparse
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 import gzip
+import io
 import json
 from pathlib import Path
 import shutil
 import zlib
 
-from release import (MAX_INDEX, MAX_TREE, SLICES, check, inventory, location, recipes,
+from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, SLICES, check, inventory, location, recipes,
                      safe, share_model_ranges, stream)
 
 FORMAT = 'munew-compact-1'
+ATLAS_FORMAT = 'munew-compact-2'
 INDEX = 'catalog.json.gz'
 # Avoid inflating a large GLB to reach a tiny embedded image on a cold read.
 MAX_IMAGE_END = 512 * 1024
+MAX_ATLAS = 256 * 1024
 
 
 @contextmanager
@@ -38,10 +42,23 @@ class Asset:
     compressed: bool = False
     offset: int = 0
     section: bool = False
+    pieces: tuple = ()
 
     def open(self):
         path = location(self.path)
         src = gzip.open(path, 'rb') if self.compressed else path.open('rb')
+        if self.pieces:
+            # Read in GLB order so even a reversed atlas needs one inflate.
+            out = io.BytesIO()
+            with src:
+                for start, length, at in self.pieces:
+                    check(src.seek(start) == start, 'Missing atlas slice')
+                    data = src.read(length)
+                    check(len(data) == length, 'Truncated atlas slice')
+                    out.seek(at)
+                    out.write(data)
+            out.seek(0)
+            return out
         try:
             if self.offset:
                 check(src.seek(self.offset) == self.offset, 'Missing wrapper')
@@ -55,7 +72,7 @@ class Asset:
             check(stream(src, self.size, dst, exact=not self.section) == self.sha, f'Asset changed: {self.path}')
 
 
-def alias(row, assets):
+def alias(row, assets, atlases=False):
     # Resolve references once, never follow a chain while handling requests.
     name, size, sha, prior, op = row
     check(type(op) is int, 'Invalid compact operation')
@@ -63,17 +80,32 @@ def alias(row, assets):
         # Only an image entirely inside one earlier model is a cheap alias.
         if not name.endswith('.img'):
             return
-        check(isinstance(prior, list) and len(prior) == 1 and
-              isinstance(prior[0], list) and len(prior[0]) == 4, 'Invalid image slice')
-        at, length, model, start = prior[0]
-        check(safe(model) in assets and model.lower().endswith('.glb'), 'Invalid image source')
-        source = assets[model]
-        check(all(type(v) is int for v in (at, length, start)) and at == 0 and length == size and
-              size > 0 and 0 <= start <= source.size - size, 'Invalid image bounds')
-        offset = source.offset + start
-        if not source.compressed or offset + size <= MAX_IMAGE_END:
-            return Asset(source.path, size, sha, source.compressed, offset, True)
-        return
+        check(isinstance(prior, list) and 1 <= len(prior) <= MAX_SLICES and
+              (len(prior) == 1 or (atlases and size <= MAX_ATLAS)), 'Invalid image slices')
+        pieces = []
+        cursor = 0
+        for part in prior:
+            check(isinstance(part, list) and len(part) == 4, 'Invalid image slice')
+            at, length, model, start = part
+            check(safe(model) in assets and model.lower().endswith('.glb') and
+                  model == prior[0][2], 'Invalid image source')
+            source = assets[model]
+            check(not source.section and all(type(v) is int for v in (at, length, start)) and
+                  at == cursor and length > 0 and 0 <= start <= source.size - length,
+                  'Invalid image bounds')
+            pieces.append((source.offset + start, length, at))
+            cursor += length
+        check(cursor == size, 'Incomplete atlas')
+        pieces.sort()
+        end = 0
+        for start, length, _ in pieces:
+            check(start >= end, 'Overlapping atlas source')
+            end = start + length
+        if source.compressed and end > MAX_IMAGE_END:
+            return
+        if len(pieces) == 1:
+            return Asset(source.path, size, sha, source.compressed, pieces[0][0], True)
+        return Asset(source.path, size, sha, source.compressed, section=True, pieces=tuple(pieces))
 
     check(safe(prior) in assets, 'Invalid compact reference')
     source = assets[prior]
@@ -91,6 +123,49 @@ def alias(row, assets):
     return None
 
 
+def atlas_hints(root, files):
+    """Read optional model metadata only as hints. Confirm the bytes before dropping a file."""
+    result = {}
+    limit = 1024 * 1024
+    for name, (size, _) in files.items():
+        path = Path(name)
+        if path.parent.name != 'munew-models' or path.suffix != '.json' or size > limit:
+            continue
+        try:
+            entries = json.loads((root / name).read_bytes())
+            if isinstance(entries, dict) and isinstance(entries.get('gzip'), str):
+                data = base64.b64decode(entries['gzip'], validate=True)
+                with gzip.GzipFile(fileobj=io.BytesIO(data)) as src:
+                    raw = src.read(limit + 1)
+                if len(raw) > limit or len(raw) != entries.get('size'):
+                    continue
+                entries = json.loads(raw)
+        except (ValueError, OSError, EOFError, zlib.error, RecursionError):
+            continue
+        if not isinstance(entries, dict):
+            continue
+        for filename, entry in entries.items():
+            model = (path.parent.parent / 'game-assets' / path.stem / filename).as_posix()
+            if (model not in files or not model.lower().endswith('.glb') or
+                    not isinstance(entry, list) or len(entry) != 4 or
+                    not isinstance(entry[3], list) or len(entry[3]) > MAX_SLICES):
+                continue
+            groups = {}
+            for part in entry[3]:
+                if not isinstance(part, list) or len(part) != 5:
+                    continue
+                start, length, key, at, total = part
+                if not isinstance(key, str) or not all(type(v) is int for v in (start, length, at, total)):
+                    continue
+                image = (path.parent / (key + '.img')).as_posix()
+                if image in files and total == files[image][0] and key == files[image][1][:32]:
+                    groups.setdefault(image, {}).setdefault(at, [at, length, model, start])
+            for image, parts in groups.items():
+                if 1 < len(parts) and files[image][0] <= MAX_ATLAS:
+                    result.setdefault(image, sorted(parts.values()))
+    return result
+
+
 def pack(source, target):
     with destination(source, target) as (root, out):
         files, dirs = inventory(root)
@@ -99,12 +174,25 @@ def pack(source, target):
         rows = list(recipes(root, files))
         if any(name.endswith('.img') for name in files):
             share_model_ranges(root, rows)
+        hints = atlas_hints(root, files) if any(len(r) == 3 and r[0].endswith('.img') for r in rows) else {}
+        version = FORMAT
         assets = {}
         physical = stored = total = 0
         for row in rows:
             name, size, sha = row[:3]
             total += size
             item = alias(row, assets) if len(row) == 5 else None
+            if item is None and name in hints:
+                parts = hints[name]
+                if size > len(json.dumps(parts)) + 128:
+                    try:
+                        item = alias([name, size, sha, parts, SLICES], assets, atlases=True)
+                        if item:
+                            item.verify()
+                            row[3:] = [parts, SLICES]
+                            version = ATLAS_FORMAT
+                    except ValueError:
+                        item = None  # Stale model catalog. Store the actual file.
             if item is None:
                 item = Asset(store / name, size, sha)
                 item.path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +203,7 @@ def pack(source, target):
                 del row[3:]
             assets[name] = item
 
-        raw = json.dumps([FORMAT, dirs, rows], separators=(',', ':')).encode()
+        raw = json.dumps([version, dirs, rows], separators=(',', ':')).encode()
         check(len(raw) <= MAX_INDEX, 'Compact catalog too large')
         index = gzip.compress(raw, compresslevel=9, mtime=0)
         with (out / INDEX).open('xb') as dst:
@@ -134,7 +222,7 @@ def load(source):
         raw = src.read(MAX_INDEX + 1)
     check(len(raw) <= MAX_INDEX, 'Compact catalog too large')
     doc = json.loads(raw)
-    check(isinstance(doc, list) and len(doc) == 3 and doc[0] == FORMAT, 'Invalid compact format')
+    check(isinstance(doc, list) and len(doc) == 3 and doc[0] in (FORMAT, ATLAS_FORMAT), 'Invalid compact format')
     _, dirs, rows = doc
     check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid compact catalog')
     folders = {''}
@@ -156,7 +244,7 @@ def load(source):
             check(physical.pop(name, None) == (size, sha), f'Missing or damaged asset: {name}')
             item = Asset(store / name, size, sha)
         else:
-            item = alias(row, assets)
+            item = alias(row, assets, atlases=doc[0] == ATLAS_FORMAT)
             check(item is not None, 'Unsupported compact reference')
             if row[4] != 0:
                 item.verify()

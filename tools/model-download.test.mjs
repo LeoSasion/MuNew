@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { valid } from '../client/src/common/modelRecipe.ts';
 import { attachUpdates, downloadCatalog } from '../client/tools/downloadCatalog.ts';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
 import { expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
@@ -282,4 +283,118 @@ test('a private index write failure still fetches and verifies the current body'
   assert.equal(result.failed.size, 0);
   assert.ok(paths.includes(bodies[0]));
   assert.ok(cacheFiles.get(bodies[0]).equals(read(bodies[0])));
+});
+
+// The two slices have unequal lengths and opposite source/destination order.
+// Moving the split changes only the atlas address, never the GLBs or bodies.
+function repackImages({ read, write, tile, build }, split = 1791) {
+  const image = read(tile);
+  const atlas = Buffer.concat([image.subarray(split), image.subarray(0, split)]);
+  const key = digest(atlas).slice(0, 32);
+  const url = folder + key + '.img';
+  write(url, atlas);
+  for (const n of [1, 2]) {
+    const path = folder + 'Object' + n + '.json';
+    let entries = JSON.parse(read(path));
+    if (entries.gzip) entries = JSON.parse(gunzipSync(Buffer.from(entries.gzip, 'base64')));
+    for (const entry of Object.values(entries)) entry[3] = [
+      [64, split, key, image.length - split, image.length],
+      [64 + split, image.length - split, key, 0, image.length],
+    ];
+    write(path, JSON.stringify(entries));
+  }
+  return { index: build(), url, atlas };
+}
+
+test('v4 bills and fetches a single atlas once across slices, props and maps', async t => {
+  const f = fixture(t);
+  const { index, url, atlas } = repackImages(f);
+  assert.equal(JSON.parse(gunzipSync(f.read('models-index-' + index.modelList[0] + '.bin')))[0], 'models-v4');
+  assert.ok(await expandModels(index, indexUrl));
+  const p = f.plan(index);
+  assert.equal(p.models.size, 4);
+  assert.equal(p.jobs.size, 3);
+  assert.equal(p.jobs.get(url).bytes, atlas.length);
+  for (const m of p.models.values()) assert.deepEqual(m.parts.filter(path => path === url), [url]);
+  assert.equal([...p.costs.values()].reduce((a, b) => a + b) - p.total, atlas.length);
+  assert.equal(f.plan(index, undefined, true).total, p.total);
+  f.paths.length = 0;
+  assert.equal((await f.run(p)).count, p.total);
+  assert.equal(f.paths.reduce((n, path) => n + f.read(path).length, 0), p.total);
+  assert.equal(f.paths.filter(path => path === url).length, 1);
+
+  f.paths.length = 0;
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?atlas-v4');
+  const urls = [...p.models.keys()];
+  const files = await Promise.all(urls.map(path => sharedModel(path)));
+  urls.forEach((path, i) => assert.ok(f.read(path).equals(files[i])));
+  assert.equal(f.paths.filter(path => path === url).length, 1);
+});
+
+test('v4 rejects invalid atlas spans and recovers after corrupt or truncated data', async t => {
+  const f = fixture(t);
+  const { url, atlas } = repackImages(f);
+  const recipe = JSON.parse(f.read(folder + 'Object1.json'))['tree.glb'];
+  assert.ok(valid(recipe));
+  for (const [slot, value] of [[2, 0], [3, -1], [3, 1.5], [3, atlas.length], [4, atlas.length - 1],
+    [4, atlas.length + 1]]) {
+    const bad = structuredClone(recipe);
+    bad[3][0][slot] = value;
+    assert.equal(valid(bad), false);
+  }
+  const oversized = structuredClone(recipe);
+  for (const part of oversized[3]) part[4] = 256 * 1024 + 1;
+  assert.equal(valid(oversized), false);
+  const gap = structuredClone(recipe);
+  for (const part of gap[3]) part[4]++;
+  assert.equal(valid(gap), false);
+  const overlap = structuredClone(recipe);
+  overlap[3][0][3]--;
+  assert.equal(valid(overlap), false);
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?atlas-corrupt');
+  const corrupt = Buffer.from(atlas);
+  corrupt[0] ^= 1;
+  for (const broken of [corrupt, atlas.subarray(1)]) {
+    f.write(url, broken);
+    assert.equal(f.build().modelList, undefined);
+    assert.equal(await sharedModel(model(1)), undefined);
+  }
+  f.write(url, atlas);
+  assert.ok(f.read(model(1)).equals(await sharedModel(model(1))));
+  assert.equal(f.paths.filter(path => path === url).length, 3);
+});
+
+test('an atlas-only upgrade reuses verified local slices and repairs them after eviction', async t => {
+  const f = fixture(t);
+  const before = repackImages(f);
+  assert.ok(await expandModels(before.index, indexUrl));
+  assert.equal((await f.run(f.plan(before.index))).failed.size, 0);
+  const after = repackImages(f, 3125);
+  assert.notEqual(before.url, after.url);
+  assert.ok(await expandModels(after.index, indexUrl));
+  const p = f.plan(after.index);
+  f.paths.length = 0;
+  for (let i = 0; i < 2; i++) assert.equal((await f.run(p)).failed.size, 0);
+  assert.deepEqual(f.paths.sort(), [folder + 'Object1.json', folder + 'Object2.json']);
+  assert.ok(!f.cacheFiles.has(after.url));
+
+  const hits = [];
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => {
+    hits.push(url);
+    if (f.cacheFiles.has(url)) return new Response(f.cacheFiles.get(url));
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  const offline = t.mock.method(globalThis, 'fetch', async url =>
+    new Response(f.cacheFiles.get(url), { status: f.cacheFiles.has(url) ? 200 : 404 }));
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?atlas-upgrade');
+  assert.ok(f.read(model(1)).equals(await sharedModel(model(1), true)));
+  assert.equal(hits.filter(url => url === before.url).length, 1);
+  assert.deepEqual(offline.mock.calls.map(call => call.arguments[0]), [folder + 'Object1.json']);
+  offline.mock.restore();
+  f.cacheFiles.delete(before.url);
+  f.paths.length = 0;
+  assert.equal((await f.run(p)).failed.size, 0);
+  assert.deepEqual(f.paths, [after.url]);
+  assert.ok(after.atlas.equals(f.cacheFiles.get(after.url)));
 });

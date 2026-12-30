@@ -1,5 +1,7 @@
 """Reversible deployments and the read-only HTTP adapter, with synthetic data."""
+import base64
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -93,6 +95,79 @@ class CompactTests(unittest.TestCase):
         self.assertTrue((self.out / 'files/item.img').exists())
         compact.unpack(self.out, self.full)
         self.assertEqual(inventory(self.full), inventory(self.root))
+
+    def atlas(self, packed=True):
+        # The atlas is in the opposite order to the image views in the GLB.
+        tail = b'tail after image'
+        raw = (self.root / self.model).read_bytes()
+        data = tail + self.image
+        key = hashlib.sha256(data).hexdigest()[:32]
+        first = [raw.index(self.image), len(self.image), key, len(tail), len(data)]
+        last = [raw.index(tail), len(tail), key, 0, len(data)]
+        entries = {Path(self.model).name: [hashlib.sha256(raw).hexdigest(), 'a'*32, len(raw), [first, last]]}
+        index = json.dumps(entries).encode()
+        if packed:
+            index = json.dumps(dict(size=len(index), gzip=base64.b64encode(gzip.compress(index)).decode())).encode()
+        (self.root / 'munew-models').mkdir()
+        (self.root / 'munew-models/Monster.json').write_bytes(index)
+        path = f'munew-models/{key}.img'
+        (self.root / path).write_bytes(data)
+        return path, data
+
+    def test_atlas_roundtrip_and_http_ranges_across_reversed_slices(self):
+        path, data = self.atlas()
+        self.build()
+        self.assertFalse((self.out / 'files' / path).exists())
+        self.assertEqual(self.assets[path].path, self.assets[self.model].path)
+        self.assertTrue(self.assets[path].compressed)
+        self.assertEqual(len(self.assets[path].pieces), 2)
+        self.assertEqual(self.request(path)[2], data)
+        for start, stop in ((0, 8), (8, 32), (20, len(data))):
+            code, headers, body = self.request(path, HTTP_RANGE=f'bytes={start}-{stop-1}')
+            self.assertEqual((code, body), (206, data[start:stop]))
+            self.assertEqual(int(headers['Content-Length']), stop-start)
+        compact.unpack(self.out, self.full)
+        self.assertEqual(inventory(self.full), inventory(self.root))
+
+    def test_atlas_alias_is_optional_for_gzip_limit_and_stale_metadata(self):
+        name, data = self.atlas(packed=False)
+        with patch.object(compact, 'MAX_IMAGE_END', 512):
+            self.build()
+        self.assertTrue((self.out / 'files' / name).exists())
+        # A plausible old index cannot displace a changed file.
+        replacement = data[::-1]
+        (self.root / name).write_bytes(replacement)
+        compact.pack(self.root, self.full)
+        self.assertEqual((self.full / 'files' / name).read_bytes(), replacement)
+        self.assertEqual(json.loads(gzip.decompress((self.full / compact.INDEX).read_bytes()))[0], compact.FORMAT)
+
+    def test_reject_bad_atlas_references(self):
+        name, _ = self.atlas(packed=False)
+        self.build()
+        path = self.out / compact.INDEX
+        raw = gzip.decompress(path.read_bytes())
+        for case in ('old_format', 'gap', 'overlap', 'two_models', 'offset_type', 'too_many', 'hash'):
+            doc = json.loads(raw)
+            self.assertEqual(doc[0], compact.ATLAS_FORMAT)
+            row = next(r for r in doc[2] if r[0] == name)
+            parts = row[3]
+            if case == 'old_format':
+                doc[0] = compact.FORMAT
+            elif case == 'gap':
+                parts[1][0] += 1
+            elif case == 'overlap':
+                parts[0][3] = parts[1][3]
+            elif case == 'two_models':
+                parts[1][2] = 'copy.glb'
+            elif case == 'offset_type':
+                parts[0][0] = False
+            elif case == 'too_many':
+                parts *= 33
+            else:
+                row[2] = 'f'*64
+            path.write_bytes(gzip.compress(json.dumps(doc).encode()))
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                compact.load(self.out)
 
     def test_every_url_head_etag_and_no_transport_encoding(self):
         self.build()

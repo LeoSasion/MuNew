@@ -71,7 +71,9 @@ def cache_owners(root, files):
                 for _, body, _, parts in data.values():
                     key = body[0] if isinstance(body, list) else body
                     claim(prefix + key + '.bin', group)
-                    for _, _, image in parts:
+                    for part in parts:
+                        check(isinstance(part, list) and len(part) in (3, 5), 'Unknown image reference')
+                        image = part[2]
                         if isinstance(image, str):
                             claim(prefix + image + '.img', group)
         except (AttributeError, EOFError, KeyError, IndexError, OSError, RecursionError,

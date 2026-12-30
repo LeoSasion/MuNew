@@ -1,6 +1,6 @@
 import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
 import { decodeSized, matchesSha256 } from './sharedCache.ts';
-import { type Recipe, bodySize, restoreModel, valid } from './modelRecipe.ts';
+import { type Recipe, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
@@ -16,6 +16,9 @@ export const sharedModelsEnabled = (() => {
 })();
 
 const catalogs = new Map<string, Promise<Catalog | null> | number>();
+// An isolated prop (for example a preview outside a world) should not pay
+// for the whole map index. A second distinct request starts sharing normally.
+const firstProps = new Map<string, string>();
 const bodies = chunkCache(6 * 1024 * 1024, true);
 const images = chunkCache(8 * 1024 * 1024, false);
 
@@ -34,6 +37,7 @@ function catalog(folder: string, entering = false) {
   if (typeof hit === 'number') {
     if (!entering && Date.now() < hit) return;
   } else if (hit) return hit;
+  firstProps.delete(folder);
   const pending = read(folder + '.json').then(decodeCatalog).catch(() => {
     // Character folders have no map entry event. Allow another attempt
     // after a short cooldown, without retrying once per visible monster.
@@ -109,7 +113,7 @@ async function restore(entry: Recipe) {
   const id = typeof body === 'string' ? body : body[0];
   const [source, ...tiles] = await Promise.all([
     bodies.get(id, bodySize(body, size)),
-    ...parts.map(([, n, key]) => typeof key === 'string' ? images.get(key, n) : undefined),
+    ...parts.map(part => typeof part[2] === 'string' ? images.get(part[2], imageSize(part)) : undefined),
   ] as const);
   const model = restoreModel(entry, source, tiles);
   if (model && await matchesSha256(model, sha)) return model;
@@ -139,10 +143,11 @@ async function singleIsCheaper(path: string, entry: Recipe, worker: boolean) {
 
     let saved = 0;
     const counted = new Set<string>();
-    for (const [, size, key] of parts) {
+    for (const part of parts) {
+      const key = part[2];
       if (typeof key !== 'string' || counted.has(key) || !images.has(key)) continue;
       counted.add(key);
-      saved += size;
+      saved += imageSize(part);
     }
     if (extra - saved <= 512) return false;
     // Never bypass a pre-downloaded bundle when working offline.
@@ -150,6 +155,45 @@ async function singleIsCheaper(path: string, entry: Recipe, worker: boolean) {
     return !batch.multiple && !bodies.has(id);
   } finally {
     if (demand.get(id) === batch) demand.delete(id);
+  }
+}
+
+function priorCatalog(folder: string) {
+  let lookup = previous.get(folder);
+  if (!lookup) {
+    lookup = localCatalog(matchLocal, root + folder + '.json' + reuseSuffix);
+    previous.set(folder, lookup);
+  }
+  return lookup;
+}
+
+// Called only for standard map tiles in the outer streaming ring. Do not
+// instantiate the model or read external images until the normal near pass.
+// A foreground read that catches up shares the in-flight body promise.
+export async function primeMapBody(world: number, type: number, current?: () => boolean): Promise<boolean> {
+  if (!sharedModelsEnabled || !Number.isSafeInteger(world) || world < 1 ||
+      !Number.isSafeInteger(type) || type < 0) return false;
+  const folder = 'Object' + world;
+  const name = 'Object' + String(type + 1).padStart(2, '0') + '.glb';
+  const path = './game-assets/' + folder + '/' + name;
+  try {
+    const entry = (await catalog(folder))?.[name];
+    if (!valid(entry)) return false;
+    const [, body, size, parts] = entry;
+    if (!parts.some(part => typeof part[2] === 'string' && !images.has(part[2]))) return false;
+    const id = typeof body === 'string' ? body : body[0];
+    // A costly bundle is worth requesting only once the loader knows
+    // which members are actually needed.
+    if (typeof body !== 'string' && body.length === 4 && !bodies.has(id)) return true;
+    if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
+      if (await matchLocal(path + '.gz') || await matchLocal(path) ||
+          (await priorCatalog(folder))?.[name]) return false;
+    }
+    if (!current || current()) await bodies.get(id, bodySize(body, size));
+    return true;
+  } catch {
+    // A failed speculative read must not force a second speculative request.
+    return true;
   }
 }
 
@@ -162,16 +206,19 @@ export async function sharedModel(path: string, sidecars = false): Promise<Uint8
     if (worker) {
       if (await matchLocal(path + '.gz') || await matchLocal(path)) return;
     }
-    const entry = (await catalog(match[1]))?.[match[2]];
+    const folder = match[1];
+    if (sidecars && folder.startsWith('Object') && !catalogs.has(folder) &&
+        (!firstProps.has(folder) || firstProps.get(folder) === path)) {
+      firstProps.set(folder, path);
+      // Let peers in this batch claim the directory. Keep pre-downloaded
+      // indexes available offline even if this is the only request.
+      const cached = worker ? await matchLocal(root + folder + '.json') : await Promise.resolve();
+      if (!cached && !catalogs.has(folder)) return;
+    }
+    const entry = (await catalog(folder))?.[match[2]];
     if (!valid(entry)) return;
     if (worker) {
-      const folder = match[1];
-      let lookup = previous.get(folder);
-      if (!lookup) {
-        lookup = localCatalog(matchLocal, root + folder + '.json' + reuseSuffix);
-        previous.set(folder, lookup);
-      }
-      const old = (await lookup)?.[match[2]];
+      const old = (await priorCatalog(folder))?.[match[2]];
       if (old) {
         const bytes = await localModel(old, entry, matchLocal);
         if (bytes) return bytes;

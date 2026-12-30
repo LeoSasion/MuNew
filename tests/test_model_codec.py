@@ -10,7 +10,7 @@ import model_codec as codec
 import models
 
 
-def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False, positions=False):
+def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False, positions=False, predictions=False):
     rng = random.Random(seed)
     data = bytearray()
     views = []
@@ -53,6 +53,21 @@ def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False, pos
     channels = [dict(sampler=i, target=dict(node=i + 1, path='rotation')) for i in range(3)]
     clips = [dict(name=name, samplers=[dict(input=0, output=1)] * 3, channels=channels)
              for name in ('idle', 'run')]
+    if predictions:
+        # A regular accessor run with backwards sampler
+        # references exercises both positive and negative prediction steps.
+        total = 384
+        view = add(bytes(14 * total))
+        offset = 0
+        samplers = []
+        for i in range(total):
+            rotation = i % 2
+            accessors.append(dict(name=f"anim_8_bone_{i//2}_{'R' if rotation else 'T'}",
+                                  type='VEC4' if rotation else 'VEC3', componentType=5126,
+                                  count=1, bufferView=view, byteOffset=offset))
+            offset += 16 if rotation else 12
+            samplers.append(dict(input=0, output=2+(i ^ 1), interpolation='LINEAR'))
+        clips[0]['samplers'] = samplers
     doc = dict(asset=dict(version='2.0'), bufferViews=views, accessors=accessors,
                skins=[dict(skeleton=1, joints=[1, 2, 3])], animations=clips)
     if texture:
@@ -74,6 +89,45 @@ def build(client):
 
 
 class ModelCodecTests(unittest.TestCase):
+    def test_predicts_accessor_offsets_and_signed_sampler_steps(self):
+        for positions in (False, True):
+            raw = model(0, positions=positions, predictions=True)
+            spans = codec.inspect(raw)
+            old, _, xyz = codec.encode(raw, spans, versioned=True)
+            self.assertEqual(xyz, positions)
+            packed, size, flag = codec.encode(raw, spans, predictive=True)
+            self.assertEqual(flag, 'pred')
+            self.assertLessEqual(len(packed) * 100, len(old) * 99)
+            data = gzip.decompress(packed)
+            self.assertEqual(len(data), size)
+            end = 4 + struct.unpack_from('<I', data)[0]
+            layouts, signatures, _ = json.loads(data[4:end])
+            self.assertEqual(any(len(t) == 5 for t in layouts), positions)
+            accessors, = [s for s in signatures if s[0] == -2]
+            samplers, = [s for s in signatures if s[0] == -3]
+            self.assertEqual(accessors, [-2, 8, 4, 1, 0, *range(384)])
+            self.assertEqual(samplers[:8], [-3, 0, 3, -1, 3, -1, 3, -1])
+
+    def test_only_canonical_runs_are_predicted(self):
+        raw = model(1, predictions=True, spaced=True)
+        self.assertEqual(list(codec.prediction_ranges(raw)), [])
+        spans = codec.inspect(raw)
+        self.assertEqual(codec.encode(raw, spans, predictive=True),
+                         codec.encode(raw, spans, versioned=True))
+        raw = model(2, predictions=True)
+        # Keep the same byte lengths. Split at an unexpected offset and
+        # leave custom names, output widths and non-linear samplers literal.
+        raw = raw.replace(b'"byteOffset":12}', b'"byteOffset":17}', 1)
+        raw = raw.replace(b'anim_8_bone_2_T', b'anim_8_bone_2_X')
+        raw = raw.replace(b'bone_2_R","type":"VEC4', b'bone_2_R","type":"VEC3')
+        raw = raw.replace(b'"LINEAR"', b'"CUSTOM"', 1)
+        runs = list(codec.prediction_ranges(raw))
+        accessors = [s for _, _, s in runs if s[0] == -2]
+        self.assertEqual([s[4:] for s in accessors[:3]], [(0, 0), (17, 1), (28, 2, 3)])
+        self.assertEqual(accessors[3][4:6], (84, 6))
+        for at, n, _ in runs:
+            self.assertNotIn(b'CUSTOM', raw[at:at+n])
+
     def test_whole_stream_trials_preserve_exact_bytes_and_skip_marginal_savings(self):
         rng = random.Random(123)
         mixed = b''.join(bytes(rng.randrange(32) + k for _ in range(5000)) for k in range(0, 256, 32))

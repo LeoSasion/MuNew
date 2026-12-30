@@ -5,6 +5,7 @@ Unrecognized layouts stay literal, including alignment and JSON spelling.
 """
 import gzip
 import json
+import re
 import struct
 import zlib
 
@@ -215,25 +216,74 @@ def pack_stream(raw):
     return alternative if len(baseline) - len(alternative) >= threshold else baseline
 
 
-def encode(raw, spans, *, versioned=False):
-    """Opt in to position dictionaries only when the caller can mark the format."""
+# Exact decimal spellings and field order are part of the GLB. Other forms
+# remain literals. These two predictors never convert a key or a time value.
+_ACCESSOR = re.compile(
+    rb'\{"name":"anim_(0|[1-9]\d{0,4})_bone_(0|[1-9]\d{0,4})_([TR])","type":"VEC([34])",'
+    rb'"componentType":5126,"count":([1-9]\d{0,5}),"bufferView":(0|[1-9]\d{0,4}),'
+    rb'"byteOffset":(0|[1-9]\d{0,6})\}')
+_SAMPLER = re.compile(
+    rb'\{"input":(0|[1-9]\d{0,4}),"output":(0|[1-9]\d{0,4}),"interpolation":"LINEAR"\}')
+
+
+def prediction_ranges(raw):
+    """Predict consecutive track offsets and delta-code linear sampler references."""
+    if len(raw) < 28 or raw[:4] != b'glTF':
+        return
+    end = 20 + struct.unpack_from('<I', raw, 12)[0]
+    if end + 8 > len(raw) or raw[16:20] != b'JSON':
+        return
+
+    # A group starts whenever the descriptor changes or an offset, separator
+    # or output width cannot be predicted exactly from its predecessor.
+    codes = []
+    for match in _ACCESSOR.finditer(raw, 20, end):
+        clip, bone, kind, width, count, view, offset = match.groups()
+        clip, bone, count, view, offset = map(int, (clip, bone, count, view, offset))
+        rotation = kind == b'R'
+        if (max(clip, bone, view) > 65535 or count > MAX_ROWS or offset > MAX_MODEL or
+                width != (b'4' if rotation else b'3')):
+            continue
+        group = clip, view, count
+        if codes and (group != previous or offset != expected or len(codes) == MAX_CHANNELS or
+                      match.start() != stop + 1 or raw[stop] != ord(',')):
+            yield start, stop - start, (-2, *previous, first, *codes)
+            codes = []
+        if not codes:
+            previous, first, start = group, offset, match.start()
+        codes.append(2 * bone + rotation)
+        expected, stop = offset + count * (16 if rotation else 12), match.end()
+    if codes:
+        yield start, stop - start, (-2, *previous, first, *codes)
+
+    deltas = []
+    for match in _SAMPLER.finditer(raw, 20, end):
+        source, target = map(int, match.groups())
+        if max(source, target) > 65535:
+            continue
+        if deltas and (source != origin or len(deltas) == MAX_CHANNELS or
+                       match.start() != stop + 1 or raw[stop] != ord(',')):
+            yield start, stop - start, (-3, origin, *deltas)
+            deltas = []
+        if not deltas:
+            origin = last = source
+            start = match.start()
+        deltas.append(target - last)
+        last, stop = target, match.end()
+    if deltas:
+        yield start, stop - start, (-3, origin, *deltas)
+
+
+def encode(raw, spans, *, versioned=False, predictive=False):
+    """The optional third result is False, True (XYZ dictionary) or 'pred'."""
     if not spans:
         return
-    groups, bindings = {}, {}
-    ranges, literals = [], bytearray()
-    pos = 0
+    versioned = versioned or predictive
+    groups = {}
     for at, size, kind in spans:
         if isinstance(kind, int):
-            index, data = groups.setdefault(kind, (len(groups), bytearray()))
+            _, data = groups.setdefault(kind, (len(groups), bytearray()))
             data.extend(raw[at:at+size])
-        else:
-            index = -1 - bindings.setdefault(kind, len(bindings))
-        ranges.append((at - pos, size, index))
-        literals.extend(raw[pos:at])
-        pos = at + size
-    if len(bindings) > MAX_BINDINGS:
-        return
-    literals.extend(raw[pos:])
     tables = []
     for width, (_, data) in groups.items():
         result = table(bytes(data), width, alternatives=versioned)
@@ -241,7 +291,22 @@ def encode(raw, spans, *, versioned=False):
             return
         tables.append(result if versioned else (result, result))
 
-    def pack(choice):
+    def pack(choice, parts=spans):
+        bindings, ranges, literals = {}, [], bytearray()
+        pos = 0
+        for at, size, kind in parts:
+            if at < pos:
+                return
+            if isinstance(kind, int):
+                index = groups[kind][0]
+            else:
+                index = -1 - bindings.setdefault(kind, len(bindings))
+            ranges.append((at - pos, size, index))
+            literals.extend(raw[pos:at])
+            pos = at + size
+        if len(bindings) > MAX_BINDINGS:
+            return
+        literals.extend(raw[pos:])
         layouts = [pair[choice][0] for pair in tables]
         meta = compact([layouts, list(bindings), ranges])
         if len(meta) > MAX_HEADER:
@@ -251,20 +316,35 @@ def encode(raw, spans, *, versioned=False):
             body.extend(pair[choice][1])
         body.extend(literals)
         if len(body) <= MAX_MODEL:
-            # Preserve existing URLs for unchanged layouts.
-            data = pack_stream(body) if choice else gzip.compress(body, compresslevel=9, mtime=0)
+            if choice or parts is not spans:
+                data = pack_stream(body)
+            else:
+                data = gzip.compress(body, compresslevel=9, mtime=0)
             return data, len(body)
 
-    original = pack(0)
+    best = pack(0)
     if not versioned:
-        return original
-    # Keep the old content-addressed URL for marginal savings. Compare
-    # complete gzip streams, including layouts, image gaps and literal data.
+        return best
+
+    # Preserve existing content addresses on marginal gains. Compare entire
+    # gzip streams, including the additional signatures and literal gaps.
+    def improves(candidate):
+        if not candidate or not best:
+            return bool(candidate)
+        before = len(best[0])
+        return before - len(candidate[0]) >= max(128, (before + 99) // 100)
+
+    flag = False
     if any(len(new[0]) == 5 for _, new in tables):
         candidate = pack(1)
-        if candidate:
-            before = len(original[0]) if original else 0
-            if not original or before - len(candidate[0]) >= max(128, (before + 99) // 100):
-                return candidate[0], candidate[1], True
-    if original:
-        return original[0], original[1], False
+        if improves(candidate):
+            best, flag = candidate, True
+    if predictive:
+        extra = list(prediction_ranges(raw))
+        if extra and len(extra) + len(spans) <= MAX_SPANS:
+            parts = sorted([*spans, *extra], key=lambda row: row[0])
+            candidate = pack(int(flag), parts)
+            if improves(candidate):
+                return candidate[0], candidate[1], 'pred'
+    if best:
+        return best[0], best[1], flag

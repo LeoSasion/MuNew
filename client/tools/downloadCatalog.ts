@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { bodySize, restoreModel, valid } from '../src/common/modelRecipe.ts';
+import { bodySize, imageSize, restoreModel, valid } from '../src/common/modelRecipe.ts';
 import { dirname, join } from 'node:path';
 import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
@@ -98,7 +98,7 @@ export function downloadCatalog(root: string) {
       }
       const source = gunzipSync(readChunk(typeof body === 'string' ? body : body[0], '.bin'),
         { maxOutputLength: bodySize(body, size) });
-      const tiles = parts.map(([, n, key]) => typeof key === 'string' ? readChunk(key, '.img', n) : undefined);
+      const tiles = parts.map(part => typeof part[2] === 'string' ? readChunk(part[2], '.img', imageSize(part)) : undefined);
       const raw = restoreModel(entry, source, tiles);
       if (!raw || createHash('sha256').update(raw).digest('hex') !== sha ||
           !readFileSync(join(root, path)).equals(raw)) return;
@@ -108,7 +108,8 @@ export function downloadCatalog(root: string) {
         if (id === undefined) return;
         result.push(id);
       }
-      const version = typeof body === 'string' ? 1 :
+      const v4 = parts.some(part => part.length === 5) || (typeof body !== 'string' && body[2] === 'pred');
+      const version = v4 ? 4 : typeof body === 'string' ? 1 :
         body[2] === 'xyz' || body.length === 4 ? 3 : body.length === 2 ? 2 : 1;
       return { ids: result, version };
     } catch {

@@ -54,20 +54,58 @@ class ModelTests(unittest.TestCase):
 
     def test_shared_across_maps_round_trip(self):
         models.pack_models(self.client)
-        self.assertEqual(len(list(self.dest.glob('*.img'))), 2)
+        self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
         before = 0
         for path in (self.first, self.second):
             sha, name, size, regions = self.entry(path)
             restored = bytearray(gzip.decompress((self.dest / (name + '.bin')).read_bytes()))
             self.assertEqual(len(restored), size)
-            for offset, length, key in regions:
+            self.assertEqual(len(regions), 2)
+            for offset, length, key, start, total in regions:
                 image = (self.dest / (key + '.img')).read_bytes()
-                self.assertEqual(len(image), length)
-                restored[offset:offset+length] = image
+                self.assertEqual(models.digest(image)[:32], key)
+                self.assertEqual(len(image), total)
+                self.assertEqual(total, 2 * length)
+                restored[offset:offset+length] = image[start:start+length]
             self.assertEqual(models.digest(restored), sha)
             self.assertEqual(restored, path.read_bytes())
             before += len(gzip.compress(restored, compresslevel=9))
         self.assertLess(sum(p.stat().st_size for p in self.dest.iterdir()), before)
+
+    def test_cross_map_small_images_join_only_when_worth_a_request(self):
+        a, b = noise(5)[:822], noise(6)[:320]
+        self.first.write_bytes(glb(a, b, label='A'))
+        self.second.write_bytes(glb(b, a, label='B'))
+        models.pack_models(self.client)
+        [image] = self.dest.glob('*.img')
+        atlas = image.read_bytes()
+        self.assertEqual(len(atlas), len(a) + len(b))
+        for path in (self.first, self.second):
+            _, _, _, parts = self.entry(path)
+            self.assertEqual(len(parts), 2)
+            for at, n, key, offset, total in parts:
+                self.assertEqual(total, len(atlas))
+                self.assertEqual(key, image.stem)
+                self.assertEqual(atlas[offset:offset+n], path.read_bytes()[at:at+n])
+        # A second reference to one small image is not an extra consumer.
+        self.first.write_bytes(glb(a, a))
+        self.second.write_bytes(glb(a))
+        models.pack_models(self.client)
+        self.assertFalse(list(self.dest.glob('*.img')))
+
+    def test_atlas_requires_equal_consumers_and_stays_bounded(self):
+        extra = self.first.parents[1] / 'Object3/prop.glb'
+        extra.parent.mkdir()
+        extra.write_bytes(glb(noise(0), label='third'))
+        models.pack_models(self.client)
+        for path in (self.first, self.second, extra):
+            self.assertTrue(all(len(part) == 3 for part in self.entry(path)[3]))
+        extra.unlink()
+        with patch.object(models, 'MAX_BUNDLE', 2 * len(noise(0)) - 1):
+            models.pack_models(self.client)
+            self.assertEqual(len(list(self.dest.glob('*.img'))), 2)
+            for path in (self.first, self.second):
+                self.assertTrue(all(len(part) == 3 for part in self.entry(path)[3]))
 
     def test_bundles_close_models_and_keeps_cross_map_reuse(self):
         third = self.first.with_name('leaf.glb')
@@ -267,6 +305,10 @@ class ModelTests(unittest.TestCase):
         self.assertIsNone(self.entry(third))
 
     def test_repair_and_retire_only_verified_chunks(self):
+        # Keep both URLs separate for the cleanup test.
+        limits = patch.object(models, 'MAX_BUNDLE', len(noise(0)))
+        limits.start()
+        self.addCleanup(limits.stop)
         models.pack_models(self.client)
         images = list(self.dest.glob('*.img'))
         original = images[0].read_bytes()

@@ -121,3 +121,39 @@ test('model warmup counts the object list, tolerates missing models and covers e
   await warmSceneModels([], assert.fail, () => true, n => assert.equal(n, 1));
   await warmSceneModels(['a'], assert.fail, () => false, assert.fail);
 });
+
+test('speculation holds two slots without delaying a nearby model or reviving an old scene', async () => {
+  const r = new PropRegions(32, 8);
+  const primed = [], active = [];
+  const delays = Array.from({ length: 4 }, () => Promise.withResolvers());
+  const pump = (x, allow = true) => r.pump({ x, z: 0 }, 40, allow, n => active.push(n),
+    n => { primed.push(n); return delays[n].promise; });
+  for (let n = 0; n < 4; n++) r.add(n, 2, 1);
+  pump(0, false);
+  assert.deepEqual(primed, []);
+  pump(0);
+  pump(0);
+  assert.deepEqual(primed, [0, 1]);
+  assert.equal(r.blocking, false);
+  delays[0].resolve(true);
+  await Promise.resolve();
+  pump(0);
+  assert.deepEqual(primed, [0, 1, 2]);
+  assert.deepEqual(active, []);
+  pump(70);
+  assert.deepEqual(active, [0, 1, 2, 3]);
+  assert.ok(r.blocking);
+  r.clear();
+  r.add(1, 2, 1);
+  delays[1].resolve(false);
+  delays[2].reject(Error('cancelled'));
+  await Promise.resolve();
+  pump(0);
+  assert.deepEqual(primed, [0, 1, 2, 1]);
+  assert.deepEqual(active, [0, 1, 2, 3]);
+  await Promise.resolve();
+  pump(0, false);
+  assert.equal(r.blocking, false);
+  pump(0);
+  assert.deepEqual(active, [0, 1, 2, 3, 1]);
+});

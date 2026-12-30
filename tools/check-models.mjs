@@ -87,9 +87,12 @@ for (const folder of maps) {
         bytes += lengths.get(file);
       }
       shared += bytes;
-      // A single cold read with gzip available has neither active peers
-      // nor warm images. The catalog is required to make the decision.
-      if (windowSize === 1 && costs[i].single) {
+      // An isolated map preview uses its gzip directly when no map entry
+      // has warmed the catalog. Character folders still consult their index.
+      if (windowSize === 1 && folder.startsWith('Object')) {
+        avoidedBytes += indexBytes + (unique.size ? bytes - costs[i].old : 0);
+        avoidedReads += unique.size || 1;
+      } else if (windowSize === 1 && costs[i].single) {
         avoidedBytes += bytes - costs[i].old;
         avoidedReads += unique.size - 1;
       }

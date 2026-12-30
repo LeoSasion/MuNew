@@ -1,6 +1,6 @@
 // A repack can change every chunk URL without changing one GLB. Keep only
 // recipes whose cached inputs still reconstruct the current file exactly.
-import { bodySize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
+import { bodySize, imageSize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
 import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
 
 export type Catalog = Record<string, unknown>;
@@ -36,7 +36,7 @@ export async function localCatalog(match: Match, path: string, expected?: string
 function equivalent(previous: unknown, current: Recipe): previous is Recipe {
   const id = (body: Recipe[1]) => typeof body === 'string' ? body : body[0];
   return valid(previous) && previous[0] === current[0] && previous[2] === current[2] &&
-    id(previous[1]) !== id(current[1]);
+    (id(previous[1]) !== id(current[1]) || JSON.stringify(previous[3]) !== JSON.stringify(current[3]));
 }
 
 // Never fetch obsolete URLs. Validate against the new catalog even when the
@@ -52,8 +52,13 @@ export async function localModel(previous: unknown, current: Recipe, match: Matc
     const [, body, size, parts] = previous;
     const source = await chunk(typeof body === 'string' ? body : body[0], bodySize(body, size), true);
     const tiles = [];
-    for (const [, n, key] of parts)
-      tiles.push(typeof key === 'string' ? await chunk(key, n, false) : undefined);
+    const images = new Map<string, Uint8Array>();
+    for (const part of parts) {
+      const key = part[2];
+      if (typeof key === 'string' && !images.has(key))
+        images.set(key, await chunk(key, imageSize(part), false));
+      tiles.push(typeof key === 'string' ? images.get(key) : undefined);
+    }
     const bytes = restoreModel(previous, source, tiles);
     if (bytes && await matchesSha256(bytes, current[0])) return bytes;
   } catch { /* Missing, corrupt or evicted. Load the current version instead. */ }

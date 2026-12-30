@@ -6,8 +6,9 @@ import { roomObjects } from '../client/src/libs/mu/sceneLoading.ts';
 
 const loader = new URL('../client/src/libs/mu/loadMapIntoScene.ts', import.meta.url);
 let serial = 0;
-async function setup(t) {
+async function setup(t, shared = false) {
   const builds = [], disposed = [], notices = [], rooms = [], streams = [];
+  const primes = [];
   const noop = () => {};
   const system = { reset: noop };
   const world = {
@@ -47,9 +48,10 @@ async function setup(t) {
     disposeGrassField: noop, disposePropBatches: noop, disposeEffectLights: noop,
     disposeEffectParticles: noop, resetTerrainMask: noop, setShadowWorld: noop,
     evictWorldMinimaps: noop, prefetchWorldMinimap: noop, evictContainers: noop,
-    sharedModelsEnabled: false, warmModelCatalog: noop, gameVersion: {},
+    sharedModelsEnabled: shared, warmModelCatalog: noop, gameVersion: { data: { assets: './game-assets/' } },
+    primeMapBody: async (world, type) => [world, type],
     applyMapObjectFixups: noop, propBatchingActive: () => true,
-    streamMapProps: (_, warm) => streams.push(warm), DISABLE_OBJECTS_LOADING: false,
+    streamMapProps: (_, warm, prime) => { streams.push(warm); primes.push(prime); }, DISABLE_OBJECTS_LOADING: false,
     addPropToBatch: noop, propBatchExclusion: noop, propTypeCarriesLight: noop,
     Vector3: noop, MapTileObject: noop, LightCarrier: noop, toRadians: noop,
   };
@@ -65,7 +67,7 @@ async function setup(t) {
   t.after(() => { hooks.deregister(); delete globalThis[key]; });
   const { loadMapIntoScene } = await import(loader.href + '?' + key);
   const warp = (map, pos) => loadMapIntoScene(world, map, pos);
-  return { world, warp, controls, builds, disposed, notices, rooms, streams };
+  return { world, warp, controls, builds, disposed, notices, rooms, streams, primes, tile: dependencies.MapTileObject };
 }
 
 test('a rapid return during terrain construction restores the old map and releases both meshes once', async t => {
@@ -141,4 +143,13 @@ test('opt-out and scene disposal skip streaming and further loads', async t => {
   await warp(1);
   assert.deepEqual(builds, [0]);
   assert.deepEqual(notices, [['warpCompleted', 0]]);
+});
+
+test('only the standard local scenery factory can prime a numbered body', async t => {
+  const { warp, primes, tile } = await setup(t, true);
+  await warp(2);
+  assert.deepEqual(await primes[0](4, tile), [2, 4]);
+  assert.equal(primes[0](4, class CustomTile {}), undefined);
+  await warp(3);
+  assert.deepEqual(await primes[1](4, tile), [3, 4]);
 });

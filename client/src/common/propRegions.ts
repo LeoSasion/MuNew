@@ -7,6 +7,7 @@ type Entry<T> = {
   always: boolean;
   distance: number;
   started: boolean;
+  primed?: boolean;
 };
 
 const NEAR_LIMIT = 8;
@@ -23,6 +24,7 @@ export class PropRegions<T> {
   private z = NaN;
   private ring = -1;
   private running = 0;
+  private readonly priming = new Set<Entry<T>>();
 
   private readonly side: number;
   private readonly columns: number;
@@ -57,6 +59,7 @@ export class PropRegions<T> {
   }
 
   clear() {
+    this.priming.clear();
     this.remaining.clear();
     this.near.clear();
     this.queue.length = this.warm.length = this.running = 0;
@@ -86,7 +89,7 @@ export class PropRegions<T> {
       if (distance <= inner) {
         this.near.add(job.item);
         if (!job.started) this.queue.push(job);
-      } else if (distance <= outer && !job.started) this.warm.push(job);
+      } else if (distance <= outer && !job.started && !job.primed && !this.priming.has(job)) this.warm.push(job);
     }
     // Stable ties keep the original type order.
     this.queue.sort((a, b) => a.distance - b.distance);
@@ -95,7 +98,8 @@ export class PropRegions<T> {
 
   // Called from the frame loop, after the warp has positioned the player.
   // Nothing continues asynchronously from a previously selected destination.
-  pump(hero: Point | undefined, radius: number, allowWarm: boolean, start: (item: T) => void) {
+  pump(hero: Point | undefined, radius: number, allowWarm: boolean, start: (item: T) => void,
+       prime?: (item: T) => Promise<boolean> | undefined) {
     if (!this.remaining.size) return;
     const positioned = hero && Number.isFinite(hero.x) && Number.isFinite(hero.z);
     const x = positioned && hero ? Math.floor(hero.x) : 0;
@@ -106,8 +110,26 @@ export class PropRegions<T> {
     if (!foreground && !allowWarm) return;
     const list = foreground ? this.queue : this.warm;
     const limit = foreground ? NEAR_LIMIT : WARM_LIMIT;
-    while (list.length && this.running < limit) {
+    while (list.length && this.running + (foreground ? 0 : this.priming.size) < limit) {
       const job = list.shift()!;
+      // Anchor speculative reads to this job, never to its type alone. A
+      // warp or a promotion can supersede them before the promise settles.
+      if (!foreground && prime && job.primed === undefined) {
+        const task = prime(job.item);
+        if (task) {
+          this.priming.add(job);
+          const finish = (ready: boolean) => {
+            this.priming.delete(job);
+            if (job.started || this.remaining.get(job.item) !== job) return;
+            job.primed = ready;
+            // Re-rank on the next frame for the normal warm path, without
+            // raising a scene hold or starting work from a stale callback.
+            if (!ready) this.x = NaN;
+          };
+          task.then(finish, () => finish(false));
+          continue;
+        }
+      }
       job.started = true;
       this.running++;
       start(job.item);

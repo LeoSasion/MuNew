@@ -19,7 +19,7 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
     const raw = await decodeSized(new Response(bytes as BodyInit), decoded, true);
     const graph = JSON.parse(new TextDecoder().decode(raw));
     if (!Array.isArray(graph)) return false;
-    if (graph[0] === 'models-v2' || graph[0] === 'models-v3') graph.shift();
+    if (graph[0] === 'models-v2' || graph[0] === 'models-v3' || graph[0] === 'models-v4') graph.shift();
     if (graph.length !== 3) return false;
     const [first, extra, links] = graph;
     if (first !== index.variants.length || !Array.isArray(extra) || !Array.isArray(links)) return false;

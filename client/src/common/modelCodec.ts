@@ -8,10 +8,43 @@ function integer(value: unknown, low: number, high: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= low && value <= high;
 }
 
+// The signatures reproduce canonical serialized GLB fields only. Keep
+// offsets, input/output indices and array sizes bounded before expansion.
+function prediction(signature: number[]) {
+  const objects = [];
+  if (signature[0] === -2) {
+    const [, clip, view, count, first, ...codes] = signature;
+    if (!integer(clip, 0, 65535) || !integer(view, 0, 65535) ||
+        !integer(count, 1, 262144) || !integer(codes.length, 1, 1024)) return;
+    let byteOffset = first;
+    for (const code of codes) {
+      if (!integer(code, 0, 131071) || !integer(byteOffset, 0, maxModel)) return;
+      const rotation = code & 1;
+      objects.push({
+        name: 'anim_' + clip + '_bone_' + (code >> 1) + (rotation ? '_R' : '_T'),
+        type: rotation ? 'VEC4' : 'VEC3', componentType: 5126, count, bufferView: view, byteOffset,
+      });
+      byteOffset += count * (rotation ? 16 : 12);
+    }
+  } else {
+    const [, input, ...deltas] = signature;
+    if (!integer(input, 0, 65535) || !integer(deltas.length, 1, 1024)) return;
+    let output = input;
+    for (const delta of deltas) {
+      if (!integer(delta, -65535, 65535) || !integer(output + delta, 0, 65535)) return;
+      output += delta;
+      objects.push({ input, output, interpolation: 'LINEAR' });
+    }
+  }
+  return new TextEncoder().encode(JSON.stringify(objects).slice(1, -1));
+}
+
 // Only immutable serialized skin/channel maps are reusable between models.
 // Never share the live joints, transforms, animation state or returned bytes.
 function binding(signature: unknown) {
-  if (!Array.isArray(signature) || !integer(signature.length, 1, 1024)) return;
+  if (!Array.isArray(signature) || !integer(signature.length, 1, 1029)) return;
+  if (signature[0] === -2 || signature[0] === -3) return prediction(signature);
+  if (signature.length > 1024) return;
   const skin = signature[0] === -1;
   if (skin ? signature.length !== 3 || !integer(signature[1], 0, 65535) ||
       !integer(signature[2], 1, 1024) : !signature.every(n => integer(n, 0, 131071))) return;
@@ -60,7 +93,7 @@ function positionMap(src: Uint8Array, start: number, rows: number, count: number
 }
 
 export function decodeModelBody(
-  source: Uint8Array, size: number, expectPositions?: boolean
+  source: Uint8Array, size: number, expectPositions?: boolean | 'pred'
 ): Uint8Array | undefined {
   if (!integer(size, 28, maxModel) || !integer(source.length, 5, maxModel)) return;
   const length = new DataView(source.buffer, source.byteOffset, 4).getUint32(0, true);
@@ -107,7 +140,9 @@ export function decodeModelBody(
       tables.push({ width, count, unique, unit, ids, data: base, row: 0, next: 0 });
     }
   }
-  if (expectPositions !== undefined && expectPositions !== tables.some(t => !!t.positions)) return;
+  const predicted = signatures.some(s => Array.isArray(s) && (s[0] === -2 || s[0] === -3));
+  if (expectPositions !== undefined &&
+      expectPositions !== (predicted ? 'pred' : tables.some(t => !!t.positions))) return;
 
   const maps = new Map<number, Uint8Array>();
   const out = new Uint8Array(size);

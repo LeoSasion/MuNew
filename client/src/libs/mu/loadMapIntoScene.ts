@@ -14,7 +14,7 @@ import {
 } from './getTerrainData';
 import { applyMapObjectFixups } from './mapObjectFixups';
 import { evictContainers } from '../../common/modelLoader';
-import { sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
+import { primeMapBody, sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
 import { gameVersion } from '../../version';
 import { assetWorldNum } from '../../common/worldAssets';
 import { Vector3, type IVector3Like } from '../babylon/exports';
@@ -109,7 +109,13 @@ function createObjects(world: World, objs: MapObjectRecord[]) {
   const batching = propBatchingActive();
   if (batching && world.playerEntity && new URLSearchParams(globalThis.location?.search).get('streamProps') !== '0') {
     const net = (globalThis.navigator as (Navigator & { connection?: { saveData?: boolean } }) | undefined)?.connection;
-    streamMapProps(world, () => !Store.isLoading && !net?.saveData);
+    const shared = sharedModelsEnabled && gameVersion.data.assets === './game-assets/';
+    const map = world.mapIndex;
+    const canWarm = () => !Store.isLoading && !net?.saveData && !world.scene.isDisposed && world.mapIndex === map;
+    streamMapProps(world, canWarm, shared ? (type, factory) => {
+      if (factory === MapTileObject) return primeMapBody(assetWorldNum(map), type, canWarm);
+      return undefined;
+    } : undefined);
   }
 
   for (const data of objs) {

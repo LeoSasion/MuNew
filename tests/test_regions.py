@@ -119,6 +119,24 @@ class RegionTests(unittest.TestCase):
         regions.unpack(self.packs, full)
         self.assertEqual(snapshot(full), snapshot(self.source))
 
+    def test_atlas_shared_between_maps_does_not_move_private_chunks_into_core(self):
+        shared, private = 'a' * 32, 'b' * 32
+        for world in [1, 11]:
+            body = str(world).zfill(32)
+            parts = [[28, 8, shared, 4, 12], [36, 4, shared, 0, 12]]
+            if world == 1:
+                parts.extend([[42, 4, private, 0, 12], [46, 8, private, 4, 12]])
+            entry = ['sha', [body, 120, 'pred'], 123, parts]
+            self.write(f'munew-models/Object{world}.json', json.dumps({'x.glb': entry}).encode())
+            self.write(f'munew-models/{body}.bin', b'body')
+        for key in (shared, private):
+            self.write(f'munew-models/{key}.img', bytes(12))
+        groups = {name: files for name, files, _ in regions.partition(self.source)}
+        self.assertIn(f'munew-models/{shared}.img', groups['core'])
+        self.assertIn(f'munew-models/{private}.img', groups['World1'])
+        self.assertIn('munew-models/Object11.json', groups['World11'])
+        self.assertNotIn('munew-models/Object1.json', groups['core'])
+
     def test_prop_and_character_shared_files_belong_to_core(self):
         body, image = 'a' * 32, 'b' * 32
         data = json.dumps({'m.glb': ['', [body, 88], 123, [[32, 16, image]]]}).encode()

@@ -301,7 +301,8 @@ test('two simultaneous members share the expensive bundle even with gzip availab
 });
 
 test('accepts exactly 512 extra bytes and rejects malformed bundle costs', async t => {
-  const { sharedModel, seen } = await setup(t, hinted(512).files);
+  const { sharedModel, seen, warmModelCatalog } = await setup(t, hinted(512).files);
+  warmModelCatalog(1);
   assert.deepEqual(await sharedModel(path, true), raw);
   assert.deepEqual(seen, ['Object1.json', body + '.bin']);
   for (const extra of [0, -1, 1.5, '513', null, 8193]) {
@@ -349,7 +350,8 @@ test('an offline worker can serve an already downloaded expensive bundle', async
 
 test('a second member arriving during a worker cache lookup still coalesces', { timeout: 3000 }, async t => {
   const { files, other, leaf } = hinted(4096);
-  const { sharedModel, seen } = await setup(t, files);
+  const { sharedModel, seen, warmModelCatalog } = await setup(t, files);
+  warmModelCatalog(1);
   const started = Promise.withResolvers(), lookup = Promise.withResolvers();
   Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
   globalThis.caches = { match: async url => {
@@ -432,5 +434,68 @@ test('refuses a compressed index that inflates past its declared size', async t 
   index.size--;
   const { sharedModel, seen } = await setup(t, { 'Object1.json': JSON.stringify(index) });
   assert.equal(await sharedModel(path), undefined);
+  assert.deepEqual(seen, ['Object1.json']);
+});
+
+test('isolated props skip the map catalog until a second distinct prop or an explicit warm', async t => {
+  const { sharedModel, seen, warmModelCatalog } = await setup(t);
+  assert.equal(await sharedModel(path, true), undefined);
+  assert.equal(await sharedModel(path, true), undefined);
+  assert.deepEqual(seen, []);
+  assert.deepEqual(await sharedModel(path.replace('tree', 'leaf'), true), raw);
+  warmModelCatalog(2);
+  assert.deepEqual(await sharedModel(path.replace('Object1', 'Object2'), true), raw);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin', key + '.img', 'Object2.json']);
+});
+
+test('a background map body and a foreground load share a pending read and defer shared images', async t => {
+  const pending = Promise.withResolvers(), started = Promise.withResolvers();
+  const { sharedModel, seen, primeMapBody } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'Object07.glb': recipe }),
+    [body + '.bin']: () => { started.resolve(); return pending.promise; },
+  });
+  assert.equal(await primeMapBody(1, -1), false);
+  const warm = primeMapBody(1, 6);
+  await started.promise;
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+  const foreground = sharedModel(path.replace('tree', 'Object07'), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, ['Object1.json', body + '.bin', key + '.img']);
+  pending.resolve(new Response(gzipSync(new Uint8Array(raw.length))));
+  assert.ok(await warm);
+  assert.deepEqual(await foreground, raw);
+  assert.equal(await primeMapBody(1, 6), false);
+});
+
+test('a failed speculative request can be retried when the player reaches the prop', async t => {
+  let hits = 0;
+  const { sharedModel, primeMapBody, seen } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'Object01.glb': recipe }),
+    [body + '.bin']: () => new Response(hits++ ? gzipSync(new Uint8Array(raw.length)) : 'broken'),
+  });
+  assert.ok(await primeMapBody(1, 0));
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+  assert.deepEqual(await sharedModel(path.replace('tree', 'Object01'), true), raw);
+  assert.equal(hits, 2);
+});
+
+test('speculation skips a costly bundle and defers the single versus group decision', async t => {
+  const entry = [sha, [body, 0, 36, 2400], 40, [[30, 4, key]]];
+  const { primeMapBody, sharedModel, seen } = await setup(t, {
+    'Object1.json': JSON.stringify({ 'Object01.glb': entry }),
+  });
+  assert.ok(await primeMapBody(1, 0));
+  assert.equal(await sharedModel(path.replace('tree', 'Object01'), true), undefined);
+  assert.deepEqual(seen, ['Object1.json']);
+});
+
+test('leaving the map before the directory arrives does not dispatch a late body read', async t => {
+  const pending = Promise.withResolvers();
+  const { primeMapBody, seen } = await setup(t, { 'Object1.json': () => pending.promise });
+  let current = true;
+  const warm = primeMapBody(1, 0, () => current);
+  current = false;
+  pending.resolve(new Response(JSON.stringify({ 'Object01.glb': recipe })));
+  await warm;
   assert.deepEqual(seen, ['Object1.json']);
 });

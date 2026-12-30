@@ -14,6 +14,7 @@ from art import publish, read_index
 
 # Keep small textures inline: a separate request can cost more than it saves.
 MIN_TEXTURE = 2048
+SMALL_GATE = 1024  # One extra URL needs to amortize headers and per-model metadata.
 MAX_MODEL = model_codec.MAX_MODEL
 FOLDER = re.compile(r'Object[0-9]+|Monster|NPC')
 MAX_IMAGES = 64
@@ -77,10 +78,10 @@ def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE):
     return result
 
 
-def images(raw):
+def images(raw, minimum=MIN_TEXTURE):
     """Only embedded images are eligible for separate HTTP requests."""
     return [(offset, count, digest(memoryview(raw)[offset:offset+count])[:32])
-            for offset, count in glb_ranges(raw, minimum=MIN_TEXTURE)]
+            for offset, count in glb_ranges(raw, minimum=minimum)]
 
 
 class Recipe(NamedTuple):
@@ -341,18 +342,72 @@ def packed_model(path, raw, previous=None):
         return
     # Preserve the existing texture slots and their exact offsets.
     body = gzip.decompress(previous.data) if previous else raw
-    result = model_codec.encode(body, spans, versioned=True)
+    result = model_codec.encode(body, spans, versioned=True, predictive=True)
     if not result:
         return
-    data, length, positions = result
+    data, length, layout = result
     old = (len(previous.data) + previous.overhead if previous
            else len(gzip.compress(raw, compresslevel=9, mtime=0)))
     key = [digest(data)[:32], length]
-    if positions:
-        key.append('xyz')
+    if layout:
+        key.append('pred' if layout == 'pred' else 'xyz')
     entry = Recipe(digest(raw), key, len(raw), previous.entry.parts if previous else [])
     if len(data) + entry_cost(path, entry) + 128 < old:
         return old, data, entry
+
+
+def image_sets(files):
+    """The exact set of consumers, independent of texture order and padding."""
+    owners = defaultdict(set)
+    for path, regions in files:
+        for _, _, key in regions:
+            if isinstance(key, str):
+                owners[key].add(path)
+    groups = defaultdict(list)
+    for key, paths in owners.items():
+        groups[frozenset(paths)].append(key)
+    return groups
+
+
+def external_groups(sources):
+    """Only split tiny images that share a request or pay off across maps."""
+    sizes = {key: n for files in sources.values() for regions in files.values()
+             for _, n, key in regions}
+    eligible = set()
+    for paths, keys in image_sets(item for files in sources.values() for item in files.items()).items():
+        if len(paths) < 2:
+            continue
+        total = sum(sizes[k] for k in keys)
+        if total >= MIN_TEXTURE or ((len(paths) - 1) * total > SMALL_GATE and
+                                    len({p.parent for p in paths}) > 1):
+            eligible.update(k for k in keys if total <= MAX_BUNDLE or sizes[k] >= MIN_TEXTURE)
+    return eligible
+
+
+def publish_images(dest, selected, chunks):
+    """Recheck owners after pruning. No consumer can fetch another model's image."""
+    groups = image_sets((p, e.parts) for p, e in selected.items())
+    members = {key: sorted(keys) for keys in groups.values() for key in keys}
+    emitted = {}
+    for path, entry in selected.items():
+        raw = checked_model(path, entry.sha)
+        slices = {k: (at, n) for at, n, k in entry.parts if isinstance(k, str)}
+        for key in slices:
+            if key in emitted:
+                continue
+            keys = members[key]
+            if sum(slices[k][1] for k in keys) > MAX_BUNDLE:
+                keys = [key]
+            data = b''.join(raw[at:at+n] for at, n in (slices[k] for k in keys))
+            name = digest(data)[:32]
+            publish(dest / (name + '.img'), data)
+            chunks.add(name + '.img')
+            offset = 0
+            for k in keys:
+                emitted[k] = (name, offset, len(data)) if len(keys) > 1 else (name,)
+                offset += slices[k][1]
+        entry.parts[:] = [(at, n, *emitted[k]) if isinstance(k, str) else (at, n, k)
+                          for at, n, k in entry.parts]
 
 
 def pack_models(client):
@@ -362,7 +417,6 @@ def pack_models(client):
         raise ValueError('Refusing to follow symlinks in the model cache')
     dest.mkdir(parents=True, exist_ok=True)
     # Count across folders without keeping every map's GLBs in memory.
-    uses = Counter()
     sources = {}
     small = defaultdict(list)
     paths = []
@@ -375,17 +429,11 @@ def pack_models(client):
                 continue
             paths.append(path)
             raw = path.read_bytes()
-            regions = images(raw)
+            regions = images(raw, minimum=128)
             if regions:
-                uses.update({key for _, _, key in regions})
                 sources[folder.name][path] = regions
-            elif len(raw) <= MAX_BUNDLE // 2:
-                # A tiny texture cannot pay for its own request, but may
-                # identify several small props that can travel together.
-                views = glb_ranges(raw, minimum=128)
-                if views:
-                    at, n = max(views, key=lambda v: v[1])
-                    small[folder, digest(raw[at:at+n])].append(path)
+
+    eligible = external_groups(sources)
 
     manifests = {}
     # Allocate the cost of each image only among models that actually
@@ -395,8 +443,12 @@ def pack_models(client):
     for folder, files in sources.items():
         manifests[folder + '.json'] = {}
         for path, regions in files.items():
-            shared = [(i, n, key) for i, n, key in regions if uses[key] > 1]
+            shared = [(i, n, key) for i, n, key in regions if key in eligible]
             if not shared:
+                # Retain local bundle candidates when no external request pays.
+                _, n, key = max(regions, key=lambda r: r[1])
+                if n < MIN_TEXTURE and path.stat().st_size <= MAX_BUNDLE // 2:
+                    small[path.parent, key].append(path)
                 continue
             raw = path.read_bytes()
             body = bytearray(raw)
@@ -410,6 +462,7 @@ def pack_models(client):
             entry = Recipe(digest(raw), digest(data)[:32], len(raw), shared)
             candidates[path] = Candidate(old, data, entry, entry_cost(path, entry))
 
+    uses = Counter()
     while candidates:
         uses = Counter(key for c in candidates.values() for _, _, key in c.entry.parts)
         rejected = [path for path, (old, data, entry, overhead) in candidates.items()
@@ -422,6 +475,7 @@ def pack_models(client):
     baseline = sum(c.old for c in candidates.values())
     chunks = set()
     bodies = Counter(c.entry.body for c in candidates.values())
+    selected = {}
     for key, data, entries in groups(candidates, uses):
         # Do not break up bundles or bodies already shared across files.
         if len(entries) == 1 and bodies[key] == 1:
@@ -433,13 +487,11 @@ def pack_models(client):
         name = key + '.bin'
         publish(dest / name, data)
         chunks.add(name)
-        for path, entry in entries.items():
-            raw = checked_model(path, entry.sha)
-            for i, n, image in entry.parts:
-                if isinstance(image, str) and image + '.img' not in chunks:
-                    publish(dest / (image + '.img'), raw[i:i+n])
-                    chunks.add(image + '.img')
-            manifests[path.parent.name + '.json'][path.name] = entry
+        selected.update(entries)
+
+    publish_images(dest, selected, chunks)
+    for path, entry in selected.items():
+        manifests[path.parent.name + '.json'][path.name] = entry
 
     for old, (key, data, entries) in small_bundles(small):
         baseline += old
