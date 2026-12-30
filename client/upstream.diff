@@ -688,6 +688,37 @@ index 1f83ddc..7a3343d 100644
 +  else await answered;
    return sidecarsAvailable();
  }
+diff --git a/src/common/itemIconPack.ts b/src/common/itemIconPack.ts
+index 4392ee5a..0d6df34f 100644
+--- a/src/common/itemIconPack.ts
++++ b/src/common/itemIconPack.ts
+@@ -46,6 +46,11 @@ const VARIANT_BIT: Readonly<Record<Variant, number>> = {
+ };
+
++// Match the download catalog and service worker even below a site prefix.
++const itemRoot = typeof document !== 'undefined' && /^https?:/.test(document.baseURI)
++  ? new URL('./items/', document.baseURI).pathname
++  : '/items/';
++
+ function packUrl(group: number, num: number, tint: number, variant: Variant): string {
+-  return `/items/item_${group}_${num}_${tint}${variant}.png`;
++  return `${itemRoot}item_${group}_${num}_${tint}${variant}.png`;
+ }
+
+@@ -67,5 +72,5 @@ export function hasItemIconFile(
+ export function itemIconPackUrl({ group, num, lvl, isExcellent }: Item): string {
+   const look = itemLevelLook(group, num, lvl);
+-  if (look) return `/items/${look.icon}.png`;
++  if (look) return `${itemRoot}${look.icon}.png`;
+   return packUrl(group, num, itemIconTint(lvl ?? 0), isExcellent ? '_e' : '');
+ }
+@@ -90,5 +95,5 @@ export function itemIconPackChain(item: Item): string[] {
+   }
+
+-  const urls: string[] = look ? [`/items/${look.icon}.png`] : [];
++  const urls: string[] = look ? [`${itemRoot}${look.icon}.png`] : [];
+   for (const [t, v] of candidates) {
+     if (hasItemIconFile(group, num, t, v)) urls.push(packUrl(group, num, t, v));
 diff --git a/src/common/itemMaterial.ts b/src/common/itemMaterial.ts
 index 32215fd9..165178df 100644
 --- a/src/common/itemMaterial.ts

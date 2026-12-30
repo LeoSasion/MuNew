@@ -54,7 +54,36 @@ def overlay(directory):
     return files
 
 
-def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False):
+def checkout_patterns(assets, full_data):
+    patterns = ["/*", "!/public/game-assets/Music/", "!*.mid", "!*.midi"]
+    patterns += [f"!/src/ecs/systems/{name}.ts" for name in REMOVED]
+    patterns.append("!/src/libs/mu/unpackTerrainLight.ts")
+    if not assets:
+        # Keep only the pinned Basis decoder under public for offline KTX2 tests.
+        patterns += ["!/Data*/", "!/public/*", "/public/sw.js", "/public/js/", "!/public/js/*",
+                     "/public/js/basisTranscoder/1/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
+    elif not full_data:
+        # Match tools/copyData.ts at REV, including the inputs of pack_art.
+        # Data-v097d is already runtime-only. Keep all converted game-assets.
+        patterns += ["!/Data/*", "/Data/gate.bmd", "/Data/PBR/",
+                     "/Data/Local/**/*.[Bb][Mm][Dd]", "/Data/Local/**/*.[Tt][Xx][Tt]"]
+        patterns += [f"/Data/{folder}/**/*.[Oo][Zz][JjTt]"
+                     for folder in ("Interface", "Effect", "Logo", "Local")]
+        # world55/56 and some Object folders use lower-case names on disk.
+        patterns += [
+            "/Data/[Ww]orld[0-9]*/mini_map.OZT",
+            "/Data/[Ww]orld[0-9]*/[Mm]inimap.bmd",
+            "/Data/[Ww]orld[0-9]*/leaf0[12].[Oo][Zz][JjTt]",
+            "/Data/[Oo]bject[0-9]*/notice.OZJ",
+            "/Data/[Oo]bject[0-9]*/snotice.OZJ",
+            "/Data/[Oo]bject[0-9]*/snotice02.OZJ",
+            "/Data/Object8/**/wt[0-2][0-9].OZJ", "/Data/Object8/**/wt3[01].OZJ",
+            "/Data/Skill/**/gmmzine.OZJ",
+        ]
+    return patterns
+
+
+def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False):
     WORK.mkdir(parents=True, exist_ok=True)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
@@ -72,17 +101,13 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
     elif git("rev-parse", "HEAD") != REV:
         raise SystemExit(f"Unexpected checkout in {WORK}")
 
-    # Never shrink a previously populated checkout on a source-only run.
+    # Only expand existing checkouts. Pre-profile asset checkouts were full.
     assets = old.get("assets", False) or not source_only
+    had_full = old.get("full_data", old.get("assets", False))
+    full_data = had_full or full_data
     decoder = WORK / "public/js/basisTranscoder/1/basis_transcoder.wasm"
-    if not old or assets != old["assets"] or (not assets and not decoder.is_file()):
-        patterns = ["/*", "!/public/game-assets/Music/", "!*.mid", "!*.midi"]
-        patterns += [f"!/src/ecs/systems/{name}.ts" for name in REMOVED]
-        patterns.append("!/src/libs/mu/unpackTerrainLight.ts")
-        if not assets:
-            # Keep only the pinned Basis decoder under public for offline KTX2 tests.
-            patterns += ["!/Data*/", "!/public/*", "/public/sw.js", "/public/js/", "!/public/js/*",
-                         "/public/js/basisTranscoder/1/", "!*.webp", "!*.jpg", "!*.png", "!*.glb"]
+    if not old or assets != old["assets"] or full_data != had_full or (not assets and not decoder.is_file()):
+        patterns = checkout_patterns(assets, full_data)
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:
             git("checkout", "--quiet", "--detach", REV)
@@ -94,10 +119,10 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
             baked = Path(tmp) / 'localGrass.ts'
             bake_grass(WORK / 'public/game-assets', files[key], baked)
             files[key] = baked
-        install(files, old, assets, shared_models, shared_terrain, shared_gear)
+        install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data)
 
 
-def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False):
+def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -133,15 +158,17 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
                 pack_models(WORK)
         if shared_terrain:
             pack_terrain(WORK)
-    STATE.write_text(json.dumps({"assets": assets, "files": hashes,
+    STATE.write_text(json.dumps({"assets": assets, "full_data": full_data, "files": hashes,
                                  "shared_models": shared_models, "shared_terrain": shared_terrain,
                                  "shared_gear": shared_gear}), encoding="utf-8")
-    print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets})")
+    print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets}, full_data={full_data})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-only", action="store_true", help="skip large client assets")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--source-only", action="store_true", help="skip large client assets")
+    scope.add_argument("--full-data", action="store_true", help="also fetch original S6 conversion inputs")
     parser.add_argument("--shared-models", action="store_true",
                         help="generate the lossless S6 prop, monster and NPC cache")
     parser.add_argument("--shared-terrain", action="store_true",
@@ -150,5 +177,5 @@ if __name__ == "__main__":
                         help="generate the optional lossless S6 armour set cache")
     args = parser.parse_args()
     if args.source_only and (args.shared_models or args.shared_terrain or args.shared_gear):
-        parser.error("asset cache options require a full checkout")
-    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear)
+        parser.error("asset cache options require runtime assets")
+    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear, args.full_data)

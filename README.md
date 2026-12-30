@@ -651,6 +651,51 @@ Node 24 回环 HTTP 测试。执行打补丁后的 `main.tsx`，用替身提供 
 
 实际验收沿用「目标设备复测」的 `tools/render-check.mjs`，对比两套生产预览的 `worldReadyMs`、`startup.byCategory.code` 和 `afterWarm.byCategory.code`。新增的 `buildFiles` 逐条记录 Vite 脚本和样式文件名、相对导航的请求时间、状态及已知的响应体字节数。检查显式 WebGL 下是否意外请求 `bjs-wgsl`、同一文件是否重复传输，以及 WebGPU 首次加载是否出现额外等待。
 
+## 第 112 轮 · 首次准备与全局体积审计
+
+### 首次获取运行资源
+
+默认 `python3 prepare.py` 现在只检出固定上游构建实际使用的 S6 `Data/` 文件。物件、角色和怪物等原始转换输入留在上游，运行时继续使用 `public/game-assets/` 的成品。保留 0.97d 的整份数据、小地图、树叶、招牌、水波帧、语言及界面素材。生成模型和贴图缓存的选项仍可用。
+
+需要自行运行上游模型转换或图集工具时，在仓库根目录执行 `python3 prepare.py --full-data` 即可原地补齐 S6 原件。此选项保留原有音乐排除规则。旧版完整目录、已经补齐的目录和本地编辑都不会因切回默认命令而主动清理。`--source-only` 不与 `--full-data` 同用。
+
+按上游提交 `41147b8` 的 Git 树统计 `public/`、`Data/`、`Data-v097d/` 三处资源，沿用原有排除项。对全部 45,419 条文件路径执行 Git 稀疏检出规则，用同一份路径和大小元数据运行上游 `tools/copyData.ts` 核对，S6 的 2,051 份和 0.97d 的 279 份构建输入全部匹配。另用启用对象过滤的本地 Git 远程验证，默认检出不会拉取被排除的示例原件。
+
+| 资源检出口径 | 第 111 轮 | 第 112 轮默认 | 减少 |
+| --- | ---: | ---: | ---: |
+| 文件数 | 45,374 | 28,024 | 38.24% |
+| 按路径累计字节 | 1,881,246,930 | 1,008,109,456 | 46.41% |
+| 按 Git 文件对象去重后的原始字节 | 1,405,044,307 | 835,471,074 | 40.54% |
+| 其中 S6 Data 按路径累计字节 | 1,066,294,500 | 193,157,026 | 81.89% |
+
+上述数字不含依赖、生成缓存和 Git 自身开销。Git 实际传输还取决于服务器是否支持对象过滤、压缩和已有对象。这个改动减少新开发环境和构建机需要准备的源文件，原先的发布脚本已经排除这些转换输入，不能把减少量计入玩家下载。
+
+### 玩家资源分布
+
+以同一版本的文件大小和 Git 对象标识核对两份数据目录及转换资源，剔除构建清理规则能确认的 47 份同路径副本，按客户端清单脚本分组并用原始文件大小计算。S6 计入中文组，0.97d 没有独立中文组，按必选组计算。两版共用的图标在各自的全选计划中均有计入，两行不能相加。高清包另选一档。
+
+| 版本 | 必选组及可用的中文组 | 再选 World1 | 全选组 |
+| --- | ---: | ---: | ---: |
+| S6 | 154,875,020 | 163,633,375 | 704,624,188 |
+| 0.97d | 30,387,163 | 34,863,369 | 99,429,516 |
+
+表中是预下载所引用的原文件字节，未计 gzip、骨架和界面替代文件、可选共享缓存、索引及 HTTP 开销。S6 全选中，GLB 占 49.08%，Data 占 27.41%，转换后的地图文件占 11.89%，物品图标占 6.70%。压缩后各类占比可能变化。预下载由用户主动选择，首次进入地图只使用其中一部分。
+
+修复了子目录部署时物品图标指向站点根目录的问题。普通、特殊等级、回退及预热路径均与下载清单的 `./items/` 对齐。核对了生成表中 7,912 个图标变体在根目录、嵌套目录和含空格目录中的路径，未将潜在缓存命中计作固定节省。
+
+### 核对实际构建
+
+在生产构建后从仓库根目录执行。第二条命令中的路径替换为「目标设备复测」生成的记录。
+
+```bash
+node tools/audit-assets.mjs --language Chi
+node tools/audit-assets.mjs --dist runtime/client/dist --runs work/render-示例/runs.json
+```
+
+- `dist` 按文件长度统计指定目录，各类别互斥。gzip 副本和目录内的高清包单列，可单独部署的 `dist-packs/` 不计入。
+- `coldBytes` 读取两个版本各自的清单，按默认本地配置估算冷预下载响应体，包括主清单、更新索引和所需的图标明细。使用构建提供的 gzip、S6 界面和骨架替代文件。未启用可选共享模型、装备、地形和高清包。缺失语言或地图组时对应结果为 `null`。
+- `observed` 需要提供浏览器记录。分后端和画质档统计有效轮次的世界就绪耗时。角色就绪时的响应体中位数只采用无待定、失败或未知大小请求的有效样本。缺少测量时保留 `null`。
+
 ## 压缩静态发布目录
 
 构建完成后，可在仓库根目录用 Python 3.10+ 将静态目录打成单个 `.mu` 包。使用同一份 `release.py` 解包后再托管还原的目录。输出包与解包目录都需使用尚不存在的路径，包应放在输入目录外。只打包有权分发的资源。
@@ -701,17 +746,17 @@ bunx vitest run
 
 ## 下载来源和文件位置
 
-[准备脚本](prepare.py) 固定使用客户端提交 [41147b8](https://github.com/Ignies/OpenMu-Client-Babylon/commit/41147b8171fae04825eb6ad59b0b6a973cf928f3)。首次运行通过 Git 稀疏检出下载所需文件，随后应用 `client/upstream.diff` 和 `client/src` 下的改动，并排除三个已经合并的旧 ECS 系统。默认不下载背景音乐目录和 MIDI 文件。请仅使用有权使用的资源。
+[准备脚本](prepare.py) 固定使用客户端提交 [41147b8](https://github.com/Ignies/OpenMu-Client-Babylon/commit/41147b8171fae04825eb6ad59b0b6a973cf928f3)。首次运行通过 Git 稀疏检出下载所需文件，随后应用 `client/upstream.diff` 和 `client/src` 下的改动，并排除三个已经合并的旧 ECS 系统。首次运行默认仅检出 S6 发布需要的 Data 文件。使用 `--full-data` 可补齐原始转换输入。默认不下载背景音乐目录和 MIDI 文件。请仅使用有权使用的资源。
 
 | 本地目录 | 用途 |
 | --- | --- |
 | `client/src/` | MuNew 维护的源码，包括光照、ECS 调度、技能、材质、对象池和测试 |
-| `runtime/client/Data/` | S6 地图、语言表和客户端数据 |
+| `runtime/client/Data/` | S6 小地图、语言表和客户端数据 |
 | `runtime/client/public/game-assets/` | 浏览器使用的模型、贴图和特效 |
 | `runtime/client/public/js/` | 模型和纹理解码器 |
 | `runtime/client/Data-v097d/`、`runtime/client/public/game-assets-v097d/` | 0.97d 的配套数据 |
 
-若页面停留在资源加载阶段，先确认已在仓库根目录执行不带参数的 `python3 prepare.py`，再检查 `runtime/client/Data/World1/EncTerrain1.map` 和 `runtime/client/public/game-assets/Player/Angel.glb` 是否存在。应从 `runtime/client` 启动 Vite。
+若页面停留在资源加载阶段，先确认已在仓库根目录执行不带参数的 `python3 prepare.py`，再检查 `runtime/client/public/game-assets/World1/EncTerrain1.map` 和 `runtime/client/public/game-assets/Player/Angel.glb` 是否存在。应从 `runtime/client` 启动 Vite。
 
 ## 更新和开发
 

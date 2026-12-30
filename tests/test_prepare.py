@@ -70,3 +70,85 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             prepare.install({'src/out.ts': self.source}, self.old, False)
         self.assertFalse((self.root / 'out.ts').exists())
+
+
+class CheckoutTests(unittest.TestCase):
+    """Exercise sparse patterns against real Git trees and a local promisor remote."""
+
+    runtime = [
+        'Data/gate.bmd', 'Data/Interface/UI/Face.ozt', 'Data/Interface/Icon.OZJ',
+        'Data/Local/Eng/event.bmd', 'Data/Local/Chi/Names.txt', 'Data/Local/Banner.OZT',
+        'Data/PBR/sub/texture.ktx2', 'Data/Logo/logo.OZJ', 'Data/Effect/image.ozt',
+        'Data/World1/mini_map.OZT', 'Data/World1/Minimap.bmd', 'Data/world55/leaf01.ozt',
+        'Data/world56/leaf02.ozj', 'Data/object8/snotice02.OZJ', 'Data/Object1/notice.OZJ',
+        'Data/Object7/snotice.OZJ', 'Data/Skill/gmmzine.OZJ', 'Data-v097d/Gate.bmd',
+        'public/game-assets/World1/EncTerrain1.map', 'public/game-assets/Player/Angel.glb',
+        'public/packs/pack.json', 'public/items/item.png',
+    ] + [f'Data/Object8/wt{n:02d}.OZJ' for n in range(32)]
+    raw = ['Data/Player/player.bmd', 'Data/World1/EncTerrain1.map',
+           'Data/Interface/UI/Face.tga', 'Data/Object8/wt32.OZJ', 'Data/Monster/raw.bmd']
+    source = ['public/sw.js', 'public/js/basisTranscoder/1/basis_transcoder.wasm', 'src/main.tsx']
+    excluded = ['public/game-assets/Music/example.ogg', 'public/dev/example.mid']
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        origin = root / 'origin'
+        origin.mkdir()
+        with patch.object(prepare, 'WORK', origin):
+            prepare.git('init', '--quiet')
+            prepare.git('config', 'uploadpack.allowFilter', 'true')
+            for name in self.source + self.runtime + self.raw + self.excluded:
+                path = origin / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            prepare.git('add', '.')
+            prepare.git('-c', 'user.name=test', '-c', 'user.email=test@example.org',
+                        'commit', '-qm', 'fixture')
+            revision = prepare.git('rev-parse', 'HEAD')
+            self.raw_hash = prepare.git('rev-parse', 'HEAD:' + self.raw[0])
+        self.work = root / 'client'
+        self.state = self.work / '.git/munew.json'
+        template = root / 'grass.ts'
+        template.write_text('test')
+        swap = patch.multiple(prepare, WORK=self.work, STATE=self.state,
+                              UPSTREAM=origin.as_uri(), REV=revision,
+                              overlay=lambda _: {'src/libs/mu/localGrass.ts': template},
+                              bake_grass=lambda _, src, out: out.write_bytes(src.read_bytes()),
+                              pack_art=lambda _: None, pack_rig=lambda _: None)
+        swap.start()
+        self.addCleanup(swap.stop)
+
+    def check_paths(self, runtime=False, full=False):
+        for name in self.runtime + self.raw + self.source + self.excluded:
+            present = name in self.source or runtime and name in self.runtime or full and name in self.raw
+            self.assertEqual((self.work / name).is_file(), present, name)
+        self.assertEqual(json.loads(self.state.read_text())['full_data'], full)
+
+    def test_partial_checkout_does_not_fetch_conversion_blobs(self):
+        prepare.prepare(False)
+        self.check_paths(runtime=True)
+        missing = prepare.git('rev-list', '--objects', '--missing=print', 'HEAD').splitlines()
+        self.assertIn('?' + self.raw_hash, missing)
+
+    def test_expand_in_place_without_shrinking_or_overwriting_edits(self):
+        prepare.prepare(True)
+        self.check_paths()
+        prepare.prepare(False)
+        self.check_paths(runtime=True)
+        local = self.work / self.runtime[0]
+        local.write_text('local change')
+        prepare.prepare(False, full_data=True)
+        prepare.prepare(False)
+        prepare.prepare(True)
+        self.check_paths(runtime=True, full=True)
+        self.assertEqual(local.read_text(), 'local change')
+
+    def test_legacy_asset_checkout_remains_full(self):
+        prepare.prepare(False, full_data=True)
+        state = json.loads(self.state.read_text())
+        del state['full_data']
+        self.state.write_text(json.dumps(state))
+        prepare.prepare(False)
+        self.check_paths(runtime=True, full=True)
