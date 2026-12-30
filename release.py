@@ -13,7 +13,10 @@ FORMAT = 'munew-release-1'
 DELTA = 'munew-delta-1'
 RANGE_FORMAT = 'munew-release-2'
 RANGE_DELTA = 'munew-delta-2'
+REPLAY_FORMAT = 'munew-release-3'
+REPLAY_DELTA = 'munew-delta-3'
 SLICES = -2  # [target offset, length, prior model path, source offset]
+REPLAY = -3  # Rebuild the exact shared cache body from prior GLBs.
 MAX_SLICES = 64
 MAX_SOURCES = 262144
 BLOCK = 128 * 1024
@@ -168,6 +171,16 @@ def split_rows(root, rows, blocks):
             row.append(keys)
 
 
+def model_views(root, name, size, sha, *, textures_only):
+    from models import glb_ranges
+
+    raw = (root / name).read_bytes()
+    check(len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
+          f'Model changed during packing: {name}')
+    for at, length in glb_ranges(raw, textures_only=textures_only, minimum=512):
+        yield at, length, hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
+
+
 def share_model_ranges(root, rows):
     """Reference embedded data in earlier GLBs, even gzip-backed originals."""
     # Keep release.py usable alone for both unpacking and ordinary packing.
@@ -176,7 +189,7 @@ def share_model_ranges(root, rows):
     raw_models = any(len(row) == 3 and row[0].lower().endswith('.glb') and row[1] >= 512 for row in rows)
     if not raw_models and not any(len(row) == 3 and row[0].lower().endswith('.img') for row in rows):
         return False
-    from models import glb_ranges, MAX_MODEL
+    from models import MAX_MODEL
 
     # A local range reference costs much less than an HTTP request. Keep
     # small repeated views here without increasing the runtime request count.
@@ -188,12 +201,8 @@ def share_model_ranges(root, rows):
             continue
         spans = []
         if name.lower().endswith('.glb'):
-            raw = (root / name).read_bytes()
-            check(len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
-                  f'Model changed during packing: {name}')
             found = {}
-            for at, length in glb_ranges(raw, textures_only=not raw_models, minimum=512):
-                key = hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
+            for at, length, key in model_views(root, name, size, sha, textures_only=not raw_models):
                 if key not in known:
                     if len(known) + len(found) < MAX_SOURCES:
                         found.setdefault(key, (name, at))
@@ -207,6 +216,32 @@ def share_model_ranges(root, rows):
             row.extend([spans, SLICES])
             changed = True
     return changed
+
+
+def share_base_images(root, files, changed, rows):
+    """Only scan unchanged GLBs if a delta still contains literal model images."""
+    wanted = {r[2]: r for r in rows if len(r) == 3 and r[1] >= 512 and
+              r[0].startswith('munew-models/') and r[0].endswith('.img')}
+    if not wanted or not Path(__file__).with_name('models.py').is_file():
+        return False
+    from models import MAX_MODEL
+
+    matched = False
+    for name, (size, sha) in files.items():
+        if name in changed or not name.endswith('.glb') or not 512 <= size <= MAX_MODEL:
+            continue
+        for at, length, key in model_views(root, name, size, sha, textures_only=True):
+            row = wanted.get(key)
+            if row is None or row[1] != length:
+                continue
+            spans = [[0, length, name, at]]
+            if length > len(json.dumps(spans)) + 128:
+                row.extend([spans, SLICES])
+                matched = True
+                del wanted[key]
+                if not wanted:
+                    return True
+    return matched
 
 
 def copy_ranges(payload, dst, size, spans, restored, target):
@@ -250,6 +285,9 @@ def write_row(root, row, payload):
                 payload.write(memoryview(raw)[pos:at])
                 pos = at + length
             payload.write(memoryview(raw)[pos:])
+        elif row[4] == REPLAY:
+            with (root / name).open('rb') as src:
+                check(stream(src, size) == expected, f'Source changed: {name}')
         return  # Rebuilt from another target file.
     with (root / name).open('rb') as src:
         if len(row) == 3:
@@ -264,7 +302,21 @@ def write_row(root, row, payload):
         check(actual == expected, f'Source changed: {name}')
 
 
-def pack(root, archive, base=None, *, selection=None):
+def replay_api():
+    # Legacy releases can still be unpacked with a standalone release.py.
+    try:
+        import model_replay
+    except ImportError as error:
+        raise ValueError(f'Model replay requires the matching MuNew tools ({error})') from error
+    return model_replay
+
+
+def replay_summary(rows):
+    sizes = [r[1] for r in rows if len(r) == 5 and r[4] == REPLAY]
+    return f'{len(sizes)} model bodies ({sum(sizes)} bytes) to rebuild'
+
+
+def pack(root, archive, base=None, *, selection=None, model_replay=False):
     root, archive = location(root), location(archive)
     check(root.is_dir(), 'Expected a directory')
     check(root.resolve() not in archive.resolve().parents, 'Place archive outside the source tree')
@@ -290,6 +342,11 @@ def pack(root, archive, base=None, *, selection=None):
                     sorted(old.keys() - files.keys()), rows]
     if share_model_ranges(root, rows):
         manifest[0] = RANGE_FORMAT if base is None else RANGE_DELTA
+    # An unchanged GLB in the base is available before any delta rows.
+    if model_replay and base is not None and share_base_images(root, files, changed, rows):
+        manifest[0] = RANGE_DELTA
+    if model_replay and replay_api().apply_replays(root, files, rows):
+        manifest[0] = REPLAY_FORMAT if base is None else REPLAY_DELTA
     index = json.dumps(manifest, separators=(',', ':')).encode()
     check(len(index) <= MAX_INDEX, 'Release index too large')
     handle = archive.open('xb')
@@ -306,7 +363,8 @@ def pack(root, archive, base=None, *, selection=None):
         raise
     total = sum(size for size, _ in files.values())
     reused = len(files) - len(rows) + sum(len(row) == 5 for row in rows)
-    print(f'Packed {len(files)} files ({reused} reused), {total} -> {archive.stat().st_size} bytes')
+    info = ', ' + replay_summary(rows) if model_replay else ''
+    print(f'Packed {len(files)} files ({reused} reused), {total} -> {archive.stat().st_size} bytes{info}')
 
 
 def restore_blocks(payload, dst, size, keys, blocks):
@@ -331,7 +389,8 @@ def restore_blocks(payload, dst, size, keys, blocks):
 
 
 def delta_plan(manifest, base, target):
-    check(len(manifest) == 7 and manifest[0] in (DELTA, RANGE_DELTA), 'Expected a delta archive with --base')
+    check(len(manifest) == 7 and manifest[0] in (DELTA, RANGE_DELTA, REPLAY_DELTA),
+          'Expected a delta archive with --base')
     _, before, after, removed_dirs, added_dirs, removed, rows = manifest
     check(all(isinstance(x, list) for x in (removed_dirs, added_dirs, removed, rows)), 'Invalid delta')
     old, old_dirs, blocks = baseline(base, target)
@@ -353,6 +412,22 @@ def delta_plan(manifest, base, target):
     return dirs, rows, kept, blocks, after
 
 
+def replay_body(row, restored, target):
+    def read(source, expected):
+        check(safe(source) in restored and source.endswith('.glb') and
+              type(expected) is int and expected == restored[source][0], 'Invalid replay source')
+        with (target / source).open('rb') as src:
+            raw = src.read(expected + 1)
+        check(len(raw) == expected and hashlib.sha256(raw).hexdigest() == restored[source][1],
+              'Replay source changed')
+        return raw
+
+    name, size, sha, spec, _ = row
+    data = replay_api().rebuild(name, size, sha, spec, read)
+    check(len(data) == size, 'Wrong replay body size')
+    return data
+
+
 def unpack(archive, target, base=None):
     archive, target = location(archive), location(target)
     check(archive.is_file(), 'Expected a regular archive')
@@ -363,13 +438,15 @@ def unpack(archive, target, base=None):
         manifest = json.loads(bundle.read('index.json'))
         check(isinstance(manifest, list), 'Invalid release index')
         if base is None:
-            check(len(manifest) == 3 and manifest[0] in (FORMAT, RANGE_FORMAT),
+            check(len(manifest) == 3 and manifest[0] in (FORMAT, RANGE_FORMAT, REPLAY_FORMAT),
                   'Expected full release, supply --base for a delta')
             _, dirs, rows = manifest
             check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid release index')
             kept, blocks, after = {}, None, None
         else:
             dirs, rows, kept, blocks, after = delta_plan(manifest, base, target)
+        replay = manifest[0] in (REPLAY_FORMAT, REPLAY_DELTA)
+        ranges = replay or manifest[0] in (RANGE_FORMAT, RANGE_DELTA)
         target.mkdir(mode=0o700)  # An existing destination is never touched.
         try:
             for name in dirs:
@@ -392,8 +469,12 @@ def unpack(archive, target, base=None):
                         elif len(row) == 4:
                             check(blocks is not None, 'Block reference in full release')
                             actual = restore_blocks(payload, dst, size, row[3], blocks)
-                        elif manifest[0] in (RANGE_FORMAT, RANGE_DELTA) and type(row[4]) is int and row[4] == SLICES:
+                        elif ranges and type(row[4]) is int and row[4] == SLICES:
                             actual = copy_ranges(payload, dst, size, row[3], restored, target)
+                        elif replay and type(row[4]) is int and row[4] == REPLAY:
+                            data = replay_body(row, restored, target)
+                            dst.write(data)
+                            actual = hashlib.sha256(data).hexdigest()
                         else:
                             prior, op = row[3:]
                             check(safe(prior) in restored and type(op) is int and op in (-1, 0, 4, 24),
@@ -420,10 +501,16 @@ if __name__ == '__main__':
         command = modes.add_parser(function.__name__)
         command.set_defaults(run=function)
         command.add_argument('--base', metavar='old-dir', help='create or apply a block delta using this tree')
+        if function is pack:
+            command.add_argument('--model-replay', action='store_true',
+                                 help='rebuild verified shared model bodies from the original GLBs on unpack')
         command.add_argument('source', metavar=source)
         command.add_argument('target', metavar=destination)
     args = parser.parse_args()
     try:
-        args.run(args.source, args.target, args.base)
+        if args.run is pack:
+            pack(args.source, args.target, args.base, model_replay=args.model_replay)
+        else:
+            unpack(args.source, args.target, args.base)
     except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error) as error:
         parser.error(str(error))

@@ -274,16 +274,111 @@ def prediction_ranges(raw):
         yield start, stop - start, (-3, origin, *deltas)
 
 
-def encode(raw, spans, *, versioned=False, predictive=False):
-    """The optional third result is False, True (XYZ dictionary) or 'pred'."""
-    if not spans:
-        return
-    versioned = versioned or predictive
+def _groups(raw, spans):
     groups = {}
     for at, size, kind in spans:
         if isinstance(kind, int):
             _, data = groups.setdefault(kind, (len(groups), bytearray()))
             data.extend(raw[at:at+size])
+    return groups
+
+
+def _assemble(raw, parts, groups, tables):
+    """Serialize both trials and replays with the same range and binding order."""
+    bindings, ranges, literals = {}, [], bytearray()
+    pos = 0
+    for at, size, kind in parts:
+        if at < pos:
+            return
+        if isinstance(kind, int):
+            index = groups[kind][0]
+        else:
+            index = -1 - bindings.setdefault(kind, len(bindings))
+        ranges.append((at - pos, size, index))
+        literals.extend(raw[pos:at])
+        pos = at + size
+    if len(bindings) > MAX_BINDINGS:
+        return
+    literals.extend(raw[pos:])
+    meta = compact([[layout for layout, _ in tables], list(bindings), ranges])
+    if len(meta) > MAX_HEADER:
+        return
+    body = bytearray(struct.pack('<I', len(meta)) + meta)
+    for _, data in tables:
+        body.extend(data)
+    body.extend(literals)
+    if len(body) <= MAX_MODEL:
+        return body
+
+
+def _replay_table(data, width, layout):
+    # All loops and allocations derive from the inspected GLB, not the hint.
+    count = len(data) // width
+    if (not isinstance(layout, list) or len(layout) not in (4, 5)
+            or any(type(x) is not int for x in layout) or count > MAX_ROWS
+            or layout[:2] != [width, count]):
+        raise ValueError('Invalid model table layout')
+    unique, unit = layout[2:4]
+    ids = b''
+    if unique:
+        if not 0 < unique < count or unique > 65535:
+            raise ValueError('Invalid model dictionary size')
+        indexed = dictionary(data[i:i+width] for i in range(0, len(data), width))
+        if not indexed or len(indexed[0]) != unique:
+            raise ValueError('Model dictionary mismatch')
+        rows, ids = indexed
+        if len(layout) == 5:
+            if width not in (24, 28, 32, 36) or unit not in (1, 4):
+                raise ValueError('Invalid position layout')
+            positions = dictionary(row[:12] for row in rows)
+            if not positions or len(positions[0]) != layout[4]:
+                raise ValueError('Position dictionary mismatch')
+            coords, refs = positions
+            reorder = planes if unit == 1 else word_planes
+            tail = word_planes(b''.join(row[12:] for row in rows), width - 12)
+            return ids + refs + reorder(b''.join(coords), 12) + tail
+        data = b''.join(rows)
+    elif len(layout) == 5:
+        raise ValueError('Missing position dictionary')
+    if unit == width:
+        return ids + data
+    if unit == 1:
+        return ids + planes(data, width)
+    if unit == 4 and width % 4 == 0:
+        return ids + word_planes(data, width)
+    raise ValueError('Invalid model table unit')
+
+
+def replay(raw, layouts, predictive):
+    """Recreate an encoded body from the masked GLB without compression trials."""
+    if (not isinstance(raw, (bytes, bytearray)) or not isinstance(layouts, list)
+            or type(predictive) is not bool):
+        raise ValueError('Invalid model replay input')
+    spans = inspect(raw)
+    if not spans:
+        raise ValueError('Missing model spans')
+    groups = _groups(raw, spans)
+    if len(layouts) != len(groups):
+        raise ValueError('Invalid model table count')
+    if predictive:
+        extra = list(prediction_ranges(raw))
+        if not extra or len(spans) + len(extra) > MAX_SPANS:
+            raise ValueError('Invalid model prediction ranges')
+        spans = sorted([*spans, *extra], key=lambda row: row[0])
+    tables = [(layout, _replay_table(bytes(data), width, layout))
+              for (width, (_, data)), layout in zip(groups.items(), layouts)]
+    body = _assemble(raw, spans, groups, tables)
+    if body is None:
+        raise ValueError('Invalid model body')
+    return bytes(body)
+
+
+def encode(raw, spans, *, versioned=False, predictive=False):
+    """The optional third result is False, True (XYZ dictionary) or 'pred'."""
+    if not spans:
+        return
+    versioned = versioned or predictive
+    groups = _groups(raw, spans)
     tables = []
     for width, (_, data) in groups.items():
         result = table(bytes(data), width, alternatives=versioned)
@@ -292,30 +387,8 @@ def encode(raw, spans, *, versioned=False, predictive=False):
         tables.append(result if versioned else (result, result))
 
     def pack(choice, parts=spans):
-        bindings, ranges, literals = {}, [], bytearray()
-        pos = 0
-        for at, size, kind in parts:
-            if at < pos:
-                return
-            if isinstance(kind, int):
-                index = groups[kind][0]
-            else:
-                index = -1 - bindings.setdefault(kind, len(bindings))
-            ranges.append((at - pos, size, index))
-            literals.extend(raw[pos:at])
-            pos = at + size
-        if len(bindings) > MAX_BINDINGS:
-            return
-        literals.extend(raw[pos:])
-        layouts = [pair[choice][0] for pair in tables]
-        meta = compact([layouts, list(bindings), ranges])
-        if len(meta) > MAX_HEADER:
-            return
-        body = bytearray(struct.pack('<I', len(meta)) + meta)
-        for pair in tables:
-            body.extend(pair[choice][1])
-        body.extend(literals)
-        if len(body) <= MAX_MODEL:
+        body = _assemble(raw, parts, groups, [pair[choice] for pair in tables])
+        if body is not None:
             if choice or parts is not spans:
                 data = pack_stream(body)
             else:

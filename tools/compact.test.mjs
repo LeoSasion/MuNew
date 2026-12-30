@@ -3,13 +3,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { once } from 'node:events';
-import { attachUpdates } from '../client/tools/downloadCatalog.ts';
+import { attachUpdates, downloadCatalog } from '../client/tools/downloadCatalog.ts';
 
 const compact = fileURLToPath(new URL('../compact.py', import.meta.url));
 const check = fileURLToPath(new URL('./check-downloads.mjs', import.meta.url));
@@ -28,6 +28,15 @@ function build(root, raw) {
   return gz;
 }
 
+async function preview(t, output) {
+  const server = spawn('python3', ['-B', compact, 'serve', output, '--port', '0']);
+  t.after(() => server.kill());
+  const [line] = await once(server.stdout, 'data', { signal: AbortSignal.timeout(10000) });
+  const address = line.toString().trim().split(' ').at(-1);
+  assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+  return address;
+}
+
 test('compact preview serves gzip and original URLs and updates only changed blocks',
   { timeout: 30000 }, async t => {
     const work = mkdtempSync('./compact-test-');
@@ -40,11 +49,7 @@ test('compact preview serves gzip and original URLs and updates only changed blo
     const script = 'console.log("startup");\n'.repeat(300);
     writeFileSync(join(dist, 'boot.js'), script);
     execFileSync('python3', ['-B', compact, 'pack', dist, output]);
-    const server = spawn('python3', ['-B', compact, 'serve', output, '--port', '0']);
-    t.after(() => server.kill());
-    const [line] = await once(server.stdout, 'data', { signal: AbortSignal.timeout(10000) });
-    const address = line.toString().trim().split(' ').at(-1);
-    assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+    const address = await preview(t, output);
     const url = new URL('boot.js', address);
     const encoded = await fetch(url, { headers: { 'Accept-Encoding': 'gzip' } });
     assert.equal(encoded.headers.get('content-encoding'), 'gzip');
@@ -71,5 +76,41 @@ test('compact preview serves gzip and original URLs and updates only changed blo
     const measured = execFileSync(process.execPath, [check, 'Eng', '--origin', address,
       '--dist', dist, '--from', old], { encoding: 'utf8', timeout: 12000 });
     assert.match(measured, /ranges: 1,/);
+    assert.doesNotMatch(measured, /repeatPayloadRequests: [1-9]/);
+  });
+
+test('the real pre-downloader can warm and restore a model served without a physical cache body',
+  { timeout: 30000 }, async t => {
+    const work = mkdtempSync('./compact-test-');
+    t.after(() => rmSync(work, { recursive: true, force: true }));
+    const dist = join(work, 'public'), output = join(work, 'compact');
+    const path = './game-assets/Item/Shop/';
+    const name = 'example.glb';
+    const make = [
+      'from tests.test_model_codec import model',
+      'import models, sys, pathlib',
+      'target = pathlib.Path(sys.argv[1])',
+      'target.parent.mkdir(parents=True)',
+      'target.write_bytes(model(3, positions=True, predictions=True))',
+      'models.pack_models(sys.argv[2], core=True, scene=False)',
+    ].join('\n');
+    const input = join(dist, path, name);
+    execFileSync('python3', ['-B', '-c', make, input, work]);
+    const raw = readFileSync(input), packed = gzipSync(raw, { level: 9 });
+    writeFileSync(input + '.gz', packed);
+    const group = { kind: 'core', id: 'core', dirs: [[path, [[name, raw.length, packed.length]]]] };
+    const out = join(dist, 'assets-index.json');
+    attachUpdates(dist, out, group);
+    const catalog = downloadCatalog(dist);
+    const modelList = catalog.modelList(out, [group]);
+    assert.ok(modelList);
+    writeFileSync(out, JSON.stringify({ sidecars: true, variants: catalog.variants, groups: [group], modelList }));
+    execFileSync('python3', ['-B', compact, 'pack', dist, output, '--model-replay']);
+    const [part] = readdirSync(join(dist, 'munew-models')).filter(n => n.endsWith('.bin'));
+    assert.ok(part && !existsSync(join(output, 'files/munew-models', part)));
+    const address = await preview(t, output);
+    const measured = execFileSync(process.execPath,
+      [check, 'Eng', '--core-models', '--origin', address, '--dist', dist], { encoding: 'utf8', timeout: 15000 });
+    assert.match(measured, /restored: 1, originals: 0/);
     assert.doesNotMatch(measured, /repeatPayloadRequests: [1-9]/);
   });

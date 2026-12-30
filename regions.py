@@ -142,12 +142,12 @@ def checksum(path, size):
         return release.stream(src, size)
 
 
-def pack(source, output, *, split_shared=False):
+def pack(source, output, *, split_shared=False, model_replay=False):
     with destination(source, output) as (root, target):
         entries, shared = [], {}
         for key, members, folders in partition(root, shared=shared if split_shared else None):
             path = target / (key + '.mu')
-            release.pack(root, path, selection=(members, folders))
+            release.pack(root, path, selection=(members, folders), model_replay=model_replay)
             size = path.stat().st_size
             entries.append({'id': key, 'bytes': size, 'sha256': checksum(path, size),
                             'unpacked': sum(n for n, _ in members.values())})
@@ -236,6 +236,7 @@ if __name__ == '__main__':
     build.add_argument('dist')
     build.add_argument('new_dir')
     build.add_argument('--split-shared', action='store_true', help='Separate caches by the worlds using them')
+    build.add_argument('--model-replay', action='store_true', help='reuse GLBs within each independent archive')
     listing = modes.add_parser('list', help='List the files needed to unpack selected worlds')
     listing.add_argument('packages')
     restore = modes.add_parser('unpack')
@@ -247,7 +248,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         if args.mode == 'pack':
-            pack(args.dist, args.new_dir, split_shared=args.split_shared)
+            pack(args.dist, args.new_dir, split_shared=args.split_shared, model_replay=args.model_replay)
         elif args.mode == 'list':
             files = selection(location(args.packages), args.worlds, core_only=args.core_only)
             print('regions.json')

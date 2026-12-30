@@ -2,7 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import gzip
 import io
 import json
@@ -10,11 +10,14 @@ from pathlib import Path
 import shutil
 import zlib
 
-from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, SLICES, check, inventory, location, recipes,
-                     safe, share_model_ranges, stream)
+from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, inventory, location, recipes,
+                     replay_api, replay_summary, safe, share_model_ranges, stream)
 
 FORMAT = 'munew-compact-1'
 ATLAS_FORMAT = 'munew-compact-2'
+REPLAY_FORMAT = 'munew-compact-3'
+# Rebuild once at startup, never recompress in the HTTP request path.
+MAX_REPLAY_CACHE = 32 * 1024 * 1024
 INDEX = 'catalog.json.gz'
 # Avoid inflating a large GLB to reach a tiny embedded image on a cold read.
 MAX_IMAGE_END = 512 * 1024
@@ -43,8 +46,11 @@ class Asset:
     offset: int = 0
     section: bool = False
     pieces: tuple = ()
+    memory: bytes | None = field(default=None, repr=False)
 
     def open(self):
+        if self.memory is not None:
+            return io.BytesIO(self.memory)
         path = location(self.path)
         src = gzip.open(path, 'rb') if self.compressed else path.open('rb')
         if self.pieces:
@@ -90,7 +96,7 @@ def alias(row, assets, atlases=False):
             check(safe(model) in assets and model.lower().endswith('.glb') and
                   model == prior[0][2], 'Invalid image source')
             source = assets[model]
-            check(not source.section and all(type(v) is int for v in (at, length, start)) and
+            check(source.memory is None and not source.section and all(type(v) is int for v in (at, length, start)) and
                   at == cursor and length > 0 and 0 <= start <= source.size - length,
                   'Invalid image bounds')
             pieces.append((source.offset + start, length, at))
@@ -112,6 +118,7 @@ def alias(row, assets, atlases=False):
     if op == 0:
         check((source.size, source.sha) == (size, sha), 'Invalid duplicate')
         return source
+    check(source.memory is None, 'Invalid derived source')
     if op == -1:
         if not source.compressed and not source.offset and not source.section:
             return Asset(source.path, size, sha, True)
@@ -166,7 +173,7 @@ def atlas_hints(root, files):
     return result
 
 
-def pack(source, target):
+def pack(source, target, *, model_replay=False):
     with destination(source, target) as (root, out):
         files, dirs = inventory(root)
         store = out / 'files'
@@ -176,11 +183,17 @@ def pack(source, target):
             share_model_ranges(root, rows)
         hints = atlas_hints(root, files) if any(len(r) == 3 and r[0].endswith('.img') for r in rows) else {}
         version = FORMAT
+        if model_replay and replay_api().apply_replays(root, files, rows, budget=MAX_REPLAY_CACHE):
+            version = REPLAY_FORMAT
         assets = {}
         physical = stored = total = 0
         for row in rows:
             name, size, sha = row[:3]
             total += size
+            if len(row) == 5 and row[4] == REPLAY:
+                # apply_replays verified the exact bytes. These are the last
+                # rows, and no other alias uses them as its source.
+                continue
             item = alias(row, assets) if len(row) == 5 else None
             if item is None and name in hints:
                 parts = hints[name]
@@ -190,7 +203,8 @@ def pack(source, target):
                         if item:
                             item.verify()
                             row[3:] = [parts, SLICES]
-                            version = ATLAS_FORMAT
+                            if version == FORMAT:
+                                version = ATLAS_FORMAT
                     except ValueError:
                         item = None  # Stale model catalog. Store the actual file.
             if item is None:
@@ -208,8 +222,9 @@ def pack(source, target):
         index = gzip.compress(raw, compresslevel=9, mtime=0)
         with (out / INDEX).open('xb') as dst:
             dst.write(index)
+        info = ', ' + replay_summary(rows) + ' in RAM' if model_replay else ''
         print(f'Compact: {len(rows)} URLs, {physical} stored assets, '
-              f'{total} -> {stored + len(index)} bytes including catalog')
+              f'{total} -> {stored + len(index)} bytes including catalog{info}')
 
 
 def load(source):
@@ -222,7 +237,8 @@ def load(source):
         raw = src.read(MAX_INDEX + 1)
     check(len(raw) <= MAX_INDEX, 'Compact catalog too large')
     doc = json.loads(raw)
-    check(isinstance(doc, list) and len(doc) == 3 and doc[0] in (FORMAT, ATLAS_FORMAT), 'Invalid compact format')
+    check(isinstance(doc, list) and len(doc) == 3 and doc[0] in (FORMAT, ATLAS_FORMAT, REPLAY_FORMAT),
+          'Invalid compact format')
     _, dirs, rows = doc
     check(isinstance(dirs, list) and isinstance(rows, list), 'Invalid compact catalog')
     folders = {''}
@@ -233,6 +249,14 @@ def load(source):
     assets = {}
     total = 0
     physical, _ = inventory(store)
+    remaining = MAX_REPLAY_CACHE
+
+    def read_model(name, size):
+        model = assets.get(name)
+        check(model is not None and model.size == size and model.memory is None, 'Invalid model source')
+        with model.open() as src:
+            return src.read(size + 1)
+
     for row in rows:
         check(isinstance(row, list) and len(row) in (3, 5), 'Invalid compact entry')
         name, size, sha = row[:3]
@@ -243,8 +267,13 @@ def load(source):
         if len(row) == 3:
             check(physical.pop(name, None) == (size, sha), f'Missing or damaged asset: {name}')
             item = Asset(store / name, size, sha)
+        elif doc[0] == REPLAY_FORMAT and type(row[4]) is int and row[4] == REPLAY:
+            check(size <= remaining, 'Model cache over budget')
+            data = replay_api().rebuild(name, size, sha, row[3], read_model)
+            item = Asset(store / name, size, sha, memory=data)
+            remaining -= size
         else:
-            item = alias(row, assets, atlases=doc[0] == ATLAS_FORMAT)
+            item = alias(row, assets, atlases=doc[0] in (ATLAS_FORMAT, REPLAY_FORMAT))
             check(item is not None, 'Unsupported compact reference')
             if row[4] != 0:
                 item.verify()
@@ -274,6 +303,9 @@ if __name__ == '__main__':
             cmd.add_argument('target')
         elif name == 'serve':
             cmd.add_argument('--port', type=int, default=4173)
+        if name == 'pack':
+            cmd.add_argument('--model-replay', action='store_true',
+                             help='rebuild verified model bodies in memory on startup (up to 32 MiB)')
     args = parser.parse_args()
     try:
         if args.mode == 'serve':
@@ -281,7 +313,9 @@ if __name__ == '__main__':
             serve(load(args.source)[1], args.port)
         elif args.mode == 'verify':
             print(f'Verified {len(load(args.source)[1])} URLs')
+        elif args.mode == 'pack':
+            pack(args.source, args.target, model_replay=args.model_replay)
         else:
-            (pack if args.mode == 'pack' else unpack)(args.source, args.target)
+            unpack(args.source, args.target)
     except (ValueError, OSError, EOFError, zlib.error) as error:
         parser.error(str(error))
