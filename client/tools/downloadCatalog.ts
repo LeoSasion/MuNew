@@ -1,12 +1,36 @@
 // Build-time only. Attach verified local alternatives to the original row.
 // A missing, stale or unsupported optional cache leaves that row alone.
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { bodySize, imageSize, restoreModel, valid } from '../src/common/modelRecipe.ts';
 import { dirname, join } from 'node:path';
 import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
+
+// Only the final production index knows which worlds have all four gzip
+// inputs. Put that small hint in the entry page, avoiding a manifest fetch.
+export function markTerrainGzip(root: string, groups: AssetGroup[]) {
+  const path = join(root, 'index.html');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+  const worlds: number[] = [];
+  for (const group of groups) {
+    const n = group.world;
+    if (group.kind !== 'map' || !n || !Number.isSafeInteger(n) || n < 1 || n > 9999) continue;
+    const rows = group.dirs.find(([dir]) => dir === './game-assets/World' + n + '/')?.[1];
+    const base = 'EncTerrain' + n;
+    if (rows && [base + '.att', base + '.map', base + '.obj', 'TerrainHeight.OZB']
+      .every(file => rows.some(([name, , gz]) => name === file && gz))) worlds.push(n);
+  }
+  const old = readFileSync(path, 'utf8');
+  const cleaned = old.replace(/<meta name="munew-terrain-gzip" content="[0-9 ]*">/g, '');
+  const tag = '<meta name="munew-terrain-gzip" content="' + worlds.join(' ') + '">';
+  const html = worlds.length ? cleaned.replace('</head>', tag + '</head>') : cleaned;
+  if (html !== old) {
+    writeFileSync(path + '.munew-tmp', html, { flag: 'wx' });
+    renameSync(path + '.munew-tmp', path);
+  }
+}
 
 export const languages = new Map(Object.entries({
   Bul: 'Български', Chi: '中文', Fre: 'Français', Ger: 'Deutsch', Ita: 'Italiano',

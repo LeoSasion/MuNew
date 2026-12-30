@@ -7,7 +7,7 @@ import {
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { detachIcons, downloadCatalog, languages } from '../client/tools/downloadCatalog.ts';
+import { detachIcons, downloadCatalog, languages, markTerrainGzip } from '../client/tools/downloadCatalog.ts';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
 import { expandIcons, warmDownloads } from '../client/src/common/warmDownloads.ts';
 
@@ -70,6 +70,29 @@ test('trim refuses a redirected world', t => {
   symlinkSync('../outside', file('game-assets/World1'), 'dir');
   assert.throws(() => run());
   assert.ok(existsSync(file('outside/a.tga')));
+});
+
+test('tag only complete S6 terrain sets and clear stale hints on rebuild', t => {
+  const { dist, write, file } = fixture(t);
+  const html = '<head><title>游戏</title></head><body>entry</body>';
+  write('index.html', html);
+  const build = world => ({
+    kind: 'map', world, dirs: [[`./game-assets/World${world}/`, [
+      [`EncTerrain${world}.map`, 300, 80], [`EncTerrain${world}.att`, 200, 90],
+      [`EncTerrain${world}.obj`, 100, 55], ['TerrainHeight.OZB', 150, 70],
+    ]]],
+  });
+  const groups = [1, 2, 3, 4, 5].map(build);
+  groups[1].dirs[0][1][0][2] = 0;
+  groups[2].dirs[0][1].pop();
+  groups[3].dirs[0][0] = './game-assets-v097d/World4/';
+  for (let i = 0; i < 2; i++) {
+    markTerrainGzip(dist, groups);
+    assert.equal(readFileSync(file('index.html'), 'utf8'),
+      html.replace('</head>', '<meta name="munew-terrain-gzip" content="1 5"></head>'));
+  }
+  markTerrainGzip(dist, []);
+  assert.equal(readFileSync(file('index.html'), 'utf8'), html);
 });
 
 test('separates HD packs only by request and refuses to overwrite a different export', t => {

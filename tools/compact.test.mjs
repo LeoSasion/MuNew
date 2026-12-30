@@ -37,12 +37,31 @@ test('compact preview serves gzip and original URLs and updates only changed blo
     build(old, raw);
     raw[raw.length - 42] ^= 1;
     const gz = build(dist, raw);
+    const script = 'console.log("startup");\n'.repeat(300);
+    writeFileSync(join(dist, 'boot.js'), script);
     execFileSync('python3', ['-B', compact, 'pack', dist, output]);
     const server = spawn('python3', ['-B', compact, 'serve', output, '--port', '0']);
     t.after(() => server.kill());
     const [line] = await once(server.stdout, 'data', { signal: AbortSignal.timeout(10000) });
     const address = line.toString().trim().split(' ').at(-1);
     assert.match(address, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+    const url = new URL('boot.js', address);
+    const encoded = await fetch(url, { headers: { 'Accept-Encoding': 'gzip' } });
+    assert.equal(encoded.headers.get('content-encoding'), 'gzip');
+    assert.equal(encoded.headers.get('vary'), 'Accept-Encoding');
+    assert.ok(Number(encoded.headers.get('content-length')) < script.length * 0.9);
+    assert.equal(await encoded.text(), script);
+    const plain = await fetch(url, { headers: {
+      'Accept-Encoding': 'gzip;q=0', 'If-None-Match': encoded.headers.get('etag'),
+    } });
+    assert.equal(plain.status, 200);
+    assert.equal(plain.headers.get('content-encoding'), null);
+    assert.notEqual(plain.headers.get('etag'), encoded.headers.get('etag'));
+    assert.equal(await plain.text(), script);
+    const range = await fetch(url, { headers: { 'Accept-Encoding': 'gzip', Range: 'bytes=2-14' } });
+    assert.equal(range.status, 206);
+    assert.equal(range.headers.get('content-encoding'), null);
+    assert.equal(await range.text(), script.slice(2, 15));
     for (const [name, expected] of [[file, raw], [file + '.gz', gz]]) {
       const response = await fetch(new URL(dir + name, address));
       assert.equal(response.status, 200);

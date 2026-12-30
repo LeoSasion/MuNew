@@ -83,6 +83,28 @@ it('observes a ground failure while grass is still loading and frees late resour
   for (const t of [array, frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
 });
 
+it('starts geometry without the last tile and cleans up if that download fails', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  let rejectTile!: (error: Error) => void;
+  const last = new Promise<Uint8Array>((_, reject) => { rejectTile = reject; });
+  io.consume.mockImplementation((file: string) =>
+    file === 'b' ? last : Promise.resolve(new Uint8Array(32)));
+  const task = prepareTerrain(scene, 0);
+  await vi.waitFor(() => expect(io.ground).toHaveBeenCalledOnce());
+  expect(io.array).not.toHaveBeenCalled();
+  rejectTile(Error('lost tile'));
+  await expect(task).rejects.toThrow('lost tile');
+  for (const t of [frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
+it('disposes early tile and grass resources when the light map is malformed', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  io.consume.mockImplementation(async (file: string) => new Uint8Array(file === 'light' ? 8 : 32));
+  await expect(prepareTerrain(scene, 0)).rejects.toThrow('too small');
+  expect(io.ground).not.toHaveBeenCalled();
+  for (const t of [array, frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
+});
+
 it('releases water if grass fails', async () => {
   const { prepareTerrain } = await import('./getTerrainData');
   io.grass.mockRejectedValue(new Error('grass'));

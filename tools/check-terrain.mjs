@@ -10,6 +10,8 @@ import { gzipSync } from 'node:zlib';
 const runtime = new URL('../runtime/client/', import.meta.url);
 const root = fileURLToPath(new URL('public/', runtime));
 const selected = process.argv.slice(2);
+const grassOnly = selected[0] === '--grass';
+if (grassOnly) selected.shift();
 const layers = selected[0] === '--layers';
 if (layers) selected.shift();
 const usage = layers ? await (await import('./terrain-layers.mjs')).terrainUsage(fileURLToPath(runtime), true) : {};
@@ -20,7 +22,7 @@ assert.ok(maps.length && maps.every(name => /^World[0-9]+$/.test(name)), 'Expect
 
 let requests = 0, after = 0, baseline = 0, originals = 0, restored = 0, cards = 0;
 const read = file => readFileSync(join(root, 'game-assets', file));
-globalThis.location = { search: '?sharedTerrain=1' };
+globalThis.location = { search: grassOnly ? '' : '?sharedTerrain=1' };
 globalThis.fetch = async url => {
   assert.match(url, /^\.\/munew-terrain\/(?:World[0-9]+\.json|[a-f0-9]{32}\.bin)$/);
   const data = readFileSync(join(root, url));
@@ -49,8 +51,29 @@ registerHooks({ resolve(name, context, next) {
   return Object.hasOwn(modules, name) ? { url: modules[name], shortCircuit: true } : next(name, context);
 } });
 const { readTerrainInputs } = await import('../client/src/libs/mu/terrainLayers.ts');
-const { sharedTerrainImage, getGrassRamp, terrainPlan } = await import('../client/src/libs/mu/sharedTerrain.ts');
+const { sharedTerrainImage, getGrassRamp, terrainPlan } = await import(grassOnly
+  ? new URL('src/libs/mu/sharedTerrain.ts', runtime)
+  : '../client/src/libs/mu/sharedTerrain.ts');
 const { loadGrassCards } = await import(new URL('src/libs/mu/terrainGrassCards.ts', runtime));
+
+if (grassOnly) {
+  let fallback = 0;
+  for (const world of maps) {
+    const n = Number(world.slice(5)), before = baseline;
+    const original = await loadGrassCards({}, n);
+    const ramp = await getGrassRamp(n);
+    if (!ramp) {
+      fallback++;
+      after += baseline - before;
+    } else {
+      assert.ok(Buffer.from(ramp).equals(original.ramp?.bytes ?? Buffer.alloc(0)), 'Grass mismatch: ' + world);
+    }
+  }
+  const module = readFileSync(new URL('src/libs/mu/localGrass.ts', runtime));
+  console.log({ worlds: maps.length, cards, checked: maps.length - fallback, fallback, originalGzip: baseline,
+    fallbackGzip: after, moduleSource: module.length, moduleSourceGzip: gzipSync(module, { level: 6 }).length });
+  process.exit(0);
+}
 
 for (const world of maps) {
   const index = JSON.parse(readFileSync(join(root, 'munew-terrain', world + '.json')));

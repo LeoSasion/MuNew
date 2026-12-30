@@ -1,6 +1,8 @@
 """Precompute the exact grass texture consumed by terrainGrassCards.ts."""
 import base64
+import json
 from pathlib import Path
+import re
 import stat
 import struct
 from typing import Optional
@@ -75,3 +77,39 @@ def grass_ramp(folder: Path) -> Optional[str]:
     except OSError:
         return None
     return base64.b64encode(data).decode('ascii') if any(data) else ''
+
+
+def grass_table(root: Path):
+    """Bake only the RGB columns that exist. An omitted world must probe its original cards."""
+    table = {}
+    if any(p.is_symlink() for p in (root, *root.parents)):
+        return table
+    for folder in sorted(root.glob('World*')):
+        if not re.fullmatch(r'World[1-9][0-9]{0,3}', folder.name):
+            continue
+        ramp = grass_ramp(folder)
+        if ramp is None:
+            continue
+        data = base64.b64decode(ramp)
+        columns = []
+        if data:
+            for slot in range(SLOTS):
+                # Each occupied slot always has alpha 255, including black rows.
+                start = slot * 4
+                rgb = b''.join(data[i:i+3] for i in range(start, len(data), SLOTS * 4))
+                columns.append(base64.b64encode(rgb).decode('ascii') if data[start + 3] else '')
+        table[folder.name[5:]] = columns
+    return table
+
+
+def bake_grass(root, template, output):
+    """Generate a local module in the preparation staging directory, never in the source repo."""
+    marker = '/* local grass */ {}'
+    source = template.read_text(encoding='utf8')
+    if source.count(marker) != 1:
+        raise ValueError('Missing local grass table marker')
+    table = json.dumps(grass_table(root), separators=(',', ':'))
+    # Bound unconditional startup cost even in heavily customised data trees.
+    if len(table) > 16 * 1024:
+        table = '{}'
+    output.write_text(source.replace(marker, table), encoding='utf8')

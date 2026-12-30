@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const hex = data => createHash('sha256').update(data).digest('hex');
@@ -20,6 +24,44 @@ registerHooks({ resolve(name, context, next) {
     ? { url: 'data:text/javascript,export const gameVersion=globalThis.terrainVersion', shortCircuit: true }
     : next(name, context);
 } });
+
+test('local grass columns round-trip across preparation and runtime, with a safe fallback', async t => {
+  const root = mkdtempSync(resolve('grass-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const n of [1, 2, 3]) mkdirSync(join(root, 'World' + n));
+  const raw = Buffer.alloc(22 + 8);
+  raw[6] = 2;
+  raw.writeUInt16LE(1, 16);
+  raw.writeUInt16LE(2, 18);
+  raw.set([32, 32, 3, 2, 1, 255, 7, 6, 5, 255], 20);
+  writeFileSync(join(root, 'World1/TileGrass02.OZT'), raw);
+  writeFileSync(join(root, 'World3/TileGrass01.OZT'), raw.subarray(0, 24));
+  execFileSync('python3', ['-B', '-c', `
+from pathlib import Path
+from grass import bake_grass
+import sys
+root = Path(sys.argv[1])
+bake_grass(root, Path('client/src/libs/mu/localGrass.ts'), root / 'generated.ts')
+`, root], { cwd: new URL('../', import.meta.url) });
+  const hooks = registerHooks({ resolve(name, context, next) {
+    return name === './localGrass.ts'
+      ? { url: pathToFileURL(join(root, 'generated.ts')).href, shortCircuit: true }
+      : next(name, context);
+  } });
+  t.after(() => hooks.deregister());
+  const { getGrassRamp, calls } = await setup(t, '');
+  const expected = Buffer.alloc(768);
+  for (let i = 0; i < 64; i++) expected.set(i < 32 ? [5, 6, 7, 255] : [1, 2, 3, 255], 12 * i + 4);
+  assert.ok(expected.equals(await getGrassRamp(1)));
+  assert.equal((await getGrassRamp(2)).length, 0);
+  for (const world of [3, 4, -1]) assert.equal(await getGrassRamp(world), undefined);
+  version.id = 'v097d';
+  assert.equal(await getGrassRamp(1), undefined);
+  version.id = 'season6';
+  version.data.assets = 'https://example.org/';
+  assert.equal(await getGrassRamp(1), undefined);
+  assert.deepEqual(calls, []);
+});
 
 async function setup(t, search = '?sharedTerrain=1') {
   const index = {

@@ -1,3 +1,52 @@
+// Serialized verbatim by Playwright. Observe the first rendered offline world
+// frame independently of the historical hero poll. This does not send input
+// or measure the compositor's presentation time.
+export function watchWorldReady() {
+  if (window !== window.top) return;
+  let scene, observer, frame, worldReadyMs = null;
+  function blocker() {
+    const { __store: store, __world: world } = window;
+    if (!scene || scene !== window.__scene || scene.isDisposed || !scene.activeCamera) return 'scene';
+    // UIState.World is 5 in the pinned client. Index 0 is a valid world.
+    if (!store?.isOffline || store.uiState !== 5) return 'world-page';
+    if (!world?.terrain || world.scene !== scene || !Number.isInteger(world.mapIndex)) return 'terrain';
+    const hero = world.playerEntity;
+    if (hero?.worldIndex !== world.mapIndex) return 'player-map';
+    const model = hero.modelObject;
+    if (model?.LoadFailed) return 'model-failed';
+    if (!model?.Ready) return 'model';
+    if (model.PartsPending !== 0 || hero.charAppearance?.changed !== false) return 'appearance';
+    if (store.sceneLoading || store.spritesLoading || store.isLoading ||
+        document.querySelector('.loading-screen')) return 'loading-screen';
+    const canvas = scene.getEngine().getRenderingCanvas();
+    if (document.hidden || !canvas?.isConnected || !canvas.clientWidth || !canvas.clientHeight ||
+        canvas.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return 'hidden';
+    return null;
+  }
+  function stop() {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    if (observer) scene.onAfterRenderObservable.remove(observer);
+    frame = observer = undefined;
+  }
+  function attach() {
+    scene = window.__scene;
+    if (!scene?.onAfterRenderObservable) {
+      frame = requestAnimationFrame(attach);
+      return;
+    }
+    observer = scene.onAfterRenderObservable.add(() => {
+      if (worldReadyMs !== null || blocker()) return;
+      worldReadyMs = performance.now();
+      stop();
+    });
+  }
+  window.__muReadWorldReady = () => {
+    stop();
+    return { worldReadyMs, worldReadyBlocker: worldReadyMs === null ? blocker() ?? 'no-render' : null };
+  };
+  attach();
+}
+
 // Paths identify MU assets even for fetch() requests with no image/model type.
 function category(request) {
   const path = new URL(request.url()).pathname.toLowerCase().replace(/\.(gz|br)$/, '');

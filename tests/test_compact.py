@@ -186,6 +186,72 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(self.request(self.model)[1]['Content-Type'], 'model/gltf-binary')
         self.assertEqual(self.request(self.model + '.gz')[1]['Content-Type'], 'application/gzip')
 
+    def test_code_negotiates_once_with_distinct_cache_validators(self):
+        raw = b'const app = "munew";\n' * 300
+        (self.root / 'index.html').write_bytes(raw)
+        self.build()
+        opts = {'HTTP_ACCEPT_ENCODING': 'br, GZip; q=0.8'}
+        with patch.object(gzip, 'compress', side_effect=AssertionError('compressed at request time')):
+            status, headers, body = self.request('offline', **opts)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Vary'], 'Accept-Encoding')
+            self.assertEqual(headers['Content-Encoding'], 'gzip')
+            self.assertEqual(int(headers['Content-Length']), len(body))
+            self.assertEqual(gzip.decompress(body), raw)
+            self.assertEqual(self.request('online', 'HEAD', **opts), (200, headers, b''))
+            etag = headers['ETag']
+            self.assertEqual(etag, f'"{hashlib.sha256(body).hexdigest()}"')
+            code, meta, data = self.request('', HTTP_IF_NONE_MATCH=etag, **opts)
+            self.assertEqual((code, data), (304, b''))
+            for field in ('Content-Encoding', 'ETag', 'Vary', 'Content-Length'):
+                self.assertEqual(meta[field], headers[field])
+            code, plain, data = self.request('index.html', HTTP_IF_NONE_MATCH=etag)
+            self.assertEqual((code, data), (200, raw))
+            self.assertNotEqual(plain['ETag'], etag)
+            self.assertEqual(plain['Vary'], 'Accept-Encoding')
+            self.assertEqual(self.request('', HTTP_IF_NONE_MATCH=plain['ETag'], **opts)[0], 200)
+
+        for value in ('', 'br', 'gzip;q=0', '*;q=0.7, gzip;Q=0.000', 'gzip;q=bad',
+                      'gzip;q=0.2,identity;q=0.8'):
+            self.assertEqual(self.request('', HTTP_ACCEPT_ENCODING=value), (200, plain, raw))
+        for value in ('gzip', '*', 'br, *;q=0.4', 'gzip;q=1.000, *;q=0'):
+            self.assertEqual(self.request('', HTTP_ACCEPT_ENCODING=value), (200, headers, body))
+        self.assertEqual(self.request('', HTTP_ACCEPT_ENCODING='identity;q=0,gzip;q=0')[0], 406)
+        code, meta, data = self.request('', HTTP_RANGE='bytes=50-99', **opts)
+        self.assertEqual((code, data), (206, raw[50:100]))
+        self.assertNotIn('Content-Encoding', meta)
+        self.assertEqual(meta['ETag'], plain['ETag'])
+        self.assertEqual(meta['Content-Range'], f'bytes 50-99/{len(raw)}')
+        self.assertEqual(self.request('', HTTP_RANGE='bytes=50-99', HTTP_IF_RANGE=etag, **opts),
+                         (200, plain, raw))
+
+    def test_code_scope_savings_and_limits(self):
+        raw = b'let x = 1234;\n' * 200
+        supported = ['assets/boot.js', 'assets/map.mjs', 'assets/app.css', 'js/lib/a.wasm', 'sw.js']
+        ignored = ['game-assets/app.js', 'Data/u.css', 'packs/other.html', 'assets/other.json']
+        for name in supported + ignored:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        (self.root / 'assets/boot.js.gz').write_bytes(gzip.compress(raw, mtime=0))
+        (self.root / 'small.js').write_bytes(b'a' * 1023)
+        (self.root / 'noise.js').write_bytes(self.image)
+        self.build()
+        for name in supported + ignored + ['small.js', 'noise.js', 'assets/boot.js.gz']:
+            status, headers, data = self.request(name, HTTP_ACCEPT_ENCODING='gzip')
+            self.assertEqual(status, 200)
+            if name in supported:
+                self.assertEqual(headers['Content-Encoding'], 'gzip')
+                self.assertEqual(gzip.decompress(data), raw)
+            else:
+                self.assertNotIn('Content-Encoding', headers)
+                self.assertEqual(data, (self.root / name).read_bytes())
+        for bound in ('MAX_CODE_FILE', 'MAX_CODE_INPUT', 'MAX_CODE_CACHE'):
+            with patch.object(compact_http, bound, 1):
+                self.assertFalse(compact_http.compressed_code(self.assets))
+        with patch.object(compact_http, 'MAX_CODE_CACHE', len(gzip.compress(raw, compresslevel=6, mtime=0))):
+            self.assertEqual(len(compact_http.compressed_code(self.assets)), 1)
+
     def test_ranges_use_logical_offsets_and_raw_gzip_bytes(self):
         self.build()
         for name in (self.model, self.model + '.gz', 'tile.tga', 'item.img', 'copy.glb'):

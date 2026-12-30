@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { observeStartup } from './startup-network.mjs';
+import { runInNewContext } from 'node:vm';
+import { observeStartup, watchWorldReady } from './startup-network.mjs';
 
 function request(path, body = 100, headers = 25, type = 'fetch') {
   return {
@@ -15,6 +16,108 @@ function complete(context, r) {
   context.emit('request', r);
   context.emit('requestfinished', r);
 }
+
+function readyFixture() {
+  let now = 0;
+  const renders = new Set(), raf = new Set();
+  const canvas = { isConnected: true, clientWidth: 1280, clientHeight: 800, checkVisibility: () => true };
+  const scene = {
+    getEngine: () => ({ getRenderingCanvas: () => canvas }),
+    activeCamera: {},
+    onAfterRenderObservable: {
+      add(fn) { renders.add(fn); return fn; },
+      remove(fn) { renders.delete(fn); },
+    },
+  };
+  const hero = {
+    worldIndex: 0, modelObject: { Ready: true, PartsPending: 0 }, charAppearance: { changed: false },
+  };
+  const world = { mapIndex: 0, terrain: {}, playerEntity: hero, scene };
+  const store = { isOffline: true, uiState: 5, isLoading: false, spritesLoading: false, sceneLoading: false };
+  const window = { __store: store, __world: world };
+  window.top = window;
+  const document = { hidden: false, querySelector: selector => selector === '.loading-screen' && document.overlay };
+  // A fresh realm catches accidental references to module-level helpers.
+  runInNewContext('(' + watchWorldReady.toString() + ')()', {
+    window, document, performance: { now: () => now },
+    requestAnimationFrame(fn) { raf.add(fn); return fn; },
+    cancelAnimationFrame(fn) { raf.delete(fn); },
+  });
+  const attach = () => {
+    window.__scene = scene;
+    for (const fn of [...raf]) { raf.delete(fn); fn(); }
+  };
+  const render = time => { now = time; for (const fn of renders) fn(); };
+  return { attach, render, read: window.__muReadWorldReady, raf, renders, document, canvas, world, hero, store };
+}
+
+test('records the first visible dressed frame, even before the host polls, and detaches', () => {
+  const { attach, render, read, raf, renders, hero, document } = readyFixture();
+  assert.equal(raf.size, 1);
+  attach();
+  hero.modelObject.PartsPending = 1;
+  render(50);
+  hero.modelObject.PartsPending = 0;
+  document.overlay = true;
+  render(60);
+  document.overlay = false;
+  render(70);
+  assert.equal(renders.size + raf.size, 0);
+  document.hidden = true;
+  render(100);
+  assert.deepEqual({ ...read() }, { worldReadyMs: 70, worldReadyBlocker: null });
+});
+
+test('reports unfinished world gates at the warm cutoff without waiting for another frame', () => {
+  const cases = [
+    ['scene', f => { f.world.scene.activeCamera = null; }],
+    ['world-page', f => { f.store.uiState = 4; }],
+    ['terrain', f => { f.world.terrain = null; }],
+    ['player-map', f => { f.hero.worldIndex = 1; }],
+    ['model-failed', f => { f.hero.modelObject.LoadFailed = true; }],
+    ['model', f => { f.hero.modelObject.Ready = false; }],
+    ['appearance', f => { f.hero.charAppearance.changed = true; }],
+    ['appearance', f => { f.hero.modelObject.PartsPending = 2; }],
+    ['loading-screen', f => { f.store.isLoading = true; }],
+    ['loading-screen', f => { f.store.spritesLoading = true; }],
+    ['loading-screen', f => { f.store.sceneLoading = true; }],
+    ['loading-screen', f => { f.document.overlay = true; }],
+    ['hidden', f => { f.document.hidden = true; }],
+    ['hidden', f => { f.canvas.checkVisibility = () => false; }],
+    ['hidden', f => { f.canvas.clientWidth = 0; }],
+  ];
+  for (const [reason, block] of cases) {
+    const f = readyFixture();
+    f.attach();
+    block(f);
+    f.render(12);
+    assert.deepEqual({ ...f.read() }, { worldReadyMs: null, worldReadyBlocker: reason });
+    assert.equal(f.renders.size + f.raf.size, 0);
+  }
+  const early = readyFixture();
+  assert.equal(early.read().worldReadyBlocker, 'scene');
+  assert.equal(early.raf.size, 0);
+  const idle = readyFixture();
+  idle.attach();
+  assert.equal(idle.read().worldReadyBlocker, 'no-render');
+});
+
+test('hero and warm counters freeze independently and include requests spanning both markers', async () => {
+  const context = new EventEmitter();
+  const hero = observeStartup(context), warm = observeStartup(context);
+  complete(context, request('/client.js', 50));
+  const model = request('/Player/Helm.glb', 1000);
+  context.emit('request', model);
+  const first = hero();
+  context.emit('requestfinished', model);
+  complete(context, request('/Interface/icon.webp', 200));
+  const second = warm();
+  complete(context, request('/late.png', 100));
+  const a = await first(), b = await second();
+  assert.deepEqual([a.requests, a.pending, a.encodedBodyBytes], [2, 1, 50]);
+  assert.deepEqual([b.requests, b.pending, b.encodedBodyBytes], [3, 0, 1250]);
+  assert.deepEqual(context.eventNames(), []);
+});
 
 test('freezes at ready, skips non-HTTP URLs and defers size lookup until after sampling', async () => {
   const context = new EventEmitter();

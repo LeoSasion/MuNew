@@ -1,4 +1,6 @@
 """Read-only WSGI adapter for a verified, immutable compact deployment."""
+import gzip
+import hashlib
 import mimetypes
 import re
 from socketserver import ThreadingMixIn
@@ -11,6 +13,51 @@ TYPES = {
     'js': 'text/javascript', 'mjs': 'text/javascript', 'json': 'application/json',
     'bin': 'application/octet-stream', 'rig': 'application/octet-stream',
 }
+CODE = ('.js', '.mjs', '.css', '.html', '.wasm')
+MAX_CODE_FILE = 16 * 1024 * 1024
+MAX_CODE_INPUT = 96 * 1024 * 1024
+MAX_CODE_CACHE = 32 * 1024 * 1024
+
+
+def compressed_code(assets):
+    """Prepare immutable response bodies once, outside the request threads."""
+    variants = {}
+    budget, remaining = MAX_CODE_INPUT, MAX_CODE_CACHE
+    for name, item in assets.items():
+        # Only the application shell, Vite output and public JS decoders.
+        # Leave game trees, catalogues and explicit .gz sidecars untouched.
+        if ('/' in name and not name.startswith(('assets/', 'js/'))) or not name.lower().endswith(CODE):
+            continue
+        if not 1024 <= item.size <= min(MAX_CODE_FILE, budget):
+            continue
+        budget -= item.size
+        data = gzip.compress(b''.join(chunks(item, 0, item.size)), compresslevel=6, mtime=0)
+        if len(data) > remaining or 10 * len(data) > 9 * item.size:
+            continue
+        remaining -= len(data)
+        variants[name] = data, hashlib.sha256(data).hexdigest()
+    return variants
+
+
+def encoding(header):
+    """Prefer gzip when offered, respecting explicit exclusions and preferences."""
+    weights = {}
+    for field in header.lower().split(','):
+        token, sep, params = field.partition(';')
+        token = token.strip()
+        if token not in ('gzip', 'identity', '*'):
+            continue
+        weight = 1
+        if sep:
+            q = re.fullmatch(r'q\s*=\s*(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)', params.strip())
+            weight = float(q[1]) if q else 0
+        weights[token] = weight
+    zipped = weights.get('gzip', weights.get('*', 0))
+    if zipped > 0 and zipped >= weights.get('identity', 0):
+        return 'gzip'
+    if weights.get('identity', weights.get('*', 1)) > 0:
+        return 'identity'
+    return None
 
 
 def interval(header, size):
@@ -37,6 +84,8 @@ def chunks(item, start, length):
 
 def application(assets):
     """Expose only the original URLs. No request path is opened on disk."""
+    variants = compressed_code(assets)
+
     def handle(env, respond):
         def error(status, extra=()):
             respond(status, [*extra, ('Content-Type', 'text/plain; charset=utf-8'), ('Content-Length', '0')])
@@ -57,13 +106,25 @@ def application(assets):
         if item is None:
             return error('404 Not Found')
 
-        etag = f'"{item.sha}"'
-        headers = [('ETag', etag), ('Cache-Control', 'no-cache'), ('Accept-Ranges', 'bytes')]
+        body, digest, size = None, item.sha, item.size
+        headers = [('Cache-Control', 'no-cache'), ('Accept-Ranges', 'bytes')]
+        if name in variants:
+            headers.append(('Vary', 'Accept-Encoding'))
+            # All byte offsets in the updater refer to the original file.
+            if 'HTTP_RANGE' not in env:
+                choice = encoding(env.get('HTTP_ACCEPT_ENCODING', ''))
+                if choice is None:
+                    return error('406 Not Acceptable', headers)
+                if choice == 'gzip':
+                    body, digest = variants[name]
+                    size = len(body)
+                    headers.append(('Content-Encoding', 'gzip'))
+        etag = f'"{digest}"'
+        headers.append(('ETag', etag))
         if env.get('HTTP_IF_NONE_MATCH') in (etag, '*'):
-            respond('304 Not Modified', [*headers, ('Content-Length', str(item.size))])
+            respond('304 Not Modified', [*headers, ('Content-Length', str(size))])
             return []
 
-        size = item.size
         status, start, stop = '200 OK', 0, size
         if method == 'GET' and env.get('HTTP_IF_RANGE', etag) == etag:
             span = interval(env.get('HTTP_RANGE', ''), size)
@@ -81,7 +142,9 @@ def application(assets):
         mime = TYPES.get(ext) or mimetypes.guess_type('file.' + ext)[0] or 'application/octet-stream'
         headers.extend([('Content-Type', mime), ('Content-Length', str(stop - start))])
         respond(status, headers)
-        return [] if method == 'HEAD' else chunks(item, start, stop - start)
+        if method == 'HEAD':
+            return []
+        return [body] if body is not None else chunks(item, start, stop - start)
 
     return handle
 

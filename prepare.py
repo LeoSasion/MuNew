@@ -8,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from gear import pack_gear
+from grass import bake_grass
 from rig import pack_rig
 from art import pack_art
 from models import pack_models
@@ -87,7 +88,13 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
             git("checkout", "--quiet", "--detach", REV)
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
-        install(overlay(Path(tmp)), old, assets, shared_models, shared_terrain, shared_gear)
+        files = overlay(Path(tmp))
+        if assets:
+            key = 'src/libs/mu/localGrass.ts'
+            baked = Path(tmp) / 'localGrass.ts'
+            bake_grass(WORK / 'public/game-assets', files[key], baked)
+            files[key] = baked
+        install(files, old, assets, shared_models, shared_terrain, shared_gear)
 
 
 def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False):

@@ -42,7 +42,9 @@ function covers({ layer1, layer2 }: Mapping, aliases: number[]) {
   return true;
 }
 
-export async function readTerrainInputs<T extends Mapping>(
+// Start every core read synchronously so a map takes ownership of all
+// speculative requests before another warp can take their place.
+export function startTerrainInputs<T extends Mapping>(
   names: string[], read: Read,
   parse: (height: Uint8Array, att: Uint8Array, map: Uint8Array, objects: Uint8Array) => Promise<T>,
   hint?: Promise<LayerPlan | undefined>
@@ -52,22 +54,35 @@ export async function readTerrainInputs<T extends Mapping>(
   const take = (name: string) => {
     let bytes = reads.get(name);
     if (!bytes) {
-      bytes = read(name, files);
+      try { bytes = read(name, files); }
+      catch (error) { bytes = Promise.reject(error); }
       reads.set(name, bytes);
     }
     return bytes;
   };
   const tiles = names.slice(5);
-  const core = Promise.all(names.slice(0, 5).map(take)).then(async ([att, height, map, light, objects]) =>
-    ({ bulk: await parse(height, att, map, objects), terrainLightBytes: light }));
+  const [att, height, map, light, objects] = names.slice(0, 5).map(take);
+  const bulk = Promise.all([height, att, map, objects]).then(values => parse(...values));
+  const core = Promise.all([bulk, light]).then(([bulk, terrainLightBytes]) => ({ bulk, terrainLightBytes }));
   const start = async (plan?: LayerPlan) => {
-    await Promise.all((plan?.order ?? tiles).map(take));
-    return plan;
+    if (!plan) return Promise.all(tiles.map(take));
+    const initial = Promise.all(plan.order.map(take));
+    // Only an actual substitution needs the parsed mapping. Start missing
+    // originals immediately when that mapping invalidates a stale hint.
+    const slots = async () => {
+      const aliases = plan.aliases.some((id, i) => id !== i) && covers(await bulk, plan.aliases)
+        ? plan.aliases : undefined;
+      return Promise.all(tiles.map((_, i) => take(tiles[aliases?.[i] ?? i])));
+    };
+    const [, result] = await Promise.all([initial, slots()]);
+    return result;
   };
-  // Metadata, parsing and images overlap. Observe both failures immediately.
-  const [result, plan] = await Promise.all([core, hint ? hint.then(start, () => start()) : start()]);
-  const aliases = plan && covers(result.bulk, plan.aliases) ? plan.aliases : undefined;
-  // Old or mismatched catalog: read every missing original before committing.
-  const tileBytes = await Promise.all(tiles.map((_, i) => take(tiles[aliases?.[i] ?? i])));
+  return { core, tiles: hint ? hint.then(start, () => start()) : start() };
+}
+
+// The offline audit checks the complete set without creating GPU resources.
+export async function readTerrainInputs<T extends Mapping>(...args: Parameters<typeof startTerrainInputs<T>>) {
+  const { core, tiles } = startTerrainInputs(...args);
+  const [result, tileBytes] = await Promise.all([core, tiles]);
   return { ...result, tileBytes };
 }

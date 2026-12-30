@@ -1,6 +1,7 @@
 // Optional local terrain cache. The five non-tile inputs keep their original
 // loader except for the light map, which is itself an OZJ.
 import { layerPlan } from './terrainLayers.ts';
+import { localGrass } from './localGrass.ts';
 import { gameVersion } from '../../version';
 import { decodeSized, matchesSha256 } from '../../common/sharedCache.ts';
 
@@ -122,7 +123,9 @@ export function sharedTerrainImage(path: string, requested: ReadonlySet<string>)
 }
 
 export async function getGrassRamp(world: number) {
-  if (!enabled() || !Number.isSafeInteger(world) || world < 1) return;
+  if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') ||
+      gameVersion.id !== 'season6' || gameVersion.data.assets !== './game-assets/') return;
+  if (!enabled()) return localGrass(world);
   const grass = (await catalog('World' + world))?.grass;
   if (!Array.isArray(grass)) return;
   const [data, sha] = grass;

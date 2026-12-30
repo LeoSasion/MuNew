@@ -652,10 +652,37 @@ index a4f47e6b..21a4ac9b 100644
    it('unpacks the sidecar when the host serves it as-is', async () => {
      const asked = stubFetch({ 'a.glb.gz': { body: PACKED, type: 'model/gltf-binary' } });
 diff --git a/src/common/compressedAssets.ts b/src/common/compressedAssets.ts
-index 1f83ddc0..95e8bdf2 100644
+index 1f83ddc..7a3343d 100644
 --- a/src/common/compressedAssets.ts
 +++ b/src/common/compressedAssets.ts
-@@ -245,4 +245,5 @@ export async function settleSidecars(probeUrl: string): Promise<boolean> {
+@@ -79,4 +79,13 @@ let enabled = true;
+ let sidecarsOn = false;
+
++// Only local worlds whose four sidecars were present at build time can
++// bypass a pending probe. Every read still validates its own response.
++function indexedTerrain(url: string) {
++  const world = /^\.\/game-assets\/World([1-9][0-9]{0,3})\/(?:EncTerrain\1\.(?:att|map|obj)|TerrainHeight\.OZB)$/.exec(url);
++  if (!world || typeof document === 'undefined') return false;
++  const hint = document.querySelector('meta[name="munew-terrain-gzip"]');
++  return !!hint?.getAttribute('content')?.split(' ').includes(world[1]);
++}
++
+ let failures = 0;
+
+@@ -117,5 +126,5 @@ async function fromSidecar(url: string): Promise<Uint8Array | null> {
+       answer = resolve;
+     });
+-  } else if (!(await answered) || !enabled) {
++  } else if (!(answer && indexedTerrain(url)) && (!(await answered) || !enabled)) {
+     return null;
+   }
+@@ -125,4 +134,5 @@ async function fromSidecar(url: string): Promise<Uint8Array | null> {
+     probing = false;
+     answer?.(available);
++    answer = null;
+     if (!available) disable('this build ships none');
+   };
+@@ -245,4 +255,5 @@ export async function settleSidecars(probeUrl: string): Promise<boolean> {
    if (!CAN_UNPACK || !enabled) return false;
    if (!answered) await fromSidecar(probeUrl).catch(() => null);
 +  else await answered;
@@ -7635,19 +7662,19 @@ index 90e299ec..697f5147 100644
    return ground;
  }
 diff --git a/src/libs/mu/getTerrainData.ts b/src/libs/mu/getTerrainData.ts
-index 460281a2..9ff1c291 100644
+index 460281a..0e5cea0 100644
 --- a/src/libs/mu/getTerrainData.ts
 +++ b/src/libs/mu/getTerrainData.ts
 @@ -35,6 +35,7 @@ import {
    readOJZBufferAsJPEGBuffer,
  } from '../../common/utils';
 +import { terrainPlan } from './sharedTerrain';
-+import { readTerrainInputs } from './terrainLayers';
++import { startTerrainInputs } from './terrainLayers';
  import { consumeTerrainFile, terrainFilesFor } from './prefetchWorld';
 -import { unpackTerrainLight } from './unpackTerrainLight';
  import {
    parseTerrainBulk,
-@@ -88,130 +89,75 @@ function GetTerrainIndex(x: number, y: number) {
+@@ -88,130 +89,77 @@ function GetTerrainIndex(x: number, y: number) {
  export type PreparedTerrain = Awaited<ReturnType<typeof prepareTerrain>>;
 
 -export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
@@ -7678,7 +7705,7 @@ index 460281a2..9ff1c291 100644
 -    terrainMappingBytes,
 -    objsBuffer
 +  const names = terrainFilesFor(map);
-+  const { bulk, terrainLightBytes, tileBytes } = await readTerrainInputs(
++  const { core, tiles: tileBytes } = startTerrainInputs(
 +    names, consumeTerrainFile,
 +    (height, att, mapping, objects) => parseTerrainBulk(map, height, att, mapping, objects),
 +    terrainPlan(names, pos)
@@ -7705,9 +7732,15 @@ index 460281a2..9ff1c291 100644
 -      lightingTier() !== null
 -    );
 -  } else {
--    if (terrainLightBytes.length < 24) {
--      throw new Error(`The file ${lightName} is too small to be as a OZJ`);
--    }
++  const waterSpec = terrainWaterFor(map);
++  const liftBorder = lightingTier() !== null;
++
++  // The ground worker needs height, mapping and light. Slow tile URLs
++  // must not hold up either the light bake or the geometry build.
++  const geometryReady = core.then(async ({ bulk, terrainLightBytes }) => {
+     if (terrainLightBytes.length < 24) {
+       throw new Error(`The file ${lightName} is too small to be as a OZJ`);
+     }
 -
 -    // A CPU decode in the worker, like the original's OpenTerrainLight; the
 -    // tiles decode and pack for the array meanwhile.
@@ -7719,11 +7752,18 @@ index 460281a2..9ff1c291 100644
 -      lightJpeg,
 -      bulk.height,
 -      lightingTier() !== null
--    );
-+  if (terrainLightBytes.length < 24) {
-+    throw new Error(`The file ${lightName} is too small to be as a OZJ`);
-   }
-
++    const terrainLight = await (LIGHT_DECODE_GPU
++      ? readOJZBufferAsJPEGBuffer(scene, lightName, terrainLightBytes).then(data => {
++          data.Texture.dispose();
++          return parseTerrainLightOffThread(data.BufferFloat, bulk.height, liftBorder);
++        })
++      : parseTerrainLightJpegOffThread(terrainLightBytes.slice(24), bulk.height, liftBorder));
++    const ground = await buildGroundOffThread(
++      bulk.height, bulk.attributes, bulk.layer1, bulk.layer2, bulk.alpha,
++      terrainLight, TERRAIN_AMBIENT
+     );
+-  }
+-
 -  try {
 -    const lightPacked = await lightReady;
 -    const terrainLight = unpackTerrainLight(lightPacked);
@@ -7766,39 +7806,26 @@ index 460281a2..9ff1c291 100644
 -    // Deliberately not in `terrainFilesFor` - that list is destructured
 -    // positionally above, and these are optional files besides.
 -    const grassCards = await loadGrassCards(scene, worldNum);
--
-+  const waterSpec = terrainWaterFor(map);
-+  const liftBorder = lightingTier() !== null;
-+  const lightReady = LIGHT_DECODE_GPU
-+    ? readOJZBufferAsJPEGBuffer(scene, lightName, terrainLightBytes).then(data => {
-+        data.Texture.dispose();
-+        return parseTerrainLightOffThread(data.BufferFloat, bulk.height, liftBorder);
-+      })
-+    : parseTerrainLightJpegOffThread(terrainLightBytes.slice(24), bulk.height, liftBorder);
-+
++    return { bulk, terrainLight, ground };
++  });
+
 +  const tileArrayReady = LIGHT_DECODE_GPU || USE_TILE_TEXTURE_ARRAY
-+    ? createTileArray(scene, tileBytes)
++    ? tileBytes.then(bytes => createTileArray(scene, bytes))
 +    : Promise.resolve(null);
-+  const loadTiles = () => createTileTextures(scene, worldNum, textureNames, tileBytes);
++  const loadTiles = () => tileBytes.then(bytes => createTileTextures(scene, worldNum, textureNames, bytes));
 +  // The GPU diagnostic path deliberately builds both sets. Otherwise the
 +  // array replaces the individual samplers whenever it succeeds.
 +  const texturesReady = LIGHT_DECODE_GPU
 +    ? loadTiles()
 +    : tileArrayReady.then(array => array ? [] : loadTiles());
 +
-+  // Observe every rejection immediately, including a ground worker failure
-+  // while textures are still loading. Keep ownership until all jobs settle.
++  // A failed download can now leave textures running on the other branch.
++  // Wait for their owners before releasing anything or changing the scene.
 +  const [geometry, array, tiles, water, grass] = await Promise.allSettled([
-+    lightReady.then(async terrainLight => ({
-+      terrainLight,
-+      ground: await buildGroundOffThread(
-+        bulk.height, bulk.attributes, bulk.layer1, bulk.layer2, bulk.alpha,
-+        terrainLight, TERRAIN_AMBIENT
-+      ),
-+    })),
++    geometryReady,
 +    tileArrayReady,
 +    texturesReady,
-+    waterSpec ? loadTerrainWaterFlipbook(scene, waterSpec) : [],
++    waterSpec ? core.then(() => loadTerrainWaterFlipbook(scene, waterSpec)) : [],
 +    loadGrassCards(scene, worldNum),
 +  ]);
 +
@@ -7806,7 +7833,7 @@ index 460281a2..9ff1c291 100644
 +      tiles.status === 'fulfilled' && water.status === 'fulfilled' && grass.status === 'fulfilled') {
      return {
        worldNum,
-       bulk,
+-      bulk,
 -      terrainLight,
 -      terrainTextures,
 -      tileArray,
@@ -7834,14 +7861,14 @@ index 460281a2..9ff1c291 100644
 +  throw [geometry, array, tiles, water, grass].find(r => r.status === 'rejected')!.reason;
  }
 
-@@ -228,5 +174,5 @@ function createTileArray(
+@@ -228,5 +176,5 @@ function createTileArray(
    return createTileTextureArray(
      scene,
 -    tileBytes.map(bytes => bytes.slice(24))
 +    tileBytes.map(bytes => bytes.subarray(24))
    ).catch((error: unknown) => {
      console.warn(
-@@ -248,5 +194,6 @@ function createTileTextures(
+@@ -248,5 +196,6 @@ function createTileTextures(
    // did decode on the GPU with nothing left holding it.
    return Promise.allSettled(
 -    textureNames.map((t, i) =>
@@ -7849,13 +7876,13 @@ index 460281a2..9ff1c291 100644
 +    textureNames.map(async (t, i) =>
        createOZJTexture(
          scene,
-@@ -272,4 +219,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
+@@ -272,4 +221,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
    prepared.tileArray?.texture.dispose();
    disposeTerrainWaterFrames(prepared.waterFrames);
 +  prepared.grassCards.ramp?.dispose();
  }
 
-@@ -303,14 +251,13 @@ export async function getTerrainData(
+@@ -303,14 +253,13 @@ export async function getTerrainData(
    updateTerrainHeightMap(scene, terrainHeight);
 
 -  const terrain = createGroundMesh('_world_' + worldNum, scene, ground);
@@ -7874,7 +7901,7 @@ index 460281a2..9ff1c291 100644
 -
    terrain.metadata = {
      terrain: true,
-@@ -492,5 +439,6 @@ export async function getTerrainData(
+@@ -492,5 +441,6 @@ export async function getTerrainData(
 
      if (groundChanged) {
 -      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions);
@@ -7882,7 +7909,7 @@ index 460281a2..9ff1c291 100644
 +      for (const block of terrain.subMeshes) block.refreshBoundingInfo(ground.positions);
        terrain.updateVerticesData(VertexBuffer.NormalKind, ground.normals);
      }
-@@ -635,12 +583,11 @@ const xd = xf - xi;
+@@ -635,12 +585,11 @@ const xd = xf - xi;
      if (lit) return lightScratch;
 
 -    const light = terrainLight[GetTerrainIndex(~~x, ~~y)];
@@ -11720,7 +11747,7 @@ index 610b3973..728213ce 100644
    }
  }
 diff --git a/tools/assetsIndex.ts b/tools/assetsIndex.ts
-index dd69033d..da6fdf37 100644
+index dd69033..4a5e4a2 100644
 --- a/tools/assetsIndex.ts
 +++ b/tools/assetsIndex.ts
 @@ -15,7 +15,10 @@
@@ -11730,7 +11757,7 @@ index dd69033d..da6fdf37 100644
  import { existsSync, readdirSync, statSync, writeFileSync } from 'fs';
  import { join, relative, resolve, sep } from 'path';
  import { COMPRESSED_EXTENSIONS, COMPRESSED_SUFFIX } from '../src/common/compressedAssets';
-+import { attachUpdates, detachIcons, downloadCatalog, languages } from './downloadCatalog';
++import { attachUpdates, detachIcons, downloadCatalog, languages, markTerrainGzip } from './downloadCatalog';
 +import type { AssetGroup as Group, DownloadRow } from '../src/common/downloadPlan';
  import { MAP_LAYERS } from '../src/maps/layers';
 
@@ -11825,7 +11852,7 @@ index dd69033d..da6fdf37 100644
 +    bucket[1].push(row);
      group.files++;
      group.bytes += entry.bytes;
-@@ -186,20 +191,20 @@ const sidecars = [...groups.values()].some(g => g.transfer < g.bytes);
+@@ -186,20 +191,21 @@ const sidecars = [...groups.values()].some(g => g.transfer < g.bytes);
 
  const ordered = [...groups.values()].sort((a, b) => {
 -  const rank = (g: Group) => ['core', 'monsters', 'audio', 'icons', 'map'].indexOf(g.kind);
@@ -11856,6 +11883,7 @@ index dd69033d..da6fdf37 100644
 +const catalog = { sidecars, groups: ordered, variants: delivery.variants, modelList };
 +const built = createHash('sha256').update(JSON.stringify(catalog)).digest('hex').slice(0, 32);
 +writeFileSync(OUT, JSON.stringify({ built, ...catalog }));
++if (!suffix && TREE === resolve(ROOT, 'dist')) markTerrainGzip(TREE, ordered);
 
  const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 diff --git a/vite.config.ts b/vite.config.ts

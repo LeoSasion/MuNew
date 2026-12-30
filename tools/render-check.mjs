@@ -2,7 +2,7 @@
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { observeStartup } from './startup-network.mjs';
+import { observeStartup, watchWorldReady } from './startup-network.mjs';
 
 const dir = fileURLToPath(new URL('../work/', import.meta.url));
 const { chromium } = createRequire(dir + 'package.json')('playwright-core');
@@ -62,17 +62,25 @@ for (const [round, order] of orders.entries()) {
           postProcessing: level > 0, msaa: level ? 2 : 0,
         }));
       }, Number(tier));
+      await page.addInitScript(watchWorldReady);
       const stopStartup = observeStartup(page.context());
       // The second cumulative sample counts requests shifted past hero ready.
-      const stopAfterWarm = compareStream ? observeStartup(page.context()) : undefined;
+      const stopAfterWarm = observeStartup(page.context());
       await page.goto(url.href, { waitUntil: 'domcontentloaded' });
-      await page.waitForFunction(() => window.__store?.isOffline && !__store.sceneLoading &&
-        !__store.spritesLoading && window.__world?.playerEntity?.modelObject?.Ready,
-        undefined, { timeout: 120000 });
+      const readiness = () => page.evaluate(() => window.__muReadWorldReady());
+      try {
+        await page.waitForFunction(() => window.__store?.isOffline && !__store.sceneLoading &&
+          !__store.spritesLoading && window.__world?.playerEntity?.modelObject?.Ready,
+          undefined, { timeout: 120000 });
+      } catch (error) {
+        const state = await readiness().catch(e => ({ probeError: e.message }));
+        throw new Error(JSON.stringify({ mode, round, ...state, errors, message: error.message }), { cause: error });
+      }
       const heroMs = await page.evaluate(() => performance.now());
       const readStartup = stopStartup();
       await page.waitForTimeout(old ? 4700 : 3000);
-      const readAfterWarm = stopAfterWarm?.();
+      const readAfterWarm = stopAfterWarm();
+      const ready = await readiness();
       const measure = moving => page.evaluate(moving => new Promise(resolve => {
         const scene = window.__scene, engine = scene.getEngine(), canvas = engine.getRenderingCanvas();
         const info = engine._adapter?.info;
@@ -115,16 +123,17 @@ for (const [round, order] of orders.entries()) {
       const sample = await measure(false);
       const sweep = old && !sample.timeout ? await measure(true) : undefined;
       const { frames, ...summary } = sample;
-      const valid = !sweep?.timeout && !sweep?.hidden && !errors.length && !sample.hidden && sample.renderer === wanted && !sample.software &&
+      const valid = Number.isFinite(ready.worldReadyMs) && !sweep?.timeout && !sweep?.hidden &&
+        !errors.length && !sample.hidden && sample.renderer === wanted && !sample.software &&
         !/swiftshader|llvmpipe|software/i.test(sample.device) &&
         (mode !== 'compute' || (sample.poses?.dispatches > 0 && sample.grass?.dispatches > 0 &&
           !sample.poses.failed && !sample.grass.failed));
       const startup = await readStartup();
       const row = {
-        tier, round, mode, browser: browser.version(), valid, heroMs,
+        tier, round, mode, browser: browser.version(), valid, heroMs, ...ready,
         streamProps: compareStream ? !control : undefined,
         sharedModels: useSharedModels, sharedTerrain: useSharedTerrain, sharedGear: useSharedGear,
-        startup, afterWarm: await readAfterWarm?.(), ...summary, errors,
+        startup, afterWarm: await readAfterWarm(), ...summary, errors,
       };
       console.log(row, sweep?.fps);
       if (!valid) process.exitCode = 1;

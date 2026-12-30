@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { layerPlan, readTerrainInputs } from '../client/src/libs/mu/terrainLayers.ts';
+import { layerPlan, readTerrainInputs, startTerrainInputs } from '../client/src/libs/mu/terrainLayers.ts';
 
 const names = ['att', 'height', 'map', 'light', 'obj', 'rock', 'grass', 'water', 'rock', 'snow']
   .map(file => 'World4/' + file);
@@ -11,6 +11,41 @@ const data = [cells, { snow: 'rock' }];
 const plan = layerPlan(names, data, { x: 10, y: 20 });
 const mapping = () => ({
   layer1: new Uint8Array(65536), layer2: new Uint8Array(65536).fill(255),
+});
+
+test('bulk parsing and full tile slots can finish before light arrives', async () => {
+  const light = Promise.withResolvers(), parsed = Promise.withResolvers();
+  const { core, tiles } = startTerrainInputs(names, async file =>
+    file === names[3] ? light.promise : Uint8Array.of(names.indexOf(file)),
+  async () => { parsed.resolve(); return mapping(); });
+  await parsed.promise;
+  assert.deepEqual((await tiles).map(b => b[0]), [5, 6, 7, 5, 9]);
+  light.resolve(Uint8Array.of(3));
+  assert.equal((await core).terrainLightBytes[0], 3);
+});
+
+test('lighting inputs do not wait for a slow tile even when a substitution needs verification', async () => {
+  const slow = Promise.withResolvers();
+  const bulk = mapping();
+  const { core, tiles } = startTerrainInputs(names, async file =>
+    file === names[5] ? slow.promise : Uint8Array.of(names.indexOf(file)), async () => bulk, Promise.resolve(plan));
+  assert.equal((await core).bulk, bulk);
+  slow.resolve(Uint8Array.of(5));
+  assert.deepEqual((await tiles).map(b => b[0]), [5, 6, 7, 5, 5]);
+});
+
+test('a stale hint starts the missing original before unrelated reads complete', async () => {
+  const slow = Promise.withResolvers(), requested = Promise.withResolvers();
+  const bulk = mapping();
+  bulk.layer1[0] = 4;
+  const { core, tiles } = startTerrainInputs(names, async file => {
+    if (file === names[5]) return slow.promise;
+    if (file === names[9]) requested.resolve();
+    return Uint8Array.of(names.indexOf(file));
+  }, async () => bulk, Promise.resolve(plan));
+  await Promise.all([core, requested.promise]);
+  slow.resolve(Uint8Array.of(5));
+  assert.equal((await tiles)[4][0], 9);
 });
 
 test('landing region changes priority, never the slot layout or requested area', () => {
