@@ -3,11 +3,13 @@ import base64
 from collections import defaultdict
 import gzip
 import hashlib
+from io import BytesIO
 import json
+import subprocess
 from pathlib import Path
 import re
 
-from art import publish, read_index
+from art import Image, publish, read_index
 from grass import grass_ramp
 
 TILE = re.compile(r'(?:TerrainLight|Tile(?:Grass0[12]|Ground0[123]|Water0[12]|Wood01|Rock0[1-7]))\.OZJ')
@@ -54,12 +56,58 @@ def encode(group, worlds):
     return key + '.bin', packed, records, size
 
 
+def terrain_usage(client):
+    """Optional: no new requirement for source-only or Python-only builds."""
+    if not Image or not (Path(client) / 'src/maps/layers.ts').is_file():
+        return {}
+    script = Path(__file__).resolve().parent / 'tools/terrain-layers.mjs'
+    try:
+        run = subprocess.run(['node', '--experimental-transform-types', str(script), str(client)],
+                             capture_output=True, timeout=60, check=True)
+        data = json.loads(run.stdout)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    print('Terrain slot scan unavailable. Keeping all tiles (requires Node 22.18+).')
+    return {}
+
+
+def layer_plan(usage, sizes):
+    """Keep a representative of every native size, even if no cell uses it."""
+    if not usage:
+        return
+    slots, cells = usage['slots'], usage['cells']
+    if (not 1 <= len(slots) <= 16 or len(cells) != 16 or
+            any(name not in sizes for name in slots) or
+            any(type(bits) is not int or not 0 <= bits < 1 << len(slots) for bits in cells)):
+        return
+    mask = 0
+    for bits in cells:
+        mask |= bits
+    if not mask:
+        return
+    used = {name for i, name in enumerate(slots) if mask & (1 << i)}
+    # Preserve the original slot count, GPU array dimensions and UV scale.
+    # Repeated filenames are a single request irrespective of their slot.
+    representatives = {sizes[name]: i for i, name in enumerate(slots) if name in used}
+    aliases = {}
+    for i, name in enumerate(slots):
+        representative = representatives.setdefault(sizes[name], i)
+        if representative == i:
+            used.add(name)
+        if name not in used:
+            aliases[name] = slots[representative]
+    return [cells, aliases]
+
+
 def pack_terrain(client):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-terrain'
     if public.is_symlink() or root.is_symlink() or dest.is_symlink():
         raise ValueError('Refusing to follow symlinks in the terrain cache')
     dest.mkdir(parents=True, exist_ok=True)
+    usage = terrain_usage(client)
     catalogs, sources = {}, defaultdict(list)
     for folder in sorted(root.glob('World*')):
         if not re.fullmatch('World[0-9]+', folder.name) or folder.is_symlink() or not folder.is_dir():
@@ -69,13 +117,28 @@ def pack_terrain(client):
         if ramp is not None:
             entry['grass'] = [ramp, digest(base64.b64decode(ramp))]
         catalogs[folder.name] = entry
+        files, sizes = {}, {}
         for path in sorted(folder.glob('*.OZJ')):
             if (not TILE.fullmatch(path.name) or path.is_symlink() or not path.is_file()
                     or not 28 <= path.stat().st_size <= PACK_LIMIT):
                 continue
             raw = path.read_bytes()
             if raw[24:26] == b'\xff\xd8':
-                sources[digest(raw)].append(path)
+                files[path] = digest(raw)
+                if usage.get(folder.name) and path.name.startswith('Tile'):
+                    try:
+                        with Image.open(BytesIO(raw[24:]), formats=['JPEG']) as image:
+                            sizes[path.name] = image.size
+                    except (OSError, ValueError, Image.DecompressionBombError):
+                        pass
+        plan = layer_plan(usage.get(folder.name), sizes)
+        omit = {}
+        if plan:
+            entry['layers'] = plan
+            omit = plan[1]
+        for path, sha in files.items():
+            if path.name not in omit:
+                sources[sha].append(path)
 
     # Only group images used by the same set of maps. A shared image gets
     # one URL and never drags another map's private art into a cold load.

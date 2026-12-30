@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import gear
 import models
 import prepare
 
@@ -71,6 +72,54 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(restored, path.read_bytes())
             before += len(gzip.compress(restored, compresslevel=9))
         self.assertLess(sum(p.stat().st_size for p in self.dest.iterdir()), before)
+
+    def test_only_published_gear_textures_leave_the_model_atlas(self):
+        # A lossless WebP with an extra RIFF chunk, large enough to share.
+        icon = base64.b64decode('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQ7yr0of+BiOh/AAA=')
+
+        def webp(seed):
+            payload = noise(seed)[:-1]
+            rest = icon[8:] + struct.pack('<4sI', b'JUNK', len(payload)) + payload
+            return b'RIFF' + struct.pack('<I', len(rest)) + rest
+
+        common, unlisted, other = map(webp, range(3))
+        player = self.first.parents[1] / 'Player'
+        player.mkdir()
+        malformed = bytearray(other)
+        malformed[12:16] = b'FAKE'
+        for slot in gear.SLOTS[:3]:
+            (player / f'{slot}Class01.glb').write_bytes(glb(common, malformed, label=slot))
+        # An isolated slot cannot produce an equipment pack.
+        (player / 'HelmClass02.glb').write_bytes(glb(unlisted))
+        self.first.write_bytes(glb(common, unlisted, other, label='A'))
+        self.second.write_bytes(glb(other, common, unlisted, label='B'))
+        originals = {p: p.read_bytes() for p in self.first.parents[1].glob('*/*.glb')}
+        keys = gear.pack_gear(self.client)
+        key = models.digest(common)[:32]
+        self.assertEqual(keys, {key})
+
+        models.pack_models(self.client)
+        [atlas] = self.dest.glob('*.img')
+        self.assertEqual(atlas.stat().st_size, len(common) + len(unlisted) + len(other))
+        models.pack_models(self.client, gear_textures=keys)
+        self.assertFalse(atlas.exists())
+        self.assertEqual((self.dest / (key + '.img')).read_bytes(), common)
+        [rest] = (p for p in self.dest.glob('*.img') if p.stem != key)
+        self.assertEqual(rest.stat().st_size, len(unlisted) + len(other))
+        for path in (self.first, self.second):
+            sha, body, size, parts = self.entry(path)
+            restored = bytearray(gzip.decompress((self.dest / (body + '.bin')).read_bytes()))
+            self.assertEqual(len(restored), size)
+            self.assertCountEqual([part[2] for part in parts], [key, rest.stem, rest.stem])
+            for at, length, name, *span in parts:
+                data = (self.dest / (name + '.img')).read_bytes()
+                self.assertEqual(len(span), 0 if name == key else 2)
+                start = span[0] if span else 0
+                restored[at:at+length] = data[start:start+length]
+            self.assertEqual(models.digest(restored), sha)
+            self.assertEqual(restored, originals[path])
+        for path, raw in originals.items():
+            self.assertEqual(path.read_bytes(), raw)
 
     def test_cross_map_small_images_join_only_when_worth_a_request(self):
         a, b = noise(5)[:822], noise(6)[:320]
@@ -338,3 +387,17 @@ class ModelTests(unittest.TestCase):
             build.assert_called_once_with(self.client)
             prepare.install({}, json.loads(state.read_text()), True)
             self.assertEqual(build.call_count, 2)
+
+    def test_install_passes_published_textures_only_with_shared_gear(self):
+        state = self.client / '.git/state'
+        keys = {models.digest(noise(0))[:32]}
+        with patch.multiple(prepare, WORK=self.client, STATE=state), patch.object(prepare, 'git', return_value=''), \
+                patch.object(prepare, 'pack_gear', return_value=keys) as equipment, \
+                patch.object(prepare, 'pack_models') as build:
+            prepare.install({}, {}, True, shared_models=True)
+            equipment.assert_not_called()
+            build.assert_called_once_with(self.client)
+            build.reset_mock()
+            prepare.install({}, {}, True, shared_models=True, shared_gear=True)
+            equipment.assert_called_once_with(self.client)
+            build.assert_called_once_with(self.client, gear_textures=keys)

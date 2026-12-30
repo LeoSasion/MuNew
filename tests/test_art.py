@@ -43,6 +43,54 @@ class ImageTests(unittest.TestCase):
         pixels = [(x, y, 0, 255) for y in range(32) for x in range(32)]
         self.assertEqual(art.png(ozt(32, pixels))[25], 6)
 
+    @unittest.skipUnless(art.Image and art.features.check('webp'), 'WebP optional')
+    def test_small_webp_beats_png_below_the_old_threshold(self):
+        source = art.png(ozt(32, [(90, 23, 88, 255)] * 1024))
+        self.assertLess(len(source), 256)
+        data, ext = art.smallest(source)
+        self.assertEqual(ext, '.webp')
+        self.assertLess(len(data), len(source))
+        with art.Image.open(BytesIO(data)) as image:
+            self.assertEqual(image.convert('RGBA').tobytes(), bytes([90, 23, 88, 255]) * 1024)
+
+    @unittest.skipUnless(art.Image, 'Pillow optional')
+    def test_keep_png_when_premultiplication_can_round_differently(self):
+        self.assertTrue(art.exact_premultiplication(bytes([255, 0, 255, 19, 39, 2, 99, 0])))
+        self.assertTrue(art.exact_premultiplication(bytes([51, 102, 153, 5])))
+        self.assertFalse(art.exact_premultiplication(bytes([39, 39, 39, 23])))
+        source = art.png(ozt(32, [(39, 39, 39, 23)] * 1024))
+        data, ext = art.smallest(source)
+        self.assertEqual(ext, '.png')
+        with art.Image.open(BytesIO(data)) as image:
+            self.assertEqual(image.convert('RGBA').tobytes(), bytes([39, 39, 39, 23]) * 1024)
+
+    @unittest.skipUnless(art.Image, 'Pillow optional')
+    def test_invalid_webp_does_not_undo_a_smaller_png(self):
+        pixels = [(x, y, x+y, 0) for y in range(32) for x in range(32)]
+        source = art.png(ozt(32, pixels))
+        original = art.Image.Image.save
+        altered = BytesIO()
+        art.Image.new('RGBA', (32, 32), (0, 0, 0, 0)).save(altered, 'PNG')
+        for mistake in ('missing', 'larger', 'invisible RGB lost'):
+            attempted = []
+
+            def save(image, output, codec, **options):
+                if codec == 'PNG':
+                    return original(image, output, codec, **options)
+                attempted.append(codec)
+                if mistake == 'missing':
+                    raise KeyError('WEBP')
+                output.write(source if mistake == 'larger' else altered.getvalue())
+
+            with self.subTest(mistake=mistake), patch.object(art.Image.Image, 'save', save):
+                data, ext = art.smallest(source)
+                self.assertEqual(attempted, ['WEBP'])
+                self.assertEqual(ext, '.png')
+                self.assertLess(len(data), len(source))
+                self.assertLess(len(altered.getvalue()), len(data))
+                with art.Image.open(BytesIO(data)) as result:
+                    self.assertEqual(result.convert('RGBA').tobytes(), b''.join(map(bytes, pixels)))
+
     @unittest.skipUnless(art.Image, 'Pillow optional')
     def test_exact_round_trip(self):
         for size in (64, 128):
@@ -103,6 +151,16 @@ class CacheTests(unittest.TestCase):
         file.write_bytes(b'truncated')
         self.pack(1)
         self.assertEqual(file.read_bytes(), data)
+
+    def test_old_cache_cannot_disable_the_extra_lossless_trial(self):
+        self.pack(1)
+        cache = self.root / '.git/munew-art.json'
+        key, name = next(iter(json.loads(cache.read_text()).items()))
+        codec = getattr(art.Image, '__version__', 'png')
+        old_key = f"v2:{codec}:{key.rsplit(':', 1)[-1]}"
+        cache.write_text(json.dumps({old_key: name}))
+        self.pack(1)
+        self.pack(0)
 
     def test_changed_alias_does_not_replace_other(self):
         before = self.pack(1)

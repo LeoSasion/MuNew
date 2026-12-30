@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 import zlib
 
 try:
-    from PIL import Image
+    from PIL import Image, features
 except ImportError:
-    Image = None
+    Image = features = None
 
 WEBP_THRESHOLD = 16384
 
@@ -73,27 +73,60 @@ def png(raw):
     return data
 
 
+def exact_premultiplication(rgba):
+    # PNG and WebP decoders may round translucent edges in opposite
+    # directions. Only change formats if every product is an exact byte.
+    return all(a in (0, 255) or not (r*a % 255 or g*a % 255 or b*a % 255)
+               for r, g, b, a in struct.iter_unpack('4B', rgba))
+
+
 def smallest(data):
-    if Image and len(data) >= 256:
+    """Keep the old PNG/WebP choice as a candidate, including its cache URL."""
+    best = data, '.png'
+    if not Image:
+        return best
+    try:
+        with Image.open(BytesIO(data)) as source:
+            image = source.convert('RGBA')
+    except (OSError, KeyError, ValueError, ImportError):
+        return best
+
+    # Preserve the old candidates. Adaptive filters work well on gradients,
+    # while palette icons and noisy UI sheets can benefit from WebP at any size.
+    choices = []
+    if len(data) >= WEBP_THRESHOLD:
+        choices.append(('WEBP', dict(lossless=True, exact=True, method=3)))
+    elif len(data) >= 256:
+        choices.append(('PNG', {}))
+    rgba = image.tobytes()
+
+    def trials():
+        # Finish the old selection first. Only search within its format if
+        # switching decoders might change premultiplied alpha rounding.
+        yield from choices
+        if best[1] == '.webp' or exact_premultiplication(rgba):
+            method = 5 if image.width * image.height <= 256 * 256 else 4
+            yield 'WEBP', dict(lossless=True, exact=True, method=method)
+        elif len(data) < WEBP_THRESHOLD:
+            yield 'PNG', dict(compress_level=9, compress_type=zlib.Z_DEFAULT_STRATEGY)
+            yield 'PNG', dict(optimize=True)
+            yield 'PNG', dict(compress_level=9, compress_type=zlib.Z_RLE)
+
+    for codec, options in trials():
         try:
             encoded = BytesIO()
-            with Image.open(BytesIO(data)) as image:
-                if len(data) >= WEBP_THRESHOLD:
-                    image.save(encoded, 'WEBP', lossless=True, exact=True, method=3)
-                    extension = '.webp'
-                else:
-                    # Pillow's native adaptive PNG filters help gradients.
-                    image.convert('RGBA').save(encoded, 'PNG')
-                    extension = '.png'
-                if encoded.tell() < len(data):
-                    # Older codecs can discard RGB under zero alpha. Check every channel.
-                    encoded.seek(0)
-                    with Image.open(encoded) as decoded:
-                        if decoded.size == image.size and decoded.convert('RGBA').tobytes() == image.convert('RGBA').tobytes():
-                            return encoded.getvalue(), extension
+            image.save(encoded, codec, **options)
+            if encoded.tell() >= len(best[0]):
+                continue
+            # Older codecs can discard RGB under zero alpha.
+            encoded.seek(0)
+            with Image.open(encoded) as decoded:
+                if decoded.size == image.size and decoded.convert('RGBA').tobytes() == rgba:
+                    best = encoded.getvalue(), '.' + codec.lower()
         except (OSError, KeyError, ValueError, ImportError):
-            pass
-    return data, '.png'
+            # Failed trials must not discard a previously verified candidate.
+            continue
+    return best
 
 
 def read_index(path):
@@ -144,7 +177,7 @@ def pack_art(client):
     cache = Path(client) / ".git/munew-art.json"
     previous = {name for name in read_index(index).values() if isinstance(name, str)}
     fingerprints = read_index(cache)
-    codec = getattr(Image, "__version__", "png")
+    codec = f"{Image.__version__}:{features.version('webp')}" if Image else "png"
     current = {}
     entries = {}
     sources = list((root / "Interface").rglob("*")) + list(root.glob("World*/mini_map.OZT"))
@@ -155,7 +188,7 @@ def pack_art(client):
         key = file.relative_to(root).as_posix().lower()
         # Key the private build cache by content so aliases and renames share
         # one conversion. The public manifest remains keyed by game path.
-        signature = "v2:" + codec + ":" + hashlib.sha256(raw).hexdigest()
+        signature = "v3:" + codec + ":" + hashlib.sha256(raw).hexdigest()
         if signature not in current:
             name = fingerprints.get(signature)
             if not isinstance(name, str) or name not in previous or not generated(dest, name):

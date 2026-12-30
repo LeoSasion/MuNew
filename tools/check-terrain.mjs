@@ -10,6 +10,10 @@ import { gzipSync } from 'node:zlib';
 const runtime = new URL('../runtime/client/', import.meta.url);
 const root = fileURLToPath(new URL('public/', runtime));
 const selected = process.argv.slice(2);
+const layers = selected[0] === '--layers';
+if (layers) selected.shift();
+const usage = layers ? await (await import('./terrain-layers.mjs')).terrainUsage(fileURLToPath(runtime), true) : {};
+let omitted = 0, checked = 0;
 const maps = selected.length ? selected : readdirSync(join(root, 'game-assets'))
   .filter(name => /^World[0-9]+$/.test(name)).sort();
 assert.ok(maps.length && maps.every(name => /^World[0-9]+$/.test(name)), 'Expected World1 World2 ...');
@@ -44,7 +48,8 @@ const modules = {
 registerHooks({ resolve(name, context, next) {
   return Object.hasOwn(modules, name) ? { url: modules[name], shortCircuit: true } : next(name, context);
 } });
-const { sharedTerrainImage, getGrassRamp } = await import('../client/src/libs/mu/sharedTerrain.ts');
+const { readTerrainInputs } = await import('../client/src/libs/mu/terrainLayers.ts');
+const { sharedTerrainImage, getGrassRamp, terrainPlan } = await import('../client/src/libs/mu/sharedTerrain.ts');
 const { loadGrassCards } = await import(new URL('src/libs/mu/terrainGrassCards.ts', runtime));
 
 for (const world of maps) {
@@ -53,20 +58,40 @@ for (const world of maps) {
     .filter(f => /^(?:TerrainLight|Tile(?:Grass0[12]|Ground0[123]|Water0[12]|Wood01|Rock0[1-7]))\.OZJ$/.test(f))
     .map(f => world + '/' + f));
   for (const key of Object.keys(index.files)) assert.ok(paths.has(world + '/' + key), 'Stale index: ' + key);
-  await Promise.all([...paths].map(async path => {
+  originals += paths.size;
+  for (const path of paths) baseline += read(path).length;
+  const accessed = new Set();
+  const load = async (path, files) => {
+    if (!path.endsWith('.OZJ')) return new Uint8Array();
+    assert.ok(paths.has(path) && !accessed.has(path), 'Missing or repeated URL: ' + path);
+    accessed.add(path);
     const raw = read(path);
-    originals++;
-    baseline += raw.length;
-    const bytes = await sharedTerrainImage(path, paths);
+    const bytes = await sharedTerrainImage(path, files);
     if (Object.hasOwn(index.files, path.split('/')[1])) {
       assert.ok(bytes && raw.equals(bytes), 'OZJ mismatch: ' + path);
       restored++;
-    } else {
-      assert.equal(bytes, undefined);
-      after += raw.length;
-      requests++;
+      return bytes;
     }
-  }));
+    assert.equal(bytes, undefined);
+    after += raw.length;
+    requests++;
+    return raw;
+  };
+  if (layers) {
+    assert.ok(usage[world], 'Could not verify ' + world);
+    const { slots, layer1, layer2, spawn } = usage[world];
+    const names = ['att', 'height', 'map', 'TerrainLight.OZJ', 'obj', ...slots].map(f => world + '/' + f);
+    const result = await readTerrainInputs(names, load, async () => ({ layer1, layer2 }), terrainPlan(names, spawn));
+    assert.equal(result.tileBytes.length, slots.length);
+    const present = new Set([...new Set(layer1), ...new Set(layer2)]);
+    for (const i of present) if (i < slots.length) {
+      assert.ok(read(names[5 + i]).equals(result.tileBytes[i]), 'Wrong tile: ' + names[5 + i]);
+      checked++;
+    }
+    omitted += paths.size - accessed.size;
+  } else {
+    await Promise.all([...paths].map(path => load(path, paths)));
+  }
   const before = baseline, oldCards = cards;
   const n = Number(world.slice(5));
   const legacy = await loadGrassCards({}, n);
@@ -79,6 +104,6 @@ for (const world of maps) {
   }
 }
 assert.ok(originals, 'No terrain images found');
-console.log({ worlds: maps.length, images: originals, restored, cards,
+console.log({ ...(layers ? { omitted, checked } : {}), worlds: maps.length, images: originals, restored, cards,
   originalFiles: originals + cards, requests, originalBytes: baseline, cachedBytes: after,
   savedPercent: Number((100 * (1 - after / baseline)).toFixed(2)) });

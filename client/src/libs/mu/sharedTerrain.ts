@@ -1,5 +1,6 @@
 // Optional local terrain cache. The five non-tile inputs keep their original
 // loader except for the light map, which is itself an OZJ.
+import { layerPlan } from './terrainLayers.ts';
 import { gameVersion } from '../../version';
 import { decodeSized, matchesSha256 } from '../../common/sharedCache.ts';
 
@@ -8,7 +9,7 @@ const limit = 2 * 1024 * 1024;
 const prefix = 16 * 1024;
 const options = new URLSearchParams(globalThis.location?.search);
 type Tile = [key: string, total: number, sha: string, size: number, head: number, tail: number, worlds: number];
-type Catalog = { files: Record<string, Tile>; grass?: [string, string] };
+type Catalog = { files: Record<string, Tile>; grass?: [string, string]; layers?: unknown };
 const indexes = new Map<string, Promise<Catalog | undefined>>();
 type Pack = { size: number; worlds: number; pending: Promise<Uint8Array>; ready: boolean };
 const packs = new Map<string, Pack>();
@@ -38,18 +39,26 @@ function catalog(world: string) {
   return pending;
 }
 
+export function terrainPlan(names: string[], pos?: { x: number; y: number }) {
+  if (!enabled()) return;
+  const world = /^(World[0-9]+)\//.exec(names[0])?.[1];
+  if (world) return catalog(world).then(index => layerPlan(names, index?.layers, pos));
+}
+
 // Bound retained data to 8 MiB. Drop private packs first, then the
 // least widely shared, oldest pack. Don't split an in-flight read.
-function trimPacks() {
+function trimPacks(newest: Pack) {
   let used = 0;
   const ready = [];
   for (const [name, item] of packs) {
     if (!item.ready) continue;
     used += item.size;
-    ready.push({ name, item });
+    // The light map can finish before the next three hints reach tiles in
+    // this same pack. Don't immediately evict the newly completed read.
+    ready.push({ name, item, priority: item === newest ? Infinity : item.worlds });
   }
   if (used <= 8 * 1024 * 1024 && ready.length <= 64) return;
-  ready.sort((a, b) => a.item.worlds - b.item.worlds);
+  ready.sort((a, b) => a.priority - b.priority);
   for (let i = 0; i < ready.length && (used > 8 * 1024 * 1024 || ready.length - i > 64); i++) {
     packs.delete(ready[i].name);
     used -= ready[i].item.size;
@@ -68,7 +77,7 @@ function pack(key: string, size: number, worlds: number) {
   packs.set(key, item);
   pending.then(() => {
     item.ready = true;
-    trimPacks();
+    trimPacks(item);
   }, () => { if (packs.get(key) === item) packs.delete(key); });
   return pending;
 }
@@ -88,7 +97,7 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
   const partial = Object.entries(files).some(([name, tile]) =>
     tile[0] === key && !requested.has(world + '/' + name));
   let pending: Promise<Uint8Array>;
-  if (partial) {
+  if (partial && packs.get(key)?.size !== total) {
     if (!globalThis.navigator?.serviceWorker?.controller || !globalThis.caches) return;
     const saved = await caches.match(root + key + '.bin', { cacheName: 'mu-assets-v1' });
     if (!saved) return;

@@ -125,3 +125,24 @@ test('three immediate destinations only start the first three guesses and the fi
   await Promise.all(reads);
   assert.deepEqual(q.calls.map(call => call.url), [...files(1).slice(0, 3), ...final]);
 });
+
+test('a pending layer plan keeps core reads active and never resurrects a stale hint', async () => {
+  const q = setup();
+  const pending = Promise.withResolvers();
+  q.hint(1, list, () => pending.promise);
+  for (const call of q.calls) await call.finish();
+  assert.equal(q.calls.length, 5);
+  q.hint(2, list, async () => ({ order: [list(2)[6]] }));
+  pending.resolve({ order: [list(1)[6]] });
+  for (let i = 5; i < q.calls.length; i++) await q.calls[i].finish();
+  assert.deepEqual(q.calls.filter(c => c.url.includes('Tile')).map(c => c.url), [list(2)[6]]);
+  assert.equal(q.peak(), 3);
+});
+
+test('a failed terrain plan restores all original hints without duplicates', async () => {
+  const q = setup();
+  q.hint(1, list, async () => { throw Error('offline'); });
+  for (const call of q.calls) await call.finish();
+  assert.equal(q.calls.length, 7);
+  assert.deepEqual(new Set(q.calls.map(c => c.url)), new Set(list(1)));
+});

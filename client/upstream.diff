@@ -57,7 +57,7 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..8b4f3e06 100644
+index 585df385..d2258040 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
 @@ -1,4 +1,6 @@
@@ -131,7 +131,13 @@ index 585df385..8b4f3e06 100644
 +    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
        scene.render();
      }
-@@ -311,7 +309,16 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+@@ -306,12 +304,21 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+   // The terrain files go out together, before the loader's first await; the
+   // loader picks up the same promises (prefetchWorld.ts).
+-  if (map !== world.mapIndex) prefetchWorldTerrain(map);
++  if (map !== world.mapIndex) prefetchWorldTerrain(map, pos);
+
+   loadMapIntoScene(world, map, pos);
  });
 
 -preloadPregameSprites()
@@ -5004,7 +5010,7 @@ index a96ad5fb..60f2f2e4 100644
              if (entity === hero) continue;
 
 diff --git a/src/ecs/systems/gateSystem.ts b/src/ecs/systems/gateSystem.ts
-index 114fbaa6..9388846f 100644
+index 114fbaa6..1838ae27 100644
 --- a/src/ecs/systems/gateSystem.ts
 +++ b/src/ecs/systems/gateSystem.ts
 @@ -2,5 +2,5 @@ import type { ISystemFactory } from '../world';
@@ -5046,6 +5052,18 @@ index 114fbaa6..9388846f 100644
 +
        const gate = findEntranceGateAt(gatesOnMap, map, x, y);
 
+@@ -66,5 +75,10 @@ export const GateSystem: ISystemFactory = world => {
+       // now, so the `MapChanged` answer finds the files already in flight.
+       const exit = allGates[gate.target];
+-      if (exit && exit.map !== map) prefetchWorldTerrain(exit.map);
++      if (exit && exit.map !== map) {
++        prefetchWorldTerrain(exit.map, {
++          x: (exit.x1 + exit.x2) / 2,
++          y: (exit.y1 + exit.y2) / 2,
++        });
++      }
+
+       Store.enterGateRequest(gate.index);
 diff --git a/src/ecs/systems/headTrackingSystem.ts b/src/ecs/systems/headTrackingSystem.ts
 index 1597fc38..1cefa7fc 100644
 --- a/src/ecs/systems/headTrackingSystem.ts
@@ -7617,33 +7635,55 @@ index 90e299ec..697f5147 100644
    return ground;
  }
 diff --git a/src/libs/mu/getTerrainData.ts b/src/libs/mu/getTerrainData.ts
-index 460281a2..32f8096e 100644
+index 460281a2..9ff1c291 100644
 --- a/src/libs/mu/getTerrainData.ts
 +++ b/src/libs/mu/getTerrainData.ts
-@@ -36,5 +36,4 @@ import {
+@@ -35,6 +35,7 @@ import {
+   readOJZBufferAsJPEGBuffer,
  } from '../../common/utils';
++import { terrainPlan } from './sharedTerrain';
++import { readTerrainInputs } from './terrainLayers';
  import { consumeTerrainFile, terrainFilesFor } from './prefetchWorld';
 -import { unpackTerrainLight } from './unpackTerrainLight';
  import {
    parseTerrainBulk,
-@@ -95,4 +94,9 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
-   // The five terrain files and the tiles go out together; a prefetch started
-   // on the gate trigger / warp request is the same promise (prefetchWorld.ts).
-+  // One URL may supply several slots. Consume the prefetched promise once
-+  // and keep the original slot order, including substitutions on Noria.
-+  const names = terrainFilesFor(map);
-+  const files = new Set(names);
-+  const reads = new Map([...files].map(file => [file, consumeTerrainFile(file, files)] as const));
-   const [
-     terrainAttributeBytes,
-@@ -102,5 +106,5 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
-     objsBuffer,
-     ...tileBytes
--  ] = await Promise.all(terrainFilesFor(map).map(consumeTerrainFile));
-+  ] = await Promise.all(names.map(name => reads.get(name)!));
+@@ -88,130 +89,75 @@ function GetTerrainIndex(x: number, y: number) {
+ export type PreparedTerrain = Awaited<ReturnType<typeof prepareTerrain>>;
 
-   // Height, attributes, tile mapping and the object list are pure typed-array
-@@ -118,100 +122,62 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+-export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
++export async function prepareTerrain(scene: Scene, map: ENUM_WORLD, pos?: { x: number; y: number }) {
+   // Blood / Chaos Castle instances all read one folder (worldAssets.ts).
+   const worldNum = assetWorldNum(map);
+   const textureNames = getTilesList(map);
+-
+-  // The five terrain files and the tiles go out together; a prefetch started
+-  // on the gate trigger / warp request is the same promise (prefetchWorld.ts).
+-  const [
+-    terrainAttributeBytes,
+-    terrainHeightBytes,
+-    terrainMappingBytes,
+-    terrainLightBytes,
+-    objsBuffer,
+-    ...tileBytes
+-  ] = await Promise.all(terrainFilesFor(map).map(consumeTerrainFile));
+-
+-  // Height, attributes, tile mapping and the object list are pure typed-array
+-  // work - no engine, no DOM - so they run in a worker (todo C8) instead of
+-  // blocking the frame for the length of a map change. The client falls back
+-  // to running them inline if the worker is unavailable.
+-  const bulk = await parseTerrainBulk(
+-    map,
+-    terrainHeightBytes,
+-    terrainAttributeBytes,
+-    terrainMappingBytes,
+-    objsBuffer
++  const names = terrainFilesFor(map);
++  const { bulk, terrainLightBytes, tileBytes } = await readTerrainInputs(
++    names, consumeTerrainFile,
++    (height, att, mapping, objects) => parseTerrainBulk(map, height, att, mapping, objects),
++    terrainPlan(names, pos)
+   );
+
    const lightName = `World${worldNum}/TerrainLight.OZJ`;
 
 -  let terrainTextures: Texture[] = [];
@@ -7794,14 +7834,14 @@ index 460281a2..32f8096e 100644
 +  throw [geometry, array, tiles, water, grass].find(r => r.status === 'rejected')!.reason;
  }
 
-@@ -228,5 +194,5 @@ function createTileArray(
+@@ -228,5 +174,5 @@ function createTileArray(
    return createTileTextureArray(
      scene,
 -    tileBytes.map(bytes => bytes.slice(24))
 +    tileBytes.map(bytes => bytes.subarray(24))
    ).catch((error: unknown) => {
      console.warn(
-@@ -248,5 +214,6 @@ function createTileTextures(
+@@ -248,5 +194,6 @@ function createTileTextures(
    // did decode on the GPU with nothing left holding it.
    return Promise.allSettled(
 -    textureNames.map((t, i) =>
@@ -7809,13 +7849,13 @@ index 460281a2..32f8096e 100644
 +    textureNames.map(async (t, i) =>
        createOZJTexture(
          scene,
-@@ -272,4 +239,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
+@@ -272,4 +219,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
    prepared.tileArray?.texture.dispose();
    disposeTerrainWaterFrames(prepared.waterFrames);
 +  prepared.grassCards.ramp?.dispose();
  }
 
-@@ -303,14 +271,13 @@ export async function getTerrainData(
+@@ -303,14 +251,13 @@ export async function getTerrainData(
    updateTerrainHeightMap(scene, terrainHeight);
 
 -  const terrain = createGroundMesh('_world_' + worldNum, scene, ground);
@@ -7834,7 +7874,7 @@ index 460281a2..32f8096e 100644
 -
    terrain.metadata = {
      terrain: true,
-@@ -492,5 +459,6 @@ export async function getTerrainData(
+@@ -492,5 +439,6 @@ export async function getTerrainData(
 
      if (groundChanged) {
 -      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions);
@@ -7842,7 +7882,7 @@ index 460281a2..32f8096e 100644
 +      for (const block of terrain.subMeshes) block.refreshBoundingInfo(ground.positions);
        terrain.updateVerticesData(VertexBuffer.NormalKind, ground.normals);
      }
-@@ -635,12 +603,11 @@ const xd = xf - xi;
+@@ -635,12 +583,11 @@ const xd = xf - xi;
      if (lit) return lightScratch;
 
 -    const light = terrainLight[GetTerrainIndex(~~x, ~~y)];
@@ -7960,12 +8000,12 @@ index a9ca3fcd..433a8a78 100644
      if (!bytes) continue;
 
 diff --git a/src/libs/mu/prefetchWorld.ts b/src/libs/mu/prefetchWorld.ts
-index e2508f2e..318850ff 100644
+index e2508f2e..914d7974 100644
 --- a/src/libs/mu/prefetchWorld.ts
 +++ b/src/libs/mu/prefetchWorld.ts
 @@ -1,2 +1,4 @@
 +import { terrainPrefetch } from './terrainPrefetch';
-+import { sharedTerrainImage } from './sharedTerrain';
++import { sharedTerrainImage, terrainPlan } from './sharedTerrain';
  import { ENUM_WORLD } from '../../common';
  import { downloadDataBytesBuffer } from '../../common/utils';
 @@ -4,30 +6,18 @@ import { getTilesList } from '../../common/terrain/getTilesList';
@@ -8011,13 +8051,15 @@ index e2508f2e..318850ff 100644
 +export const consumeTerrainFile = terrain.consume;
 
  /** The five terrain files and the tile textures of one world, in load order. */
-@@ -47,6 +37,4 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
+@@ -46,7 +36,5 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
+ }
 
- export function prefetchWorldTerrain(map: ENUM_WORLD): void {
+-export function prefetchWorldTerrain(map: ENUM_WORLD): void {
 -  for (const file of terrainFilesFor(map)) {
 -    fetchTerrainFile(file).catch(() => {});
 -  }
-+  terrain.hint(map, terrainFilesFor);
++export function prefetchWorldTerrain(map: ENUM_WORLD, pos?: { x: number; y: number }): void {
++  terrain.hint(map, terrainFilesFor, files => terrainPlan(files, pos));
  }
 diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
 index f541bcb8..86e5c220 100644

@@ -129,8 +129,13 @@ export function downloadCatalog(root: string) {
     const tile = /^game-assets\/(World\d+)\/((?:Tile\w+|TerrainLight)\.OZJ)$/.exec(path);
     if (tile) {
       const catalog = 'munew-terrain/' + tile[1] + '.json';
-      const files = read(catalog)?.files as Record<string, unknown> | undefined;
-      const item = files?.[tile[2]];
+      const index = read(catalog);
+      const files = index?.files as Record<string, unknown> | undefined;
+      // A slot unused by the entire map shares its same-size representative's
+      // pack. If that pack fails, the downloader still owns both originals.
+      const alias = Array.isArray(index?.layers) && index.layers[1]?.[tile[2]];
+      const item = files?.[tile[2]] ?? (typeof alias === 'string' && /^Tile\w+\.OZJ$/.test(alias)
+        ? files?.[alias] : undefined);
       if (Array.isArray(item) && typeof item[0] === 'string' && /^[a-f0-9]{32}$/.test(item[0]))
         return record('munew-terrain/' + item[0] + '.bin', catalog);
     }

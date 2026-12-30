@@ -352,7 +352,7 @@ async function runLoad(
     }
     let prepared: PreparedTerrain;
     try {
-      prepared = await prepareTerrain(world.scene, map);
+      prepared = await prepareTerrain(world.scene, map, pos ?? maps.spawn(map));
     } catch (error) {
       if (serial === warpSerial && !world.scene.isDisposed) failWarp(world, map, oldMap, error, pos, attempt);
       return;

@@ -118,12 +118,14 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
     if assets:
         pack_rig(WORK)
         pack_art(WORK)
+        textures = pack_gear(WORK) if shared_gear else None
         if shared_models:
-            pack_models(WORK)
+            if textures:
+                pack_models(WORK, gear_textures=textures)
+            else:
+                pack_models(WORK)
         if shared_terrain:
             pack_terrain(WORK)
-        if shared_gear:
-            pack_gear(WORK)
     STATE.write_text(json.dumps({"assets": assets, "files": hashes,
                                  "shared_models": shared_models, "shared_terrain": shared_terrain,
                                  "shared_gear": shared_gear}), encoding="utf-8")

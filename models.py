@@ -384,10 +384,16 @@ def external_groups(sources):
     return eligible
 
 
-def publish_images(dest, selected, chunks):
+def publish_images(dest, selected, chunks, gear_textures):
     """Recheck owners after pruning. No consumer can fetch another model's image."""
     groups = image_sets((p, e.parts) for p, e in selected.items())
-    members = {key: sorted(keys) for keys in groups.values() for key in keys}
+    # A gear image already in memory cannot supply its neighbours in an atlas.
+    # Keep the other images bundled, with no change to a models-only build.
+    members = {}
+    for keys in groups.values():
+        other = sorted(k for k in keys if k not in gear_textures)
+        for key in keys:
+            members[key] = [key] if key in gear_textures else other
     emitted = {}
     for path, entry in selected.items():
         raw = checked_model(path, entry.sha)
@@ -410,7 +416,7 @@ def publish_images(dest, selected, chunks):
                           for at, n, k in entry.parts]
 
 
-def pack_models(client):
+def pack_models(client, *, gear_textures=frozenset()):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-models'
     if public.is_symlink() or root.is_symlink() or dest.is_symlink():
@@ -489,7 +495,7 @@ def pack_models(client):
         chunks.add(name)
         selected.update(entries)
 
-    publish_images(dest, selected, chunks)
+    publish_images(dest, selected, chunks, gear_textures)
     for path, entry in selected.items():
         manifests[path.parent.name + '.json'][path.name] = entry
 

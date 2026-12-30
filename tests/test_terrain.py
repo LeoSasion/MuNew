@@ -1,5 +1,6 @@
 """Local cache checks using synthetic OZJ-like byte streams only."""
 import gzip
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
@@ -27,6 +28,44 @@ class TerrainTests(unittest.TestCase):
 
     def index(self, world):
         return json.loads((self.dest / (world.name + '.json')).read_bytes())
+
+    def test_usage_preserves_sizes_duplicate_names_and_mixed_resolutions(self):
+        usage = dict(slots=['A', 'A', 'B', 'C', 'D'], cells=[2] * 16)
+        sizes = dict(A=128, B=256, C=256, D=128)
+        self.assertEqual(terrain.layer_plan(usage, sizes), [usage['cells'], {'C': 'B', 'D': 'A'}])
+        self.assertIsNone(terrain.layer_plan(usage, {'A': 128}))
+        for cells in ([1] * 15, [0] * 16, [32] * 16, [None] * 16):
+            self.assertIsNone(terrain.layer_plan(dict(usage, cells=cells), sizes))
+
+    @unittest.skipUnless(terrain.Image, 'Requires Pillow')
+    def test_filter_before_packing_and_retain_originals(self):
+        names = ['TileRock01.OZJ', 'TileRock02.OZJ', 'TileRock03.OZJ']
+        for i, name in enumerate(names):
+            data = BytesIO()
+            terrain.Image.new('RGB', (256, 256), (i, 34, 55)).save(data, 'JPEG')
+            (self.a / name).write_bytes(bytes(24) + data.getvalue())
+        originals = [(self.a / name).read_bytes() for name in names]
+        usage = {'World1': dict(slots=names, cells=[1] * 15 + [4])}
+        with patch.object(terrain, 'terrain_usage', return_value=usage):
+            terrain.pack_terrain(self.root)
+            index = self.index(self.a)
+            self.assertEqual(index['layers'][1], {names[1]: names[2]})
+            self.assertNotIn(names[1], index['files'])
+            self.assertIn(names[0], index['files'])
+            self.assertIn(names[2], index['files'])
+            self.assertEqual(originals, [(self.a / name).read_bytes() for name in names])
+            (self.a / names[0]).write_bytes(b'bad')
+            terrain.pack_terrain(self.root)
+            self.assertNotIn('layers', self.index(self.a))
+            self.assertIn(names[1], self.index(self.a)['files'])
+
+    def test_missing_scanner_does_not_require_node_or_skip_files(self):
+        (self.root / 'src/maps').mkdir(parents=True)
+        (self.root / 'src/maps/layers.ts').touch()
+        with patch.object(terrain.subprocess, 'run', side_effect=FileNotFoundError):
+            terrain.pack_terrain(self.root)
+        self.assertNotIn('layers', self.index(self.a))
+        self.assertIn('TileGrass01.OZJ', self.index(self.a)['files'])
 
     def test_deduplication_and_exact_split_reassembly(self):
         (self.a / 'TileRock01.OZJ').write_bytes(bytes(24) + b'\xff\xd8' + b'x' * 3000)

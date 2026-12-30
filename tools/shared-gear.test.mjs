@@ -8,7 +8,7 @@ const paths = ['Helm', 'Armor', 'Pant'].map(slot => root + slot + 'Class01.glb')
 const sha = data => createHash('sha256').update(data).digest('hex');
 const misses = [undefined, undefined, undefined];
 
-function fixture(count, relative) {
+function fixture(count, relative, image) {
   // Include repeated rows, a shared section and a different prefix per slot.
   const stride = 32, unique = Buffer.alloc(count * stride);
   for (let i = 0; i < unique.length; i++) unique[i] = (i * 3 + (i >> 5)) % 251;
@@ -29,11 +29,15 @@ function fixture(count, relative) {
   for (const [a, b] of [[0, 12], [12, 16], [16, tail], [tail, 32]]) {
     for (let i = 0; i < count; i++) payload.push(unique.subarray(i * stride + a, i * stride + b));
   }
-  const originals = paths.map((_, i) => Buffer.concat([payload[0].subarray(i, i + 1), rows]));
+  const originals = paths.map((_, i) => Buffer.concat([payload[0].subarray(i, i + 1), rows, ...(image ? [image] : [])]));
   const files = Object.fromEntries(paths.map((path, i) =>
-    [path.slice(root.length), [originals[i].length, sha(originals[i]), [i, 3]]]));
+    [path.slice(root.length), [originals[i].length, sha(originals[i]), image ? [i, 3, 4] : [i, 3]]]));
   const layout = [1, 1, 1, [rows.length, stride, count]];
   if (relative) layout[3].push(1);
+  if (image) {
+    layout.push(image.length);
+    payload.push(image);
+  }
   const head = Buffer.from(JSON.stringify([layout, files]));
   const size = Buffer.alloc(4);
   size.writeUInt32LE(head.length);
@@ -43,8 +47,8 @@ function fixture(count, relative) {
   return { entry, raw, originals, start: 4 + head.length };
 }
 
-async function setup(t, count = 256, search = '?sharedGear=1', relative = false) {
-  const data = fixture(count, relative);
+async function setup(t, count = 256, search = '?sharedGear=1', relative = false, image) {
+  const data = fixture(count, relative, image);
   const calls = [];
   globalThis.location = { search };
   t.after(() => { delete globalThis.location; });
@@ -158,4 +162,112 @@ test('a predownloaded set serves each single swap entirely from CacheStorage', a
   t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
   for (const [i, path] of paths.entries()) assert.ok(data.originals[i].equals(await sharedGear(path)));
   assert.deepEqual(calls, []);
+});
+
+const both = '?sharedGear=1&sharedModels=1';
+
+async function gearWithImage(t, search = both, malformed = false) {
+  // A 2x2 lossless WebP with a trailing RIFF chunk for realistic block sizes.
+  const icon = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQ7yr0of+BiOh/AAA=', 'base64');
+  const extra = Buffer.alloc(4096);
+  extra.write('JUNK');
+  extra.writeUInt32LE(extra.length - 8, 4);
+  extra.write(t.name, 8);
+  const image = Buffer.concat([icon, extra]);
+  if (!malformed) image.writeUInt32LE(image.length - 8, 4);
+  const gear = await setup(t, 256, search, true, image);
+  const digests = [];
+  const digest = crypto.subtle.digest.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, 'digest', (algorithm, bytes) => {
+    const pending = digest(algorithm, bytes);
+    if (bytes.byteLength === image.length) digests.push(pending);
+    return pending;
+  });
+  return { ...gear, image, digests };
+}
+
+test('verified gear supplies a shared NPC texture without an image request', async t => {
+  const { image, digests, load, calls, data } = await gearWithImage(t);
+  const slots = await load();
+  assert.ok(slots.every((bytes, i) => data.originals[i].equals(bytes)));
+  assert.equal(calls.length, 2);
+  assert.equal(digests.length, 1);
+  slots.forEach(bytes => bytes.fill(0));
+  await digests[0];
+  const { gearImage } = await import('../client/src/common/texturePool.ts');
+  const key = sha(image).slice(0, 32);
+  const stored = gearImage(key, image.length);
+  assert.ok(image.equals(stored));
+  assert.equal(stored.buffer.byteLength, image.length);
+
+  const body = Buffer.alloc(64 + image.length);
+  body.write('glTF');
+  const packed = gzipSync(body), id = sha(packed).slice(0, 32);
+  const original = Buffer.from(body);
+  image.copy(original, 64);
+  const recipe = [sha(original), id, original.length, [[64, image.length, key]]];
+  fetch.mock.mockImplementation(async url => {
+    if (url === './munew-models/NPC.json') return new Response(JSON.stringify({ 'BloodCastle01.glb': recipe }));
+    if (url === './munew-models/' + id + '.bin') return new Response(packed);
+    throw Error('unexpected URL');
+  });
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?gear');
+  assert.ok(original.equals(await sharedModel('./game-assets/NPC/BloodCastle01.glb')));
+  assert.deepEqual(fetch.mock.calls.slice(2).map(call => call.arguments[0]),
+    ['./munew-models/NPC.json', './munew-models/' + id + '.bin']);
+});
+
+for (const reason of ['models disabled', 'broken container', 'failed slot checksum']) {
+  test('skip gear texture hashing for ' + reason, async t => {
+    const { load, data, digests } = await gearWithImage(t,
+      reason === 'models disabled' ? '?sharedGear=1' : both, reason === 'broken container');
+    if (reason === 'failed slot checksum') {
+      data.raw[data.start]++;
+      const packed = gzipSync(data.raw);
+      data.entry[0] = sha(packed).slice(0, 32);
+      data.entry[2] = packed.length;
+      assert.deepEqual(await load(), misses);
+    } else {
+      assert.ok((await load()).every((bytes, i) => data.originals[i].equals(bytes)));
+    }
+    assert.equal(digests.length, 0);
+  });
+}
+
+test('gear image pool enforces size bounds and evicts by bytes above 1 MiB', async () => {
+  const { rememberGearImage, gearImage, dropGearImage } = await import('../client/src/common/texturePool.ts?bytes');
+  const max = 256 * 1024;
+  for (const n of [2047, max + 1]) {
+    const data = Buffer.alloc(n);
+    await rememberGearImage(data);
+    assert.equal(gearImage(sha(data).slice(0, 32), n), undefined);
+  }
+  const blocks = [0, 1, 2, 3].map(i => Buffer.alloc(max, i));
+  const keys = blocks.map(data => sha(data).slice(0, 32));
+  for (const data of blocks) await rememberGearImage(data);
+  const previous = gearImage(keys[0], max);
+  assert.ok(blocks[0].equals(previous));
+  // Replacing a key neither doubles its cost nor lets a stale reader evict it.
+  await rememberGearImage(Buffer.from(blocks[0]));
+  dropGearImage(keys[0], previous);
+  for (const [i, key] of keys.entries()) assert.ok(blocks[i].equals(gearImage(key, max)));
+  await rememberGearImage(Buffer.alloc(2048));
+  assert.equal(gearImage(keys[0], max), undefined);
+  assert.ok(blocks[1].equals(gearImage(keys[1], max)));
+});
+
+test('gear image pool keeps 64 keys and refreshes only matching reads', async () => {
+  const { rememberGearImage, gearImage } = await import('../client/src/common/texturePool.ts?count');
+  const keys = [];
+  for (let i = 0; i < 64; i++) {
+    const data = Buffer.alloc(2048, i);
+    await rememberGearImage(data);
+    keys.push(sha(data).slice(0, 32));
+  }
+  assert.ok(gearImage(keys[0], 2048));
+  assert.equal(gearImage(keys[1], 2049), undefined);
+  await rememberGearImage(Buffer.alloc(2048, 64));
+  assert.equal(gearImage(keys[1], 2048), undefined);
+  assert.ok(gearImage(keys[0], 2048));
+  for (const key of keys.slice(2)) assert.ok(gearImage(key, 2048));
 });

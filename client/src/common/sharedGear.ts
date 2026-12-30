@@ -1,4 +1,5 @@
 import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
+import { rememberGearImage } from './texturePool.ts';
 
 const root = './munew-gear/';
 const player = './game-assets/Player/';
@@ -8,6 +9,7 @@ const limit = 1024 * 1024;
 const params = new URLSearchParams(globalThis.location?.search);
 const enabled = params.get('sharedGear') === '1' && !params.has('nogz') &&
   typeof DecompressionStream !== 'undefined' && !!globalThis.crypto?.subtle;
+const shareImages = enabled && params.get('sharedModels') === '1';
 
 type Entry = [key: string, size: number, packed: number, costs: number[]];
 type Catalog = { sets: Record<string, Entry>; bytes: number };
@@ -102,6 +104,19 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
   return result;
 }
 
+// The pack keeps each embedded image in its own literal block. Only
+// consider complete WebP containers, never scan a mesh for embedded magic.
+function webp(block: Uint8Array) {
+  if (block.length < 20 || block[0] !== 82) return false;
+  const view = new DataView(block.buffer, block.byteOffset, 20);
+  // RIFF / WEBP followed by VP8, VP8L or VP8X.
+  const kind = view.getUint32(12);
+  const chunk = view.getUint32(16, true);
+  return view.getUint32(0) === 0x52494646 && view.getUint32(4, true) === block.length - 8 &&
+    view.getUint32(8) === 0x57454250 && (kind === 0x56503820 || kind === 0x5650384c || kind === 0x56503858) &&
+    chunk > 0 && chunk + (chunk & 1) <= block.length - 20;
+}
+
 async function restore(data: Uint8Array, names: Requests) {
   const start = 4 + new DataView(data.buffer, data.byteOffset, data.length).getUint32(0, true);
   check(start <= data.length && start <= 64 * 1024);
@@ -110,6 +125,7 @@ async function restore(data: Uint8Array, names: Requests) {
   check(Object.keys(files).length <= slots.length);
   const parts = blocks(data, start, layout);
   const models: Models = new Map();
+  const images = shareImages ? new Set<Uint8Array>() : undefined;
   let remaining = limit;
   await Promise.all([...names.keys()].map(async name => {
     const [size, hash, ids] = files[name];
@@ -120,12 +136,17 @@ async function restore(data: Uint8Array, names: Requests) {
     let cursor = 0;
     for (const id of ids) {
       check(Number.isInteger(id) && id >= 0 && id < parts.length);
+      if (images && typeof layout[id] === 'number' && webp(parts[id])) images.add(parts[id]);
       out.set(parts[id], cursor);
       cursor += parts[id].length;
     }
     check(cursor === size && await matchesSha256(out, hash));
     models.set(name, out);
   }));
+  // Only publish verified blocks. The pool copies eligible ranges before
+  // hashing so equipment never has to wait for this optional reuse.
+  if (images) for (const image of images)
+    void rememberGearImage(image).catch(() => {});
   return models;
 }
 

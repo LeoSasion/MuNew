@@ -157,3 +157,78 @@ test('speculation holds two slots without delaying a nearby model or reviving an
   pump(0);
   assert.deepEqual(active, [0, 1, 2, 3, 1]);
 });
+
+function heading(t) {
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
+  const { regions, pump } = setup();
+  // At (124, 128) the west cell is 60 units away, east is 68,
+  // and the far cell is 100. Only the first two are in the warm band.
+  regions.add('west', 33, 1);
+  regions.add('east', 38, 1);
+  regions.add('both', 33, 1);
+  regions.add('both', 38, 1);
+  regions.add('outside', 39, 1);
+  return { regions, pump, step: ms => { time += ms; } };
+}
+
+test('motion ranks all eligible placements without admitting cells beyond the warm ring', t => {
+  const { regions, pump, step } = heading(t);
+  assert.deepEqual(pump(123, 128, 40, false), []);
+  step(12);
+  assert.deepEqual(pump(124, 128), ['both', 'west']);
+  assert.equal(regions.blocking, false);
+  regions.finish('west');
+  regions.finish('both');
+  assert.deepEqual(pump(124, 128), ['east']);
+  assert.equal(regions.waiting, 1);
+});
+
+test('a reversal replaces the heading immediately and does not override save-data', t => {
+  const { pump, step } = heading(t);
+  pump(123, 128, 40, false);
+  step(12);
+  assert.deepEqual(pump(125, 128, 40, false), []);
+  step(12);
+  assert.deepEqual(pump(124, 128), ['west', 'both']);
+});
+
+test('stationary frames expire movement, even when camera orientation changes', t => {
+  const { regions, pump, step } = heading(t);
+  pump(123, 128, 40, false);
+  step(16);
+  pump(124, 128, 40, false);
+  const starts = [];
+  step(300);
+  regions.pump({ x: 124, z: 128, yaw: Math.PI }, 40, true, item => starts.push(item));
+  assert.deepEqual(starts, ['west', 'both']);
+});
+
+test('a throttled tick, teleport or cleared scene never projects a stale heading', t => {
+  const { regions, pump, step } = heading(t);
+  pump(123, 128, 40, false);
+  step(500);
+  assert.deepEqual(pump(124, 128), ['west', 'both']);
+  regions.clear();
+  regions.add('west', 33, 1);
+  regions.add('east', 38, 1);
+  step(16);
+  assert.deepEqual(pump(125, 128), ['west', 'east']);
+  regions.clear();
+  regions.add('outside', 63, 1);
+  pump(80, 128, 40, false);
+  regions.add('west', 33, 1);
+  regions.add('east', 38, 1);
+  step(16);
+  assert.deepEqual(pump(124, 128), ['west', 'east']);
+});
+
+test('heading leaves the near queue and its distance order alone', t => {
+  const { regions, pump, step } = heading(t);
+  pump(123, 128, 40, false);
+  regions.add('near east', 37, 1);
+  regions.add('near west', 34, 1);
+  step(16);
+  assert.deepEqual(pump(124, 128), ['near west', 'near east']);
+  assert.equal(regions.blocking, true);
+});

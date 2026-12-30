@@ -151,7 +151,14 @@ def build_group(paths):
     if choices:
         data, size = min(choices, key=lambda choice: len(choice[0]))
         if len(data) + 512 < sum(costs):
-            return data, size, costs
+            # Report only complete WebP blocks present in a published pack.
+            images = {digest(block)[:32] for _, _, pieces in originals.values()
+                      for kind, _, block in pieces if kind == 3 and 2048 <= len(block) <= 256 * 1024
+                      and block[:4] == b'RIFF' and block[8:12] == b'WEBP'
+                      and block[12:16] in (b'VP8 ', b'VP8L', b'VP8X')
+                      and LENGTH.unpack_from(block, 16)[0] <= len(block) - 20
+                      and LENGTH.unpack_from(block, 4)[0] == len(block) - 8}
+            return data, size, costs, images
 
 
 def pack_gear(client):
@@ -169,6 +176,7 @@ def pack_gear(client):
             groups[prefix + family, number][SLOTS.index(slot)] = path
 
     indexes = defaultdict(dict)
+    textures = set()
     active, original, total = {}, 0, 0
     for (family, number), paths in groups.items():
         if len(paths) < 3:
@@ -176,7 +184,8 @@ def pack_gear(client):
         result = build_group(paths)
         if not result:
             continue
-        data, size, costs = result
+        data, size, costs, images = result
+        textures.update(images)
         key = digest(data)[:32]
         publish(dest / (key + '.bin'), data)
         active[key + '.bin'] = 1
@@ -204,3 +213,4 @@ def pack_gear(client):
                     path.unlink()
     count = sum(map(len, indexes.values()))
     print(f'Equipment: {count} sets, full sets gzip {original} -> {total} bytes including indexes')
+    return textures

@@ -1,3 +1,4 @@
+import { dropGearImage, gearImage } from './texturePool.ts';
 import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
 import { decodeSized, matchesSha256 } from './sharedCache.ts';
 import { type Recipe, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
@@ -113,14 +114,19 @@ async function restore(entry: Recipe) {
   const id = typeof body === 'string' ? body : body[0];
   const [source, ...tiles] = await Promise.all([
     bodies.get(id, bodySize(body, size)),
-    ...parts.map(part => typeof part[2] === 'string' ? images.get(part[2], imageSize(part)) : undefined),
+    ...parts.map(part => typeof part[2] === 'string'
+      ? gearImage(part[2], imageSize(part)) ?? images.get(part[2], imageSize(part))
+      : undefined),
   ] as const);
   const model = restoreModel(entry, source, tiles);
   if (model && await matchesSha256(model, sha)) return model;
   bodies.drop(id, source);
   for (const [i, [, , key]] of parts.entries()) {
     const image = tiles[i];
-    if (typeof key === 'string' && image) images.drop(key, image);
+    if (typeof key === 'string' && image) {
+      images.drop(key, image);
+      dropGearImage(key, image);
+    }
   }
 }
 
@@ -145,7 +151,8 @@ async function singleIsCheaper(path: string, entry: Recipe, worker: boolean) {
     const counted = new Set<string>();
     for (const part of parts) {
       const key = part[2];
-      if (typeof key !== 'string' || counted.has(key) || !images.has(key)) continue;
+      if (typeof key !== 'string' || counted.has(key) ||
+          (!images.has(key) && !gearImage(key, imageSize(part)))) continue;
       counted.add(key);
       saved += imageSize(part);
     }
@@ -180,7 +187,8 @@ export async function primeMapBody(world: number, type: number, current?: () => 
     const entry = (await catalog(folder))?.[name];
     if (!valid(entry)) return false;
     const [, body, size, parts] = entry;
-    if (!parts.some(part => typeof part[2] === 'string' && !images.has(part[2]))) return false;
+    if (!parts.some(part => typeof part[2] === 'string' &&
+        !images.has(part[2]) && !gearImage(part[2], imageSize(part)))) return false;
     const id = typeof body === 'string' ? body : body[0];
     // A costly bundle is worth requesting only once the loader knows
     // which members are actually needed.

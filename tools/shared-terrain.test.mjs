@@ -165,3 +165,44 @@ test('a partial tile list can use a pack already in CacheStorage', async t => {
   assert.ok(tile.equals(await load(path, new Set([path]))));
   assert.deepEqual(calls, ['./munew-terrain/World1.json']);
 });
+
+test('an in-flight full pack and its verified result can supply a partial selection', async t => {
+  const { sharedTerrainImage: load, calls } = await setup(t);
+  const [a, b] = await Promise.all([load(path, files), load(other, new Set([other]))]);
+  assert.ok(tile.equals(a) && light.equals(b));
+  assert.ok(tile.equals(await load(path, new Set([path]))));
+  assert.equal(calls.length, 2);
+});
+
+test('landing hints share the catalog and do not read tiles', async t => {
+  const { terrainPlan, index, calls, sharedTerrainImage: load } = await setup(t);
+  index.layers = [Array(16).fill(1), { 'TileRock01.OZJ': 'TileGrass01.OZJ' }];
+  const plan = await terrainPlan(['World1/a', 'b', 'c', other, 'e', path, 'World1/TileRock01.OZJ']);
+  assert.deepEqual(plan, { order: [path], aliases: [0, 0] });
+  assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+  assert.ok(tile.equals(await load(path, files)));
+  assert.equal(calls.length, 2);
+  version.id = '097d';
+  assert.equal(terrainPlan(['World2/a']), undefined);
+});
+
+test('a newly fetched private pack survives its first trim until later hints can use it', async t => {
+  const { sharedTerrainImage: load, responses, calls } = await setup(t);
+  const bytes = Buffer.alloc(2 * 1024 * 1024, 17);
+  const compressed = gzipSync(bytes);
+  const sha = hex(bytes);
+  const read = n => {
+    const url = 'World' + n + '/TerrainLight.OZJ';
+    return load(url, new Set([url]));
+  };
+  for (let n = 1; n <= 5; n++) {
+    const record = [String(n).repeat(32), bytes.length, sha, bytes.length, 0, 16384, n < 5 ? 3 : 1];
+    responses.push(() => Response.json({ files: { 'TerrainLight.OZJ': record } }), () => new Response(compressed));
+    assert.ok(bytes.equals(await read(n)));
+  }
+  assert.ok(bytes.equals(await read(5)));
+  assert.equal(calls.length, 10);
+  responses.push(() => new Response(compressed));
+  assert.ok(bytes.equals(await read(1)));
+  assert.equal(calls.length, 11);
+});

@@ -279,3 +279,24 @@ test('defers the shared icon list until selected, validates and reuses it', asyn
   }
   assert.equal(stored.size, 0);
 });
+
+test('unused terrain rows share the representative pack only under shared terrain', t => {
+  const { write, dist } = fixture(t);
+  const pack = gzipSync('tile pack'), key = digest(pack).slice(0, 32);
+  write('munew-terrain/' + key + '.bin', pack);
+  write('munew-terrain/World1.json', JSON.stringify({
+    files: { 'TileRock01.OZJ': [key] },
+    layers: [Array(16).fill(1), { 'TileGrass01.OZJ': 'TileRock01.OZJ', 'TileWater01.OZJ': '../bad' }],
+  }));
+  const c = downloadCatalog(dist);
+  const dir = 'game-assets/World1/';
+  const rows = ['TileGrass01.OZJ', 'TileRock01.OZJ'].map(name => [name, 100, 0, c.replacement(dir + name)]);
+  assert.equal(c.replacement(dir + 'TileWater01.OZJ'), undefined);
+  const groups = [{ id: 'map:1', dirs: [['./' + dir, rows]] }];
+  const plan = terrain => downloadPlan({ variants: c.variants, groups }, groups, { terrain }, () => false);
+  assert.equal(plan(false).total, 200);
+  const cached = plan(true);
+  assert.equal(cached.jobs.size, 1);
+  assert.equal(cached.jobs.get('./munew-terrain/' + key + '.bin').originals.size, 2);
+  assert.equal(cached.catalogs.size, 1);
+});

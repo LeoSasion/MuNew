@@ -12,6 +12,7 @@ vi.mock('../../common/terrain/getTilesList', () => ({ getTilesList: () => ['a', 
 vi.mock('../../common/utils', () => ({
   createOZJTexture: io.tiles, readOJZBufferAsJPEGBuffer: io.light,
 }));
+vi.mock('./sharedTerrain', () => ({ terrainPlan: () => undefined }));
 vi.mock('./prefetchWorld', () => ({
   terrainFilesFor: io.files, consumeTerrainFile: io.consume,
 }));

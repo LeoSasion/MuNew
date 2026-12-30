@@ -45,7 +45,10 @@ export function terrainPrefetch(read: Read) {
     for (const [url, entry] of entries) if (entry.ready && !keep.has(url)) entries.delete(url);
   }
 
-  function hint<T extends number>(map: T, list: (map: T) => string[]) {
+  function hint<T extends number>(
+    map: T, list: (map: T) => string[],
+    plan?: (files: string[]) => Promise<{ order: string[] } | undefined> | undefined
+  ) {
     if (map === target) return; // Login may hint the same world every frame.
     const files = list(map);
     target = map;
@@ -53,11 +56,21 @@ export function terrainPrefetch(read: Read) {
     prune(wanted);
     // The scenery warmer also needs the object list. Start it immediately,
     // plus one image that needn't wait for the first gzip probe.
+    const pending = plan?.(files);
+    const owner = wanted;
     waiting = new Set([
       ...files.filter(f => f.endsWith('.obj')),
       ...files.filter(f => f.endsWith('/TerrainLight.OZJ')),
-      ...files,
+      ...(pending ? files.slice(0, 5) : files),
     ]);
+    if (pending) {
+      const addTiles = (hint?: { order: string[] }) => {
+        if (wanted !== owner) return; // consumed or superseded during the catalog read
+        for (const file of hint?.order ?? files.slice(5)) waiting.add(file);
+        pump();
+      };
+      pending.then(addTiles, () => addTiles());
+    }
     pump();
   }
 
