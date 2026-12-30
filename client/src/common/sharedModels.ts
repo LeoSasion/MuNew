@@ -1,10 +1,12 @@
+import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
 import { decodeSized, matchesSha256 } from './sharedCache.ts';
 import { type Recipe, bodySize, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
-type Catalog = Record<string, unknown>;
+const previous = new Map<string, Promise<Catalog | undefined>>();
+const matchLocal = (path: string) => caches.match(path, { cacheName: 'mu-assets-v1' });
 
 export const sharedModelsEnabled = (() => {
   if (typeof location === 'undefined' || typeof DecompressionStream === 'undefined' ||
@@ -25,20 +27,6 @@ async function read(path: string) {
   if (!response.ok || !response.body || response.headers.get('content-type')?.includes('text/html'))
     throw Error('Missing model cache entry');
   return response;
-}
-
-async function decodeCatalog(response: Response): Promise<Catalog> {
-  let value = await response.json();
-  if (typeof value?.gzip === 'string') {
-    const { size, gzip } = value;
-    if (!Number.isSafeInteger(size) || size < 1 || size > 1024 * 1024 || gzip.length > size)
-      throw Error('Invalid model catalog size');
-    const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
-    const json = await decodeSized(new Response(data), size, true);
-    value = JSON.parse(new TextDecoder().decode(json));
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid model catalog');
-  return value;
 }
 
 function catalog(folder: string, entering = false) {
@@ -113,7 +101,7 @@ function chunkCache(limit: number, packed: boolean) {
     }
   }
 
-  return { get, drop };
+  return { get, drop, has: (key: string) => pending.has(key) || ready.has(key) };
 }
 
 async function restore(entry: Recipe) {
@@ -132,17 +120,64 @@ async function restore(entry: Recipe) {
   }
 }
 
-export async function sharedModel(path: string): Promise<Uint8Array | undefined> {
+// A bundle can be cheap for the full group but expensive for one prop.
+// Coalesce simultaneous consumers without waiting for a future frame.
+const demand = new Map<string, { path: string; multiple: boolean }>();
+
+async function singleIsCheaper(path: string, entry: Recipe, worker: boolean) {
+  const [, body, , parts] = entry;
+  if (typeof body === 'string' || body.length !== 4) return false;
+  const id = body[0], extra = body[3]!;
+  if (bodies.has(id)) return false;
+
+  const batch = demand.get(id) ?? { path, multiple: false };
+  if (batch.path !== path) batch.multiple = true;
+  demand.set(id, batch);
+  try {
+    await Promise.resolve();
+    if (batch.multiple || bodies.has(id)) return false;
+
+    let saved = 0;
+    const counted = new Set<string>();
+    for (const [, size, key] of parts) {
+      if (typeof key !== 'string' || counted.has(key) || !images.has(key)) continue;
+      counted.add(key);
+      saved += size;
+    }
+    if (extra - saved <= 512) return false;
+    // Never bypass a pre-downloaded bundle when working offline.
+    if (worker && await matchLocal(root + id + '.bin')) return false;
+    return !batch.multiple && !bodies.has(id);
+  } finally {
+    if (demand.get(id) === batch) demand.delete(id);
+  }
+}
+
+export async function sharedModel(path: string, sidecars = false): Promise<Uint8Array | undefined> {
   const match = /^\.\/game-assets\/(Object[0-9]+|Monster|NPC)\/([^/?#]+\.glb)$/.exec(path);
   if (!match || !sharedModelsEnabled) return;
   try {
     // Preserve the download screen's warmed URLs when its worker is active.
-    if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
-      const options = { cacheName: 'mu-assets-v1' };
-      if (await caches.match(path + '.gz', options) || await caches.match(path, options)) return;
+    const worker = !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
+    if (worker) {
+      if (await matchLocal(path + '.gz') || await matchLocal(path)) return;
     }
     const entry = (await catalog(match[1]))?.[match[2]];
     if (!valid(entry)) return;
+    if (worker) {
+      const folder = match[1];
+      let lookup = previous.get(folder);
+      if (!lookup) {
+        lookup = localCatalog(matchLocal, root + folder + '.json' + reuseSuffix);
+        previous.set(folder, lookup);
+      }
+      const old = (await lookup)?.[match[2]];
+      if (old) {
+        const bytes = await localModel(old, entry, matchLocal);
+        if (bytes) return bytes;
+      }
+    }
+    if (sidecars && await singleIsCheaper(path, entry, worker)) return;
     return await restore(entry);
   } catch {
     // Missing cache, older host, or damaged file: use normal gzip/GLB.

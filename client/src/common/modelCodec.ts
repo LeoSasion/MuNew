@@ -38,12 +38,30 @@ function binding(signature: unknown) {
   return result;
 }
 
+type Positions = { indices: Uint16Array; data: number; count: number; unit: number };
+
 type Table = {
   width: number; count: number; unique: number; unit: number;
-  ids: number; data: number; row: number; next: number;
+  ids: number; data: number; row: number; next: number; positions?: Positions;
 };
 
-export function decodeModelBody(source: Uint8Array, size: number): Uint8Array | undefined {
+// A position ID refers to the exact 12 input bytes, never a rounded value.
+// The same point can have different UVs, normals, joints or vertex colours.
+function positionMap(src: Uint8Array, start: number, rows: number, count: number) {
+  const indices = new Uint16Array(rows);
+  let next = 0;
+  for (let i = 0; i < rows; i++) {
+    const distance = src[start + i] | (count > 255 ? src[start + rows + i] << 8 : 0);
+    const id = distance ? next - distance : next++;
+    if (id < 0 || id >= count) return;
+    indices[i] = id;
+  }
+  if (next === count) return indices;
+}
+
+export function decodeModelBody(
+  source: Uint8Array, size: number, expectPositions?: boolean
+): Uint8Array | undefined {
   if (!integer(size, 28, maxModel) || !integer(source.length, 5, maxModel)) return;
   const length = new DataView(source.buffer, source.byteOffset, 4).getUint32(0, true);
   if (!integer(length, 1, Math.min(1024 * 1024, source.length - 4))) return;
@@ -62,18 +80,34 @@ export function decodeModelBody(source: Uint8Array, size: number): Uint8Array | 
   const tables: Table[] = [];
   let literal = 4 + length, bytes = 0;
   for (const layout of layouts) {
-    if (!Array.isArray(layout) || layout.length !== 4) return;
+    if (!Array.isArray(layout) || (layout.length !== 4 && layout.length !== 5)) return;
     const [width, count, unique, unit] = layout;
     if ((width !== 4 && !integer(width, 12, 64)) || !integer(count, 1, 262144) ||
         !integer(unique, 0, Math.min(65535, count - 1)) ||
         (unit !== width && unit !== 4 && unit !== 1) || width % unit) return;
     const ids = literal;
-    const data = ids + (unique ? count * (unique <= 255 ? 1 : 2) : 0);
-    literal = data + width * (unique || count);
+    const base = ids + (unique ? count * (unique <= 255 ? 1 : 2) : 0);
     bytes += width * count;
-    if (literal > source.length || bytes > size) return;
-    tables.push({ width, count, unique, unit, ids, data, row: 0, next: 0 });
+    if (bytes > size) return;
+    if (layout.length === 5) {
+      const n = layout[4];
+      if (![24, 28, 32, 36].includes(width) || (unit !== 1 && unit !== 4) ||
+          !integer(n, 1, unique - 1)) return;
+      const coords = base + unique * (n <= 255 ? 1 : 2);
+      const data = coords + 12 * n;
+      literal = data + (width - 12) * unique;
+      if (literal > source.length) return;
+      const indices = positionMap(source, base, unique, n);
+      if (!indices) return;
+      tables.push({ width, count, unique, unit: 4, ids, data, row: 0, next: 0,
+        positions: { indices, data: coords, count: n, unit } });
+    } else {
+      literal = base + width * (unique || count);
+      if (literal > source.length) return;
+      tables.push({ width, count, unique, unit, ids, data: base, row: 0, next: 0 });
+    }
   }
+  if (expectPositions !== undefined && expectPositions !== tables.some(t => !!t.positions)) return;
 
   const maps = new Map<number, Uint8Array>();
   const out = new Uint8Array(size);
@@ -96,7 +130,7 @@ export function decodeModelBody(source: Uint8Array, size: number): Uint8Array | 
     }
 
     const t = tables[id];
-    const { width, count, unique, unit, ids, data } = t;
+    const { width, count, unique, unit, ids, data, positions } = t;
     if (n % width || n / width > count - t.row) return;
     const end = pos + n;
     const stride = unit * (unique || count);
@@ -107,9 +141,15 @@ export function decodeModelBody(source: Uint8Array, size: number): Uint8Array | 
         index = distance ? t.next - distance : t.next++;
         if (index < 0 || index >= unique) return;
       }
+      if (positions) {
+        const step = positions.unit;
+        let src = positions.data + step * positions.indices[index];
+        for (let j = 0; j < 12; j += step, src += step * positions.count)
+          for (let b = 0; b < step; b++) out[pos++] = source[src + b];
+      }
       // Rows are stored verbatim or split into byte/word columns. Read
       // straight into the final buffer, even when a table spans many clips.
-      for (let p = data + unit * index, j = 0; j < width; j += unit, p += stride)
+      for (let p = data + unit * index, j = positions ? 12 : 0; j < width; j += unit, p += stride)
         for (let b = 0; b < unit; b++) out[pos++] = source[p + b];
     }
   }

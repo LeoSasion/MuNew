@@ -196,3 +196,90 @@ test('moving a verified original cache to shared mode skips model payloads and s
   assert.ok(!cacheFiles.has(model(1) + '.gz'));
   assert.ok(cacheFiles.has(model(2) + '.gz'));
 });
+
+test('reuses repacked GLBs offline and repairs an evicted previous body without reloading the atlas', async t => {
+  const { index, plan, run, paths, cacheFiles, bodies, read, build, write } = fixture(t);
+  assert.ok(await expandModels(index, indexUrl));
+  await run(plan());
+  const catalog = folder + 'Object1.json';
+  // Change the gzip stream without changing its decoded input.
+  const packed = Buffer.from(read(bodies[0]));
+  packed[4] ^= 1;
+  const id = digest(packed).slice(0, 32);
+  const current = folder + id + '.bin';
+  write(current, packed);
+  const entries = JSON.parse(read(catalog));
+  for (const entry of Object.values(entries)) entry[1] = id;
+  write(catalog, JSON.stringify(entries));
+  const revision = build();
+  assert.ok(await expandModels(revision, indexUrl));
+  const next = plan(revision);
+  paths.length = 0;
+  for (let i = 0; i < 2; i++) {
+    const result = await run(next);
+    assert.equal(result.failed.size, 0);
+    assert.equal(result.count, next.total);
+    assert.deepEqual(paths, [catalog]);
+    assert.ok(cacheFiles.get(catalog).equals(read(catalog)));
+    assert.equal(cacheFiles.has(current), false);
+  }
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => cacheFiles.has(url) ? new Response(cacheFiles.get(url)) : undefined };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  const offline = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, catalog);
+    return new Response(cacheFiles.get(url));
+  });
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?reused');
+  assert.ok(read(model(1)).equals(await sharedModel(model(1), true)));
+  offline.mock.restore();
+  cacheFiles.delete(bodies[0]);
+  assert.equal((await run(next)).failed.size, 0);
+  assert.deepEqual(paths, [catalog, current]);
+  assert.ok(cacheFiles.get(current).equals(read(current)));
+});
+
+test('rejects an old recipe with the right claimed hash but the wrong model bytes', async t => {
+  const { index, plan, run, paths, cacheFiles, bodies, read } = fixture(t);
+  assert.ok(await expandModels(index, indexUrl));
+  const catalog = folder + 'Object1.json';
+  const entries = JSON.parse(read(catalog));
+  // Same claimed digest and layout, wrong bytes from another actor.
+  for (const entry of Object.values(entries)) entry[1] = bodies[1].slice(folder.length, -4);
+  cacheFiles.set(catalog, Buffer.from(JSON.stringify(entries)));
+  cacheFiles.set(bodies[1], read(bodies[1]));
+  for (const [, , , [[, , key]]] of Object.values(entries))
+    cacheFiles.set(folder + key + '.img', read(folder + key + '.img'));
+  assert.equal((await run(plan())).failed.size, 0);
+  assert.ok(paths.includes(bodies[0]));
+  assert.ok(!cacheFiles.has(catalog + '?mu-reuse'));
+});
+
+test('a private index write failure still fetches and verifies the current body', async t => {
+  const { index, plan, paths, cacheFiles, bodies, read } = fixture(t);
+  assert.ok(await expandModels(index, indexUrl));
+  const catalog = folder + 'Object1.json';
+  const prior = Buffer.from(read(bodies[0]));
+  prior[4] ^= 1;
+  const id = digest(prior).slice(0, 32);
+  const entries = JSON.parse(read(catalog));
+  for (const entry of Object.values(entries)) entry[1] = id;
+  const tile = folder + entries['tree.glb'][3][0][2] + '.img';
+  cacheFiles.set(catalog, Buffer.from(JSON.stringify(entries)));
+  cacheFiles.set(folder + id + '.bin', prior);
+  cacheFiles.set(tile, read(tile));
+  let writes = 0;
+  const cache = {
+    match: async url => cacheFiles.has(url) ? new Response(cacheFiles.get(url)) : undefined,
+    delete: async url => cacheFiles.delete(url),
+    put: async (url, response) => {
+      if (url.endsWith('?mu-reuse')) { writes++; throw Error('quota'); }
+      cacheFiles.set(url, Buffer.from(await response.arrayBuffer()));
+    },
+  };
+  const result = await warmDownloads(plan(), cache, new AbortController().signal, 4, () => {});
+  assert.equal(writes, 1);
+  assert.equal(result.failed.size, 0);
+  assert.ok(paths.includes(bodies[0]));
+  assert.ok(cacheFiles.get(bodies[0]).equals(read(bodies[0])));
+});

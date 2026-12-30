@@ -52,7 +52,9 @@ for (const folder of maps) {
         dependencies.push((Array.isArray(body) ? body[0] : body) + '.bin');
         for (const [, , image] of parts) if (typeof image === 'string') dependencies.push(image + '.img');
       }
-      costs.push({ old, dependencies });
+      const body = entry?.[1];
+      const single = Array.isArray(body) && body.length === 4 && body[3] > 512;
+      costs.push({ old, dependencies, single });
     }
     if (Object.hasOwn(catalog, name)) {
       assert.ok(result && raw.equals(result), 'Cache mismatch: ' + path + name);
@@ -66,7 +68,7 @@ for (const folder of maps) {
   }
   assert.deepEqual(Object.keys(catalog), [], 'Stale catalog: ' + folder);
   if (windowSize && costs.length >= windowSize) {
-    let gzip = 0, shared = 0, reads = 0;
+    let gzip = 0, shared = 0, reads = 0, avoidedBytes = 0, avoidedReads = 0;
     const lengths = new Map();
     for (let i = 0; i < costs.length; i++) {
       const unique = new Set();
@@ -79,14 +81,23 @@ for (const folder of maps) {
         for (const file of dependencies) unique.add(file);
       }
       reads += unique.size;
+      let bytes = 0;
       for (const file of unique) {
         if (!lengths.has(file)) lengths.set(file, read('munew-models/' + file).length);
-        shared += lengths.get(file);
+        bytes += lengths.get(file);
+      }
+      shared += bytes;
+      // A single cold read with gzip available has neither active peers
+      // nor warm images. The catalog is required to make the decision.
+      if (windowSize === 1 && costs[i].single) {
+        avoidedBytes += bytes - costs[i].old;
+        avoidedReads += unique.size - 1;
       }
     }
     console.log({ folder, windowSize, windows: costs.length,
       meanGzipBytes: Math.round(gzip / costs.length), meanSharedBytes: Math.round(shared / costs.length),
-      meanRequests: Number((reads / costs.length).toFixed(2)) });
+      meanRequests: Number((reads / costs.length).toFixed(2)),
+      ...(windowSize === 1 ? { onDemandBytes: shared - avoidedBytes, onDemandRequests: reads - avoidedReads } : {}) });
   }
 }
 assert.ok(files, 'No models found');

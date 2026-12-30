@@ -965,7 +965,7 @@ index 70f24ef5..9a90ab82 100644
  }
 
 diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
-index 351fae0b..af7d35f6 100644
+index 351fae0b..4a176b34 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
 @@ -14,4 +14,7 @@ import {
@@ -976,7 +976,13 @@ index 351fae0b..af7d35f6 100644
 +import { loadRig, attachRig } from './playerRig';
  import type { World } from '../ecs/world';
  import { BMD, BMDReader } from './BMD';
-@@ -61,14 +64,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
+@@ -21,4 +24,5 @@ import {
+   plainBytes,
+   sidecarFailed,
++  sidecarsAvailable,
+ } from './compressedAssets';
+ import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
+@@ -61,14 +65,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
    const dir = filePath.split('/').slice(0, -1).join('/') + '/';
 
 -  cache[filePath] = new Promise(async r => {
@@ -998,7 +1004,7 @@ index 351fae0b..af7d35f6 100644
 +  return pending;
  }
 
-@@ -85,8 +86,31 @@ type MaterialArgs = readonly [
+@@ -85,8 +87,31 @@ type MaterialArgs = readonly [
  ];
 
 -const materialsCache: Map<string, ItemMaterial> = new Map();
@@ -1032,7 +1038,7 @@ index 351fae0b..af7d35f6 100644
 +const materialArgs = new WeakMap<ItemMaterial, MaterialArgs>();
 
  /** Babylon `Material.MATERIAL_ALPHATESTANDBLEND`. */
-@@ -115,5 +139,7 @@ export function getMaterial(
+@@ -115,5 +140,7 @@ export function getMaterial(
    }${flatLit ? '_flat' : ''}${pbr ? '_pbr' : ''}`;
 
 -  if (materialsCache.has(name)) return materialsCache.get(name)!;
@@ -1041,21 +1047,21 @@ index 351fae0b..af7d35f6 100644
 +  if (cached) return cached;
 
    let material: ItemMaterial;
-@@ -186,5 +212,5 @@ export function getMaterial(
+@@ -186,5 +213,5 @@ export function getMaterial(
 
  /**
 - * The scrolling variants, kept in their own cache and deliberately **not**
 + * The scrolling variants, keyed separately and deliberately **not**
   * shared with `getMaterial`.
   *
-@@ -198,6 +224,4 @@ export function getMaterial(
+@@ -198,6 +225,4 @@ export function getMaterial(
   * what it was.
   */
 -const scrollMaterialsCache: Map<string, ItemMaterial> = new Map();
 -
  export function getScrollMaterial(
    scene: Scene,
-@@ -212,5 +236,6 @@ export function getScrollMaterial(
+@@ -212,5 +237,6 @@ export function getScrollMaterial(
    }${flatLit ? '_flat' : ''}`;
 
 -  const cached = scrollMaterialsCache.get(name);
@@ -1063,14 +1069,14 @@ index 351fae0b..af7d35f6 100644
 +  const cached = materialsCache.get(name);
    if (cached) return cached;
 
-@@ -245,5 +270,5 @@ export function getScrollMaterial(
+@@ -245,5 +271,5 @@ export function getScrollMaterial(
    material.freeze();
 
 -  scrollMaterialsCache.set(name, material);
 +  materialsCache.set(name, material);
 
    // Deliberately not in `materialArgs`: a quality flip must not re-resolve
-@@ -363,15 +388,7 @@ export function syncMaterialQuality(scene: Scene): void {
+@@ -363,15 +389,7 @@ export function syncMaterialQuality(scene: Scene): void {
    }
 
 -  syncTextureFiltering();
@@ -1087,7 +1093,7 @@ index 351fae0b..af7d35f6 100644
 -
  /**
   * The model textures' samplers follow the lighting tier (`textureFiltering`).
-@@ -386,11 +403,12 @@ function applyTextureFiltering(texture: Texture): void {
+@@ -386,11 +404,12 @@ function applyTextureFiltering(texture: Texture): void {
  }
 
 -function syncTextureFiltering(): void {
@@ -1103,7 +1109,7 @@ index 351fae0b..af7d35f6 100644
 +  const texturesCache = resourcesFor(scene).textures;
    let byName = texturesCache.get(filePath);
 
-@@ -422,7 +440,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
+@@ -422,7 +441,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
   * being rebuilt.
   */
 -export async function syncTexturePack(): Promise<void> {
@@ -1113,7 +1119,7 @@ index 351fae0b..af7d35f6 100644
 +  for (const byName of resourcesFor(scene).textures.values()) {
      for (const texture of byName.values()) all.push(texture);
    }
-@@ -437,26 +455,4 @@ export type LoadedModel = {
+@@ -437,26 +456,4 @@ export type LoadedModel = {
  };
 
 -/**
@@ -1140,13 +1146,13 @@ index 351fae0b..af7d35f6 100644
 -
  /**
   * Per-file preparation: everything that used to run inside the per-instance
-@@ -497,4 +493,5 @@ function prepareMeshes(
+@@ -497,4 +494,5 @@ function prepareMeshes(
      if (m && !!m._albedoTexture) {
        const cached = getTexture(
 +        scene,
          filePath,
          m._albedoTexture.name,
-@@ -579,4 +576,8 @@ async function loadContainerBytes(
+@@ -579,4 +577,8 @@ async function loadContainerBytes(
    scene: Scene
  ): Promise<AssetContainer> {
 +  if (fileName === 'player.glb') {
@@ -1155,11 +1161,12 @@ index 351fae0b..af7d35f6 100644
 +  }
    const parse = (bytes: Uint8Array) =>
      SceneLoader.LoadAssetContainerAsync(
-@@ -588,4 +589,16 @@ async function loadContainerBytes(
+@@ -588,4 +590,17 @@ async function loadContainerBytes(
      );
 
 +  const packed = sharedGear(filePath) ??
-+    (sharedModelsEnabled && /^\.\/game-assets\/(?:Object[0-9]+|Monster|NPC)\//.test(filePath) ? sharedModel(filePath) : undefined);
++    (sharedModelsEnabled && /^\.\/game-assets\/(?:Object[0-9]+|Monster|NPC)\//.test(filePath)
++      ? sharedModel(filePath, sidecarsAvailable()) : undefined);
 +  if (packed) {
 +    const restored = await packed;
 +    if (restored) {
@@ -1172,13 +1179,13 @@ index 351fae0b..af7d35f6 100644
 +  }
    const { bytes, fromSidecar } = await fetchAsset(filePath);
 
-@@ -609,4 +622,5 @@ function loadContainer(
+@@ -609,4 +624,5 @@ function loadContainer(
    characterAsset: boolean
  ): Promise<AssetContainer> {
 +  const { containers: containersCache, textures } = resourcesFor(scene);
    const cached = containersCache.get(filePath);
    if (cached) return cached;
-@@ -614,28 +628,42 @@ function loadContainer(
+@@ -614,28 +630,42 @@ function loadContainer(
    const pending = loadContainerBytes(filePath, fileName, scene)
      .then(container => {
 -      prepareMeshes(
@@ -1241,7 +1248,7 @@ index 351fae0b..af7d35f6 100644
 +      }
        throw error;
      });
-@@ -718,32 +746,4 @@ export async function loadGLTF(
+@@ -718,32 +748,4 @@ export async function loadGLTF(
    const scene = world.scene;
 
 -  if (!USE_MODEL_CONTAINER_CACHE) {
@@ -1274,7 +1281,7 @@ index 351fae0b..af7d35f6 100644
 -
    const container = await loadContainer(filePath, scene, fileName, characterAsset);
 
-@@ -764,4 +764,9 @@ export async function loadGLTF(
+@@ -764,4 +766,9 @@ export async function loadGLTF(
    for (const mesh of root.getChildMeshes(false)) {
      mesh.metadata = { ...mesh.metadata };
 +    // Babylon populates a private CPU pick array when cloning. Rigid clones
@@ -1284,7 +1291,7 @@ index 351fae0b..af7d35f6 100644
 +    }
    }
 
-@@ -777,5 +782,6 @@ export async function loadGLTF(
+@@ -777,5 +784,6 @@ export async function loadGLTF(
    // the raw, tilted BMD orientation. Instantiated clones do not inherit the
    // auto-play, so reproduce it here.
 -  const first = entries.animationGroups[0];
@@ -1292,20 +1299,20 @@ index 351fae0b..af7d35f6 100644
 +  const first = animationGroups[0];
 
    if (first) {
-@@ -790,5 +796,5 @@ export async function loadGLTF(
+@@ -790,5 +798,5 @@ export async function loadGLTF(
      mesh: root,
      skeleton,
 -    animationGroups: entries.animationGroups,
 +    animationGroups,
    };
  }
-@@ -796,5 +802,4 @@ export async function loadGLTF(
+@@ -796,5 +804,4 @@ export async function loadGLTF(
  /** Fetch and parse a GLB into the cache without placing a clone, so a later `loadGLTF` of it is not late. */
  export function warmGLTF(filePath: string, world: World): Promise<void> {
 -  if (!USE_MODEL_CONTAINER_CACHE) return Promise.resolve();
    const characterAsset = isCharacterAsset(filePath);
    const path = resolveUrlToDataFolder(filePath);
-@@ -813,5 +818,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
+@@ -813,5 +820,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
   * `Item/`, `Npc/`) are never passed here.
   */
 -export function evictContainers(pathPrefix: string): void {

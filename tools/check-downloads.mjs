@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { localCatalog, localModel, reuseSuffix } from '../client/src/common/modelReuse.ts';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
 import { expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
 
@@ -103,6 +104,11 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
     match: async path => stored.has(path) ? new Response(stored.get(path)()) : undefined,
     delete: async path => stored.delete(path),
     put: async (path, response) => {
+      if (path.endsWith(reuseSuffix)) {
+        const bytes = Buffer.from(await response.arrayBuffer());
+        stored.set(path, () => bytes);
+        return;
+      }
       const source = lookup.get(path) ?? path;
       assert.ok(read(source).equals(Buffer.from(await response.arrayBuffer())));
       stored.set(path, () => read(source));
@@ -115,10 +121,27 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   await warm();
   if (cold) assert.equal(bytes, plan.total + (shared && index.modelList ? index.modelList[1] : 0), 'Check for stale, missing or corrupt assets');
   const required = new Set();
+  const catalogs = new Map();
+  let reusedModels = 0;
+  for (const path of plan.catalogs.keys()) {
+    if (!path.startsWith('./munew-models/')) continue;
+    const saved = await localCatalog(cache.match, path + reuseSuffix);
+    if (saved) catalogs.set(path, [saved, await localCatalog(cache.match, path)]);
+  }
   for (const model of plan.models.values()) {
     const url = model.url + (model.gzip ? '.gz' : '');
     if (stored.get(url)?.().equals(read(url))) continue;
     required.add(model.catalog);
+    const pair = catalogs.get(model.catalog);
+    if (pair) {
+      const name = model.url.split('/').at(-1);
+      const raw = await localModel(pair[0][name], pair[1][name], cache.match);
+      if (raw) {
+        assert.ok(read(model.url).equals(raw), 'Wrong local GLB: ' + model.url);
+        reusedModels++;
+        continue;
+      }
+    }
     for (const path of model.parts) required.add(path);
   }
   for (const path of [...plan.jobs.keys(), ...plan.catalogs.keys(), ...lookup.keys()]) {
@@ -129,7 +152,7 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   await warm();
   assert.equal(requests, first, 'Repeated network reads');
   return { shared, groups: groups.length, requests: first + 1, bytes: bytes + indexBytes,
-    indexBytes, revisionBytes, ranges, rangeBytes, repeatPayloadRequests: requests - first };
+    indexBytes, revisionBytes, ranges, rangeBytes, reusedModels, repeatPayloadRequests: requests - first };
 }
 
 for (const shared of [false, true]) {

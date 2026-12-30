@@ -78,7 +78,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
         self.assertIsInstance(self.entry(self.second)[1], str)
         for path in [self.first, third]:
-            sha, (name, cursor, total), size, parts = self.entry(path)
+            sha, (name, cursor, total, *_), size, parts = self.entry(path)
             payload = gzip.decompress((self.dest / (name + '.bin')).read_bytes())
             self.assertEqual(len(payload), total)
             self.assertLessEqual(total, models.MAX_BUNDLE)
@@ -115,7 +115,7 @@ class ModelTests(unittest.TestCase):
         for block in common:
             self.assertEqual(payload.count(block), 1)
         for path in (self.first, other):
-            sha, (body, cursor, size), total, parts = self.entry(path)
+            sha, (body, cursor, size, *_), total, parts = self.entry(path)
             self.assertEqual((body, size), (key, len(payload)))
             self.assertEqual([type(k) for _, _, k in parts], [str, int, int])
             restored = bytearray()
@@ -132,6 +132,75 @@ class ModelTests(unittest.TestCase):
         with patch.object(models, 'MAX_EXTRA', 0):
             models.pack_models(self.client)
             self.assertIsInstance(self.entry(other)[1], str)
+
+    def test_bundle_shares_small_images_outside_deflate_window_and_reports_cold_cost(self):
+        other = self.first.with_name('leaf.glb')
+        # The large image stays external for the other map. The two tiny
+        # textures have different order and sit >32 KiB apart in the bundle.
+        small = [noise(8)[:996], noise(9)[:186]]
+        for i, path in enumerate((self.first, other)):
+            ordered = small if i == 0 else list(reversed(small))
+            path.write_bytes(glb(noise(0), *ordered, buffers=[bytes(40000) + noise(10+i)[:2100]]))
+        models.pack_models(self.client)
+        self.assertEqual(len(list(self.dest.glob('*.img'))), 1)
+        for path in (self.first, other):
+            _, (name, cursor, total, extra), size, parts = self.entry(path)
+            packed = (self.dest / (name + '.bin')).read_bytes()
+            data = gzip.decompress(packed)
+            self.assertEqual(total, len(data))
+            self.assertEqual([type(key) for _, _, key in parts], [str, int, int])
+            cold = len(packed) + len(noise(0))
+            self.assertEqual(extra, cold - len(gzip.compress(path.read_bytes(), compresslevel=9)))
+            self.assertTrue(512 < extra <= models.MAX_EXTRA)
+            for image in small:
+                self.assertEqual(data.count(image), 1)
+            out = bytearray()
+            for at, n, key in parts:
+                gap = at - len(out)
+                out.extend(data[cursor:cursor+gap])
+                cursor += gap
+                out.extend(data[key:key+n] if type(key) is int else (self.dest / (key + '.img')).read_bytes())
+            out.extend(data[cursor:cursor+size-len(out)])
+            self.assertEqual(out, path.read_bytes())
+
+    def test_small_textures_only_share_within_one_folder_without_external_requests(self):
+        image = noise(5)[:1024]
+        for path in (self.first, self.second):
+            path.write_bytes(glb(image, label=path.name))
+        models.pack_models(self.client)
+        self.assertIsNone(self.entry(self.first))
+        other = self.first.with_name('other.glb')
+        self.second.rename(other)
+        with patch.object(models, 'MAX_BUNDLE', 2*len(self.first.read_bytes()) - 1):
+            models.pack_models(self.client)
+            self.assertIsNone(self.entry(self.first))
+        models.pack_models(self.client)
+        self.assertEqual(len(list(self.dest.glob('*.bin'))), 1)
+        self.assertFalse(list(self.dest.glob('*.img')))
+        for path in (self.first, other):
+            _, (key, cursor, total), size, [(at, n, offset)] = self.entry(path)
+            data = gzip.decompress((self.dest / (key + '.bin')).read_bytes())
+            self.assertEqual(total, len(data))
+            self.assertEqual(data[offset:offset+n], image)
+            self.assertEqual(data[cursor:cursor+at] + image + data[cursor+at:cursor+size-n],
+                             path.read_bytes())
+
+    def test_small_bundle_rejects_overlaps_slot_overflow_and_cheaper_packed_singles(self):
+        pair = [self.first, self.first.with_name('other.glb')]
+        for path in pair:
+            raw = glb(noise(10)[:1024], noise(11)[:64], label=path.name)
+            path.write_bytes(raw.replace(b'"byteOffset": 1028', b'"byteOffset": 1012'))
+        models.pack_models(self.client)
+        self.assertIsNone(self.entry(self.first))
+        for path in pair:
+            path.write_bytes(glb(noise(10)[:1024], noise(11)[:768], label=path.name))
+        with patch.object(models, 'MAX_IMAGES', 1):
+            models.pack_models(self.client)
+            self.assertIsNone(self.entry(self.first))
+        fake = models.Recipe('a'*64, ['b'*32, 128], 1500, [])
+        with patch.object(models, 'packed_model', return_value=(1800, b'tiny', fake)):
+            models.pack_models(self.client)
+            self.assertEqual(self.entry(self.first)[1], fake.body)
 
     def test_large_views_do_not_merge_across_maps_or_overflow_slot_limit(self):
         buffers = [noise(4), noise(5)]

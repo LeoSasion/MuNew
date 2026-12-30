@@ -1,3 +1,4 @@
+import { localCatalog, reuseModels, type Catalog } from './modelReuse.ts';
 import type { AssetGroup, AssetsIndex, downloadPlan, DownloadRow } from './downloadPlan.ts';
 import { currentAsset, discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
 import { decodeSized, sha256Hex } from './sharedCache.ts';
@@ -18,7 +19,7 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
     const raw = await decodeSized(new Response(bytes as BodyInit), decoded, true);
     const graph = JSON.parse(new TextDecoder().decode(raw));
     if (!Array.isArray(graph)) return false;
-    if (graph[0] === 'models-v2') graph.shift();
+    if (graph[0] === 'models-v2' || graph[0] === 'models-v3') graph.shift();
     if (graph.length !== 3) return false;
     const [first, extra, links] = graph;
     if (first !== index.variants.length || !Array.isArray(extra) || !Array.isArray(links)) return false;
@@ -128,6 +129,7 @@ export async function warmDownloads(
   });
   if (indexError && !signal.aborted) throw indexError;
 
+  const oldCatalogs = new Map<string, Catalog>();
   async function store(url: string, size?: number, expected?: string): Promise<boolean> {
     if (signal.aborted) return false;
     const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear|models)\/([a-f0-9]+)\./.exec(url)?.[1];
@@ -153,7 +155,10 @@ export async function warmDownloads(
       const hit = await cache.match(url);
       if (hit && await validate(hit)) return true;
       if (signal.aborted) return false;
-      if (hit) await cache.delete(url);
+      if (hit && url.startsWith('./munew-models/') && url.endsWith('.json')) {
+        const old = await localCatalog(path => cache.match(path), url);
+        if (old) oldCatalogs.set(url, old);
+      } else if (hit) await cache.delete(url);
       const response = await fetch(url, { cache: key ? 'reload' : 'no-store', signal });
       const checked = await validate(response);
       if (!checked || signal.aborted) return false;
@@ -168,26 +173,39 @@ export async function warmDownloads(
   // remains necessary while even one uncached GLB on any map needs it.
   const already = new Map<string, string>();
   const needed = new Map<string, Set<string>>();
-  const catalogs = new Set<string>();
+  const catalogs = new Map<string, string[]>();
+  const reused = new Set<string>();
   await workers(plan.models.values(), async model => {
     const path = model.gzip ? model.url + '.gz' : model.url;
     if (await currentAsset(path, revisions, cache, signal).catch(() => false)) {
       already.set(model.url, path);
       return;
     }
-    catalogs.add(model.catalog);
+    let urls = catalogs.get(model.catalog);
+    if (!urls) catalogs.set(model.catalog, urls = []);
+    urls.push(model.url);
+  });
+
+  await workers(plan.catalogs.values(), async ([url, bytes, , hash]) => {
+    const urls = catalogs.get(url);
+    if (urls || !url.startsWith('./munew-models/')) {
+      if (!await store(url, bytes, hash)) missing.add(url);
+      else if (urls && hash && !signal.aborted) {
+        const hits = await reuseModels(cache, url, hash, urls, oldCatalogs.get(url), signal).catch(() => []);
+        for (const path of hits) reused.add(path);
+      }
+      oldCatalogs.delete(url);
+    }
+    if (!signal.aborted) credit(bytes);
+  });
+  for (const model of plan.models.values()) {
+    if (already.has(model.url) || reused.has(model.url)) continue;
     for (const part of model.parts) {
       let users = needed.get(part);
       if (!users) needed.set(part, users = new Set());
       users.add(model.catalog);
     }
-  });
-
-  await workers(plan.catalogs.values(), async ([url, bytes, , hash]) => {
-    if ((!url.startsWith('./munew-models/') || catalogs.has(url)) &&
-        !await store(url, bytes, hash)) missing.add(url);
-    if (!signal.aborted) credit(bytes);
-  });
+  }
 
   // Clean only after the selected representation (or its fallback) is
   // complete. Never race two missing chunks to replace the same original.
@@ -240,7 +258,7 @@ export async function warmDownloads(
   await workers(plan.models.values(), async model => {
     const missingPart = model.parts.find(path => unavailable.has(path));
     const previous = already.get(model.url);
-    const available = !!previous || (!missing.has(model.catalog) && !missingPart);
+    const available = !!previous || reused.has(model.url) || (!missing.has(model.catalog) && !missingPart);
     if (!await finish(model, available, previous) && !signal.aborted) {
       incomplete.add(model.group);
       failed.add(missingPart ?? model.parts[0]);

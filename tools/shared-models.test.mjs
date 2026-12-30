@@ -264,6 +264,109 @@ function packedCatalog(entries) {
   return JSON.stringify({ size: data.length, gzip: gzipSync(data).toString('base64') });
 }
 
+// The compact bytes of the two members are independent. Both members
+// reference the same four bytes at the end of the bundle.
+function hinted(extra) {
+  const other = path.replace('tree', 'leaf');
+  const leaf = raw.slice();
+  leaf[0] = 9;
+  const data = Buffer.concat([raw.slice(0, 30), raw.slice(34), leaf.slice(0, 30), leaf.slice(34), image]);
+  const packed = gzipSync(data);
+  const entry = (bytes, at) => [digest(bytes), [body, at, data.length, extra], bytes.length, [[30, 4, 72]]];
+  const files = {
+    'Object1.json': packedCatalog({ 'tree.glb': entry(raw, 0), 'leaf.glb': entry(leaf, 36) }),
+    [body + '.bin']: packed,
+  };
+  return { files, other, leaf, packed };
+}
+
+test('a costly single-member read uses gzip only if available, including duplicate callers', async t => {
+  const { files, other, leaf } = hinted(513);
+  const { sharedModel, seen } = await setup(t, files);
+  assert.deepEqual(await Promise.all([sharedModel(path, true), sharedModel(path, true)]),
+    [undefined, undefined]);
+  assert.equal(await sharedModel(other, true), undefined);
+  assert.deepEqual(seen, ['Object1.json']);
+  assert.deepEqual(await sharedModel(path, false), raw);
+  assert.deepEqual(await sharedModel(other, true), leaf);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+});
+
+test('two simultaneous members share the expensive bundle even with gzip available', async t => {
+  const { files, other, leaf } = hinted(8192);
+  const { sharedModel, seen } = await setup(t, files);
+  const results = await Promise.all([sharedModel(path, true), sharedModel(other, true)]);
+  assert.deepEqual(results, [raw, leaf]);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+});
+
+test('accepts exactly 512 extra bytes and rejects malformed bundle costs', async t => {
+  const { sharedModel, seen } = await setup(t, hinted(512).files);
+  assert.deepEqual(await sharedModel(path, true), raw);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+  for (const extra of [0, -1, 1.5, '513', null, 8193]) {
+    assert.equal(valid([sha, [body, 0, 40, extra], 40, [[30, 4, 36]]]), false);
+  }
+});
+
+test('cached textures offset single-model cost only once per image URL', async t => {
+  const tile = raw.slice();
+  tile.set(image, 35);
+  const otherId = 'c'.repeat(32);
+  const repeated = extra => [digest(tile), [otherId, 0, 32, extra], 40, [[30, 4, key], [35, 4, key]]];
+  const { sharedModel, seen } = await setup(t, {
+    'Object1.json': packedCatalog({ 'tree.glb': recipe, 'over.glb': repeated(517), 'limit.glb': repeated(516) }),
+    [otherId + '.bin']: gzipSync(new Uint8Array(32)),
+  });
+  const limit = path.replace('tree', 'limit');
+  assert.equal(await sharedModel(limit, true), undefined);
+  assert.deepEqual(await sharedModel(path, true), raw);
+  assert.equal(await sharedModel(path.replace('tree', 'over'), true), undefined);
+  assert.deepEqual(await sharedModel(limit, true), tile);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin', key + '.img', otherId + '.bin']);
+});
+
+test('an offline worker can serve an already downloaded expensive bundle', async t => {
+  const { files, packed } = hinted(4096);
+  const { sharedModel } = await setup(t, files);
+  const local = new Map([[root + 'Object1.json', files['Object1.json']], [root + body + '.bin', packed]]);
+  const matched = [];
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async (url, options) => {
+    assert.equal(options.cacheName, 'mu-assets-v1');
+    matched.push(url);
+    return local.has(url) ? new Response(local.get(url)) : undefined;
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  // Only existing worker cache entries are available to fetch.
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (!local.has(url)) throw Error('offline');
+    return new Response(local.get(url));
+  });
+  assert.deepEqual(await sharedModel(path, true), raw);
+  assert.ok(matched.includes(root + body + '.bin'));
+});
+
+test('a second member arriving during a worker cache lookup still coalesces', { timeout: 3000 }, async t => {
+  const { files, other, leaf } = hinted(4096);
+  const { sharedModel, seen } = await setup(t, files);
+  const started = Promise.withResolvers(), lookup = Promise.withResolvers();
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => {
+    if (url !== root + body + '.bin') return undefined;
+    started.resolve();
+    return lookup.promise;
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  const first = sharedModel(path, true);
+  await started.promise;
+  const second = sharedModel(other, true);
+  await new Promise(resolve => setImmediate(resolve));
+  lookup.resolve(undefined);
+  assert.deepEqual(await Promise.all([first, second]), [raw, leaf]);
+  assert.deepEqual(seen, ['Object1.json', body + '.bin']);
+});
+
 test('shares one bundle across concurrent reads, without aliasing decoded GLBs', async t => {
   const leaf = Uint8Array.from({ length: 52 }, (_, i) => i + 7);
   leaf.set(image, 29);

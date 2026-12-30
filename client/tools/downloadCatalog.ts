@@ -108,7 +108,9 @@ export function downloadCatalog(root: string) {
         if (id === undefined) return;
         result.push(id);
       }
-      return { ids: result, packed: typeof body !== 'string' && body.length === 2 };
+      const version = typeof body === 'string' ? 1 :
+        body[2] === 'xyz' || body.length === 4 ? 3 : body.length === 2 ? 2 : 1;
+      return { ids: result, version };
     } catch {
       return; // Optional cache not present, unreadable or invalid.
     }
@@ -146,7 +148,7 @@ export function downloadCatalog(root: string) {
     if (!existsSync(join(root, 'munew-models'))) return;
     const first = variants.length;
     const links: number[][] = [];
-    let packedBodies = false;
+    let version = 1;
     for (const [g, group] of groups.entries()) {
       if (!['core', 'monsters', 'map'].includes(group.kind)) continue;
       for (const [d, [dir, rows]] of group.dirs.entries()) {
@@ -156,7 +158,7 @@ export function downloadCatalog(root: string) {
           if (!/^[^/\\?#]+\.glb$/.test(name)) continue;
           const entry = model(folder[1] + name, folder[2], name);
           if (!entry) continue;
-          packedBodies ||= entry.packed;
+          version = Math.max(version, entry.version);
           links.push([g, d, r, ...entry.ids]);
         }
       }
@@ -166,7 +168,7 @@ export function downloadCatalog(root: string) {
     if (!links.length) return;
     // Older clients require a numeric first field. They will keep the GLBs
     // instead of preloading a body they cannot decode offline.
-    const graph = packedBodies ? ['models-v2', first, extra, links] : [first, extra, links];
+    const graph = version === 1 ? [first, extra, links] : ['models-v' + version, first, extra, links];
     const raw = Buffer.from(JSON.stringify(graph));
     if (raw.length > 16 * 1024 * 1024) throw Error('Model index too large');
     const packed = gzipSync(raw, { level: 9 });

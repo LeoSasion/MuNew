@@ -104,8 +104,10 @@ def checked_model(path, sha):
     return raw
 
 
-def bundle(paths, candidates, uses, common, *, views=None):
+def bundle(paths, candidates, uses, common, *, views=None, refining=False):
     """Pack gaps between shared parts, keeping their original GLB offsets."""
+    if len(paths) > MAX_MEMBERS or sum(candidates[p].entry.size for p in paths) > MAX_BUNDLE:
+        return
     payload = bytearray()
     offsets = {}
     refs = Counter()
@@ -116,7 +118,11 @@ def bundle(paths, candidates, uses, common, *, views=None):
         body = gzip.decompress(data)
         start = 0
         parts[path] = sorted(entry.parts + views[path]) if views else entry.parts
+        if len(parts[path]) > MAX_IMAGES:
+            return
         for at, n, key in parts[path]:
+            if at < start or n < 1 or at + n > len(body):
+                return
             payload += body[start:at]
             start = at + n
             refs[key] += 1
@@ -144,15 +150,16 @@ def bundle(paths, candidates, uses, common, *, views=None):
             local[key] = len(payload)
             payload += raw[at:at+n]
 
-    data = gzip.compress(payload, compresslevel=9, mtime=0)
+    data = model_codec.pack_stream(payload)
     body_cost = len(data) - (len(payload) - body_size)
     name = digest(data)[:32]
     entries = {}
     delta = body_cost
     for path in paths:
         _, single, (sha, _, size, _), overhead = candidates[path]
-        if views:
-            # An unbundled model may already have a smaller geometry codec.
+        if views and not refining:
+            # Check the geometry codec for newly bundled models. A refinement
+            # competes with its already selected group, so don't re-encode.
             source = raw if path == paths[0] else checked_model(path, sha)
             better = packed_model(path, source, candidates[path])
             if better:
@@ -160,16 +167,78 @@ def bundle(paths, candidates, uses, common, *, views=None):
                 overhead = entry_cost(path, packed)
         if body_cost - len(single) > MAX_EXTRA:
             return
-        entry = Recipe(sha, [name, offsets[path], len(payload)], size,
-                       [(at, n, local.get(k, k)) for at, n, k in parts[path]])
+        slots = [(at, n, local.get(k, k)) for at, n, k in parts[path]]
+        # The on-demand loader can skip a cold bundle that costs more than
+        # this GLB's own gzip. Count each external image URL only once.
+        images = {k: n for _, n, k in slots if isinstance(k, str)}
+        extra = len(data) + sum(images.values()) - candidates[path].old
+        if extra > MAX_EXTRA:
+            return
+        body = [name, offsets[path], len(payload)]
+        if extra > 512:
+            body.append(extra)
+        entry = Recipe(sha, body, size, slots)
         entries[path] = entry
         delta += entry_cost(path, entry) - overhead - len(single)
-    if delta <= 0:
+    # For models previously outside the cache, leave room for the downloader index.
+    if delta <= (0 if common else -128):
         return name, data, entries
 
 
 def entry_cost(path, entry):
     return len(json.dumps({path.name: entry}, separators=(',', ':')))
+
+
+def refine_bundle(paths, candidates, uses, common, best=None):
+    """Pool repeated views beyond Deflate's 32 KiB window without another URL."""
+    spans = {}
+    shared = None
+    for path in paths:
+        candidate = candidates[path]
+        raw = gzip.decompress(candidate.data)
+        slots = {at for at, _, _ in candidate.entry.parts}
+        # Validate all views, even the tiny ones we won't use. Skip the
+        # placeholder ranges of images already shared via separate files.
+        spans[path] = [(at, n, digest(raw[at:at+n]))
+                       for at, n in glb_ranges(raw, textures_only=False, minimum=1)
+                       if n >= 128 and at not in slots]
+        keys = {k for _, _, k in spans[path]}
+        shared = keys if shared is None else shared & keys
+        if not shared:
+            return best
+    views = {p: [v for v in rows if v[2] in shared] for p, rows in spans.items()}
+    if best and all(len(views[p]) + len(candidates[p].entry.parts) == len(best[2][p].parts)
+                    for p in paths):
+        return best
+    result = bundle(paths, candidates, uses, common, views=views, refining=best is not None)
+    if not result or not best:
+        return result or best
+
+    def cost(option):
+        _, data, entries = option
+        return len(data) + sum(entry_cost(p, e) for p, e in entries.items())
+
+    return min(best, result, key=cost)
+
+
+def small_bundles(related):
+    """Test only groups sharing a small image, one bounded batch at a time."""
+    for neighbors in related.values():
+        for i in range(0, len(neighbors) - 1, MAX_MEMBERS):
+            paths = neighbors[i:i+MAX_MEMBERS]
+            if sum(p.stat().st_size for p in paths) > MAX_BUNDLE:
+                continue
+            candidates = {}
+            for path in paths:
+                raw = path.read_bytes()
+                data = gzip.compress(raw, compresslevel=9, mtime=0)
+                entry = Recipe(digest(raw), digest(data)[:32], len(raw), [])
+                candidates[path] = Candidate(len(data), data, entry, 0)
+            if len({c.entry.sha for c in candidates.values()}) != len(paths):
+                continue
+            result = refine_bundle(paths, candidates, {}, set())
+            if result:
+                yield sum(c.old for c in candidates.values()), result
 
 
 def groups(candidates, uses):
@@ -210,7 +279,7 @@ def groups(candidates, uses):
                     break
         if best:
             used.update(batch)
-            yield best
+            yield refine_bundle(batch, candidates, uses, common, best)
 
     # Do not steal members from viable small bundles or identical bodies.
     for key, data, entries in shared_views(candidates, uses, used, bodies):
@@ -232,7 +301,7 @@ def shared_views(candidates, uses, used, bodies):
         body = gzip.decompress(data)
         slots = {at for at, _, _ in entry.parts}
         spans = [(at, n, digest(body[at:at+n]))
-                 for at, n in glb_ranges(body, textures_only=False)
+                 for at, n in glb_ranges(body, textures_only=False, minimum=1)
                  if n >= 4096 and at not in slots]
         if not spans:
             continue
@@ -252,7 +321,7 @@ def shared_views(candidates, uses, used, bodies):
             continue
         result = bundle((other, path), candidates, uses, keys, views=views)
         if result:
-            yield result
+            yield refine_bundle((other, path), candidates, uses, keys, result)
 
 
 def encode_catalog(entries):
@@ -272,14 +341,16 @@ def packed_model(path, raw, previous=None):
         return
     # Preserve the existing texture slots and their exact offsets.
     body = gzip.decompress(previous.data) if previous else raw
-    result = model_codec.encode(body, spans)
+    result = model_codec.encode(body, spans, versioned=True)
     if not result:
         return
-    data, length = result
+    data, length, positions = result
     old = (len(previous.data) + previous.overhead if previous
            else len(gzip.compress(raw, compresslevel=9, mtime=0)))
-    entry = Recipe(digest(raw), [digest(data)[:32], length], len(raw),
-                   previous.entry.parts if previous else [])
+    key = [digest(data)[:32], length]
+    if positions:
+        key.append('xyz')
+    entry = Recipe(digest(raw), key, len(raw), previous.entry.parts if previous else [])
     if len(data) + entry_cost(path, entry) + 128 < old:
         return old, data, entry
 
@@ -293,6 +364,7 @@ def pack_models(client):
     # Count across folders without keeping every map's GLBs in memory.
     uses = Counter()
     sources = {}
+    small = defaultdict(list)
     paths = []
     for folder in sorted(root.glob('*')):
         if not FOLDER.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
@@ -302,10 +374,18 @@ def pack_models(client):
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MODEL:
                 continue
             paths.append(path)
-            regions = images(path.read_bytes())
+            raw = path.read_bytes()
+            regions = images(raw)
             if regions:
                 uses.update({key for _, _, key in regions})
                 sources[folder.name][path] = regions
+            elif len(raw) <= MAX_BUNDLE // 2:
+                # A tiny texture cannot pay for its own request, but may
+                # identify several small props that can travel together.
+                views = glb_ranges(raw, minimum=128)
+                if views:
+                    at, n = max(views, key=lambda v: v[1])
+                    small[folder, digest(raw[at:at+n])].append(path)
 
     manifests = {}
     # Allocate the cost of each image only among models that actually
@@ -361,9 +441,16 @@ def pack_models(client):
                     chunks.add(image + '.img')
             manifests[path.parent.name + '.json'][path.name] = entry
 
+    for old, (key, data, entries) in small_bundles(small):
+        baseline += old
+        publish(dest / (key + '.bin'), data)
+        chunks.add(key + '.bin')
+        for path, entry in entries.items():
+            manifests[path.parent.name + '.json'][path.name] = entry
+
     # Geometry and animation reuse also work without shared images.
     for path in paths:
-        if path in candidates:
+        if path.name in manifests[path.parent.name + '.json']:
             continue
         result = packed_model(path, path.read_bytes())
         if result:

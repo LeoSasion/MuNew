@@ -10,7 +10,7 @@ import model_codec as codec
 import models
 
 
-def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False):
+def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False, positions=False):
     rng = random.Random(seed)
     data = bytearray()
     views = []
@@ -25,6 +25,19 @@ def model(seed, *, texture=False, spaced=False, overlap=False, sparse=False):
     for count, width in [(255, 32), (256, 36)]:
         rows = [rng.randbytes(width) for _ in range(count)]
         rows[0] = struct.pack('<4I', 0, 0x80000000, 0x7fc00001, 0x7fc00002) + rows[0][16:]
+        if positions:
+            # Keep distinct positions even when only the sign bit of a zero
+            # or the payload of a NaN differs. Vary all non-position bytes.
+            rows[1] = struct.pack('<3I', 0, 0, 0x7fc00001) + rows[1][12:]
+            rows[2] = struct.pack('<3I', 0, 0x80000000, 0x7fc00002) + rows[2][12:]
+            if width == 36:
+                # Common high bytes favour splitting positions by byte.
+                for i in range(3, count):
+                    point = b''.join(rng.randbytes(2) + b'\x80\x3f' for _ in range(3))
+                    rows[i] = point + rows[i][12:]
+            repeats = rows[1:] + rows * 2
+            rng.shuffle(repeats)
+            rows += [r[:12] + rng.randbytes(width - 12) for r in [rows[0], *repeats]]
         add(b''.join(rows + rows[:1] + rng.choices(rows, k=1500)), byteStride=width)
     if overlap:
         views[1]['byteOffset'] = 4
@@ -61,6 +74,61 @@ def build(client):
 
 
 class ModelCodecTests(unittest.TestCase):
+    def test_whole_stream_trials_preserve_exact_bytes_and_skip_marginal_savings(self):
+        rng = random.Random(123)
+        mixed = b''.join(bytes(rng.randrange(32) + k for _ in range(5000)) for k in range(0, 256, 32))
+        for data in (b'abc', rng.randbytes(32768), mixed):
+            standard = gzip.compress(data, compresslevel=9, mtime=0)
+            chosen = codec.pack_stream(data)
+            self.assertEqual(chosen, codec.pack_stream(data))
+            self.assertEqual(gzip.decompress(chosen), data)
+            if chosen != standard:
+                self.assertGreaterEqual(len(standard) - len(chosen), max(128, (len(standard)+99)//100))
+
+    def test_position_ids_reuse_only_identical_triples(self):
+        raw = model(0, positions=True)
+        spans = codec.inspect(raw)
+        original, _ = codec.encode(raw, spans)
+        packed, size, uses_positions = codec.encode(raw, spans, versioned=True)
+        self.assertTrue(uses_positions)
+        self.assertLessEqual(len(packed) * 100, len(original) * 99)
+        src = gzip.decompress(packed)
+        self.assertEqual(len(src), size)
+        end = 4 + struct.unpack_from('<I', src)[0]
+        layouts, _, _ = json.loads(src[4:end])
+        found = []
+        for layout in layouts:
+            width, count, unique, unit = layout[:4]
+            if unique:
+                end += count * (1 if unique <= 255 else 2)
+            if len(layout) == 4:
+                end += width * (unique or count)
+                continue
+            n = layout[4]
+            found.append((width, unique, n))
+            self.assertIn(unit, (1, 4))
+            self.assertEqual(src[end:end+n], bytes(n))
+            # The first repeat is the oldest position. A distance of 256
+            # puts a zero in the low plane and a one in the high plane.
+            self.assertEqual(src[end+n], n & 255)
+            if n > 255:
+                self.assertEqual(src[end+unique+n], n >> 8)
+            end += unique * (1 if n <= 255 else 2) + 12*n + (width-12)*unique
+        self.assertEqual(found, [(32, 1020, 255), (36, 1024, 256)])
+
+    def test_no_shared_positions_preserves_the_previous_gzip(self):
+        raw = model(1)
+        spans = codec.inspect(raw)
+        self.assertEqual(codec.encode(raw, spans, versioned=True), (*codec.encode(raw, spans), False))
+
+    def test_small_saving_relative_to_literal_data_keeps_old_body(self):
+        raw = model(1, positions=True)
+        spans = codec.inspect(raw)
+        self.assertTrue(codec.encode(raw, spans, versioned=True)[2])
+        # Simulate a large, incompressible texture outside the selected spans.
+        raw += random.Random(201).randbytes(1024 * 1024)
+        self.assertEqual(codec.encode(raw, spans, versioned=True), (*codec.encode(raw, spans), False))
+
     def test_groups_shared_tracks_bindings_and_both_index_widths(self):
         raw = model(0)
         spans = codec.inspect(raw)

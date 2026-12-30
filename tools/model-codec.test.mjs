@@ -56,6 +56,96 @@ test('rejects malformed ranges, incomplete dictionaries and references to future
   ]) assert.equal(decodeModelBody(bad, 32), undefined);
 });
 
+test('v3 preserves exact position triples, validates both dictionaries and expands in the picker', async t => {
+  const temp = mkdtempSync('./model-positions-');
+  t.after(() => { rmSync(temp, { recursive: true, force: true }); delete globalThis.location; });
+  execFileSync('python3', ['-B', '-c', [
+    'import sys, models',
+    'from pathlib import Path',
+    'sys.path.insert(0, "tests")',
+    'import test_model_codec as m',
+    'folder = Path(sys.argv[1]) / "public/game-assets/Monster"',
+    'folder.mkdir(parents=True)',
+    '(folder / "sample.glb").write_bytes(m.model(0, positions=True))',
+    '(folder / "older.glb").write_bytes(m.model(1))',
+    'models.pack_models(sys.argv[1])',
+  ].join('\n'), join(process.cwd(), temp)], { cwd: fileURLToPath(new URL('../', import.meta.url)) });
+
+  const root = join(temp, 'public');
+  const dir = './game-assets/Monster/';
+  const read = name => readFileSync(join(root, name));
+  const raw = read(dir + file);
+  const manifest = 'munew-models/Monster.json';
+  const entries = JSON.parse(read(manifest));
+  const entry = entries[file];
+  const [, [id, length, tag]] = entry;
+  assert.equal(tag, 'xyz');
+  assert.ok(valid(entry));
+  const src = gunzipSync(read('munew-models/' + id + '.bin'));
+  assert.equal(bodySize(entry[1], raw.length), src.length);
+  assert.ok(raw.equals(restoreModel(entry, src, [])));
+  assert.equal(decodeModelBody(src, raw.length, false), undefined);
+  assert.equal(valid([entry[0], [id, length, 'bad'], raw.length, []]), false);
+  assert.equal(valid([entry[0], [id, length, tag], raw.length, [[32, 4, 0]]]), false);
+
+  const at = 4 + src.readUInt32LE();
+  const header = JSON.parse(src.subarray(4, at));
+  const [layouts] = header;
+  const bytes = src.subarray(at);
+  const positions = layouts.filter(row => row.length === 5);
+  assert.deepEqual(positions.map(row => row[4]), [255, 256]);
+  for (const [field, value] of [[0, 20], [2, 0], [3, 2], [4, -1], [4, 1.5], [4, positions[0][2]]]) {
+    const bad = structuredClone(header);
+    bad[0].find(row => row.length === 5)[field] = value;
+    assert.equal(decodeModelBody(payload(bad, bytes), raw.length, true), undefined);
+  }
+  // Each table starts with whole vertex references, then one position
+  // reference per unique vertex. A 16-bit distance has a separate high plane.
+  let offset = 0;
+  for (const [width, count, unique, , n] of layouts) {
+    if (unique) offset += count * (unique > 255 ? 2 : 1);
+    if (!n) { offset += width * (unique || count); continue; }
+    const plane = n > 255 ? unique : 0;
+    for (const [index, value] of [[0, 1], [n - 1, 1], [n, 0]]) {
+      const bad = Buffer.from(src);
+      bad[at + offset + plane + index] = value;
+      assert.equal(decodeModelBody(bad, raw.length, true), undefined);
+    }
+    offset += unique + plane + 12 * n + (width - 12) * unique;
+  }
+
+  globalThis.location = { search: '?sharedModels=1' };
+  t.mock.method(globalThis, 'fetch', async name => new Response(read(name)));
+  const { sharedModel } = await import('../client/src/common/sharedModels.ts?positions');
+  assert.ok(raw.equals(await sharedModel(dir + file, true)));
+  const rows = [file, 'older.glb'].map(name => {
+    const data = read(dir + name);
+    return [name, data.length, gzipSync(data).length];
+  });
+  function build() {
+    const groups = [{ kind: 'monsters', id: 'monsters', dirs: [[dir, structuredClone(rows)]] }];
+    const catalog = downloadCatalog(root);
+    const modelList = catalog.modelList(join(root, 'assets-index.json'), groups);
+    return { modelList, variants: catalog.variants, groups };
+  }
+  const index = build();
+  const graph = JSON.parse(gunzipSync(read('models-index-' + index.modelList[0] + '.bin')));
+  assert.equal(graph[0], 'models-v3');
+  assert.ok(await expandModels(index, './assets-index.json'));
+  assert.equal(downloadPlan(index, index.groups, preferences(true, true, true), () => false).models.size, 2);
+
+  // Removing the tag must disqualify just the position model. The older
+  // sibling remains available through the earlier graph format.
+  entry[1].pop();
+  writeFileSync(join(root, manifest), JSON.stringify(entries));
+  const stale = build();
+  assert.equal(JSON.parse(gunzipSync(read('models-index-' + stale.modelList[0] + '.bin')))[0], 'models-v2');
+  assert.ok(await expandModels(stale, './assets-index.json'));
+  const [rejected, accepted] = stale.groups[0].dirs[0][1];
+  assert.equal(rejected[3], undefined);
+  assert.ok(Array.isArray(accepted[3]));
+});
+
 test('round-trips both index widths, shared bindings and image slots through the actual downloader', async t => {
   const temp = mkdtempSync('./model-codec-');
   t.after(() => { rmSync(temp, { recursive: true, force: true }); delete globalThis.location; });
