@@ -1,12 +1,12 @@
 diff --git a/package.json b/package.json
-index d522b887..d7e93d38 100644
+index d522b887..55d194b3 100644
 --- a/package.json
 +++ b/package.json
 @@ -6,8 +6,8 @@
    "scripts": {
      "dev": "APP_ENV=dev vite --force",
 -    "build": "APP_ENV=prod vite build && bun run copy-data && bun run compress-assets && bun run assets-index",
-+    "build": "APP_ENV=prod vite build && bun run copy-data && bun run tools/trimDist.mjs && bun run compress-assets && bun run assets-index",
++    "build": "python3 -B ../../assets.py verify --client . && APP_ENV=prod vite build && bun run copy-data && bun run tools/trimDist.mjs && bun run compress-assets && bun run assets-index",
      "copy-data": "bun run tools/copyData.ts && bun run tools/copyData.ts --src Data-v097d --out dist/Data-v097d",
      "compress-assets": "bun run tools/compressAssets.ts",
 -    "assets-index": "bun run tools/assetsIndex.ts",

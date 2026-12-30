@@ -3,12 +3,19 @@
 // still an input: keep it unless its contents match its known counterpart.
 import { createHash } from 'node:crypto';
 import {
-  existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
+  constants, copyFileSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const dist = fileURLToPath(new URL('../dist', import.meta.url));
+
+const settingsFile = fileURLToPath(new URL('../.git/munew.json', import.meta.url));
+const settings = manifest(settingsFile);
+if (existsSync(settingsFile) && !settings) throw Error('Invalid preparation settings');
+const keepHD = new Set(settings?.keep_hd_files ?? []);
+const isolated = settings?.isolate_assets === true;
+const keepWorldFiles = new Set(settings?.keep_world_files ?? []);
 
 function directory(path) {
   if (!existsSync(path)) return false;
@@ -41,6 +48,7 @@ function trimWorlds(suffix) {
     const copies = [];
     const wrappers = new Map(names.map(({ name }) => [name.toLowerCase(), name]));
     for (const { name } of names) {
+      if (!suffix && keepWorldFiles.has('game-assets/' + world + '/' + name)) continue;
       const file = join(folder, name);
       const mid = /^(.*)\.(jpe?g|tga)$/i.exec(name);
       if (mid) {
@@ -85,7 +93,7 @@ function planPack(root, info) {
       typeof pack.textures !== 'object' || Array.isArray(pack.textures)) return;
   const textures = Object.entries(pack.textures);
   const names = [...new Set(Object.values(pack.textures))];
-  if (textures.length !== info.textures || names.length !== textures.length) return;
+  if (!isolated && (textures.length !== info.textures || names.length !== textures.length)) return;
   const seen = new Set();
   for (const name of names) {
     if (typeof name !== 'string' || !name.endsWith('.webp') ||
@@ -96,6 +104,8 @@ function planPack(root, info) {
   }
 
   const byContent = new Map(), aliases = new Map();
+  const outputs = new Map(), copies = [];
+  const prune = process.env.MU_PRUNE_PACKS === '1';
   let total = 0, bytes = 0;
   // Use an existing, short URL to keep old downloads useful. Resolve ties
   // in manifest order so a rebuild does not depend on directory order.
@@ -112,6 +122,23 @@ function planPack(root, info) {
     if (!stat?.isFile() || !stat.size || stat.size > 16 * 1024 * 1024) return;
     const data = readFileSync(source);
     const hash = createHash('sha256').update(data).digest('hex');
+    if (isolated) {
+      // On a versioned deployment give even a singleton the same stable URL
+      // it would have with peers. Otherwise keep every original URL intact.
+      const dest = prune && !keepHD.has('packs/' + info.id + '/' + name)
+        ? 'munew-' + hash + '.webp' : name;
+      if (dest !== name) {
+        aliases.set(name, dest);
+        copies.push(source);
+      }
+      if (!outputs.has(dest)) {
+        outputs.set(dest, source);
+        bytes += data.length;
+      } else if (!data.equals(readFileSync(outputs.get(dest)))) {
+        throw Error('Texture collision in ' + info.id);
+      }
+      continue;
+    }
     total += data.length;
     const first = byContent.get(hash);
     if (first) {
@@ -121,6 +148,20 @@ function planPack(root, info) {
       byContent.set(hash, name);
       bytes += data.length;
     }
+  }
+  if (isolated) {
+    if (!aliases.size && info.bytes === bytes && info.textures === textures.length) return;
+    const create = [];
+    for (const [name, source] of outputs) {
+      const target = join(dir, name);
+      if (target === source) continue;
+      if (lstatSync(target, { throwIfNoEntry: false })) {
+        if (!matches(source, target)) throw Error('Conflicting HD texture: ' + name);
+      } else create.push([source, target]);
+    }
+    for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
+    info.textures = textures.length;
+    return { path, pack, bytes, copies, create };
   }
   if (!aliases.size || total !== info.bytes || bytes > total * 0.9) return;
   for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
@@ -152,6 +193,8 @@ function sharePacks() {
     plans.push(plan);
   }
   if (!plans.length) return;
+  for (const plan of plans) for (const [source, target] of plan.create ?? [])
+    copyFileSync(source, target, constants.COPYFILE_EXCL);
   for (const plan of plans) publish(plan.path, plan.pack);
   publish(path, index);
   // Older clients may still be running with a cached pack.json. Only prune

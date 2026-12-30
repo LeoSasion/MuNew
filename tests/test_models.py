@@ -406,7 +406,7 @@ class ModelTests(unittest.TestCase):
             prepare.install({}, {}, True)
             build.assert_not_called()
             prepare.install({}, {}, True, shared_models=True)
-            build.assert_called_once_with(self.client)
+            build.assert_called_once_with(self.client, isolated=True)
             prepare.install({}, json.loads(state.read_text()), True)
             self.assertEqual(build.call_count, 2)
 
@@ -415,11 +415,11 @@ class ModelTests(unittest.TestCase):
         with patch.multiple(prepare, WORK=self.client, STATE=state), patch.object(prepare, 'git', return_value=''), \
                 patch.object(prepare, 'pack_models') as build:
             prepare.install({}, {}, True, shared_core=True)
-            build.assert_called_once_with(self.client, core=True, scene=False)
+            build.assert_called_once_with(self.client, isolated=True, core=True, scene=False)
             prepare.install({}, json.loads(state.read_text()), True)
-            build.assert_called_with(self.client, core=True, scene=False)
+            build.assert_called_with(self.client, isolated=True, core=True, scene=False)
             prepare.install({}, json.loads(state.read_text()), True, shared_core=False)
-            build.assert_called_with(self.client, core=False, scene=False)
+            build.assert_called_with(self.client, isolated=True, core=False, scene=False)
             build.reset_mock()
             prepare.install({}, json.loads(state.read_text()), True)
             build.assert_not_called()
@@ -432,8 +432,11 @@ class ModelTests(unittest.TestCase):
                 patch.object(prepare, 'pack_models') as build:
             prepare.install({}, {}, True, shared_models=True)
             equipment.assert_not_called()
-            build.assert_called_once_with(self.client)
+            build.assert_called_once_with(self.client, isolated=True)
             build.reset_mock()
             prepare.install({}, {}, True, shared_models=True, shared_gear=True)
-            equipment.assert_called_once_with(self.client)
-            build.assert_called_once_with(self.client, gear_textures=keys)
+            equipment.assert_called_once_with(self.client, isolated=True)
+            build.assert_called_once_with(self.client, isolated=True)
+            build.reset_mock()
+            prepare.install({}, json.loads(state.read_text()), True, isolate_assets=False)
+            build.assert_called_once_with(self.client, isolated=False, gear_textures=keys)

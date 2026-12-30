@@ -166,8 +166,25 @@ async function load(family: string, number: string, names: Requests) {
   const saved = single && local && await caches.match(root + family + '.json', options);
   if (single && !saved) return;
   const { sets, bytes } = saved ? await parseIndex(saved) : await catalog(family);
-  if (!sets[number]) return;
-  const [key, size, packed, costs] = sets[number];
+  if (sets[number]) return readPack(sets[number], names, local, single, bytes);
+  // A missing or damaged slot only falls back for its own GLB. The catalog
+  // has already been fetched and is shared across all simultaneous misses.
+  const results: Models = new Map();
+  await Promise.all([...names].map(async ([name, slot]) => {
+    const item = sets[number + '/' + slots[slot]];
+    if (!item) return;
+    try {
+      const model = await readPack(item, new Map([[name, slot]]), local, single, 0);
+      const file = model?.get(name);
+      if (file) results.set(name, file);
+    } catch { /* the caller can still fetch this original */ }
+  }));
+  return results;
+}
+
+async function readPack(entry: Entry, names: Requests, local: boolean, single: boolean, bytes: number) {
+  const options = { cacheName: 'mu-assets-v1' };
+  const [key, size, packed, costs] = entry;
   check(typeof key === 'string' && /^[0-9a-f]{32}$/.test(key));
   positive(size);
   positive(packed);

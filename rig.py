@@ -5,6 +5,8 @@ import json
 import struct
 from pathlib import Path
 
+from art import publish
+
 PLAYER_SHA256 = "34bf609f29b3587fb51140e83a5ed43bee3c9dfa2b3d7ad35d26a3be58c844a5"
 
 
@@ -92,13 +94,13 @@ def _smallest(header, data):
     return min(_pack(header, data), _pack_frames(header, data), key=len)
 
 
-def pack_rig(client):
+def pack_rig(client, *, disabled=False):
     folder = Path(client) / "public/game-assets/Player"
     glb = folder / "player.glb"
-    if not glb.is_file():
-        return
     packed = folder / "player-v1.rig"
-    raw = glb.read_bytes()
+    if any(path.is_symlink() for path in (glb, packed, *folder.parents, folder)):
+        raise ValueError("Refusing a redirected animation cache")
+    raw = glb.read_bytes() if glb.is_file() and not disabled else b""
     # The fast path assumes 60 Hz linear channels with a shared time track per action.
     # Never make those assumptions about a replacement model.
     if hashlib.sha256(raw).hexdigest() != PLAYER_SHA256:
@@ -122,7 +124,4 @@ def pack_rig(client):
                   targets=[[nodes[c["target"]["node"]]["name"], c["target"]["path"] == "rotation"]
                            for c in channels], clips=clips)
     payload = _smallest(header, data)
-    if not packed.exists() or packed.read_bytes() != payload:
-        tmp = packed.with_suffix(".rig.tmp")
-        tmp.write_bytes(payload)
-        tmp.replace(packed)
+    publish(packed, payload)

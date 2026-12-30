@@ -37,7 +37,7 @@ class InstallTests(unittest.TestCase):
             prepare.install(self.files, json.loads(self.state.read_text()), True)
             pack.assert_not_called()
             prepare.install(self.files, json.loads(self.state.read_text()), True, shared_gear=True)
-            pack.assert_called_once_with(self.work)
+            pack.assert_called_once_with(self.work, isolated=True)
             prepare.install(self.files, json.loads(self.state.read_text()), True)
             self.assertEqual(pack.call_count, 2)
 
@@ -102,7 +102,11 @@ class CheckoutTests(unittest.TestCase):
             for name in self.source + self.runtime + self.raw + self.excluded:
                 path = origin / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(name)
+                if name.endswith('.glb'):
+                    from tests.test_models import glb
+                    path.write_bytes(glb(b'abcd'))
+                else:
+                    path.write_text(name)
             prepare.git('add', '.')
             prepare.git('-c', 'user.name=test', '-c', 'user.email=test@example.org',
                         'commit', '-qm', 'fixture')

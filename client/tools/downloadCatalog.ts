@@ -167,7 +167,8 @@ export function downloadCatalog(root: string) {
     const part = /^game-assets\/Player\/((?:CW_|HDK_)?)(Helm|Armor|Pant|Glove|Boot)(Class|Male|ElfC?|Monk)([0-9]{2,3})\.glb$/.exec(path);
     if (part) {
       const catalog = 'munew-gear/' + part[1] + part[3] + '.json';
-      const item = read(catalog)?.[part[4]];
+      const sets = read(catalog);
+      const item = sets?.[part[4] + '/' + part[2]] ?? sets?.[part[4]];
       if (Array.isArray(item) && typeof item[0] === 'string' && /^[a-f0-9]{32}$/.test(item[0]) &&
           Array.isArray(item[3]) && item[3][slots.indexOf(part[2])] > 0)
         return record('munew-gear/' + item[0] + '.bin', catalog);

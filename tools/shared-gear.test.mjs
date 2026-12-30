@@ -271,3 +271,22 @@ test('gear image pool keeps 64 keys and refreshes only matching reads', async ()
   assert.ok(gearImage(keys[0], 2048));
   for (const key of keys.slice(2)) assert.ok(gearImage(key, 2048));
 });
+
+test('a damaged isolated armor pack does not invalidate the helm or require a pants entry', async t => {
+  const { entry, raw, originals } = fixture(256, false);
+  const broken = ['f'.repeat(32), ...entry.slice(1)];
+  globalThis.location = { search: '?sharedGear=1' };
+  t.after(() => { delete globalThis.location; });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (url.endsWith('Class.json')) return Response.json({ '01/Helm': entry, '01/Armor': broken });
+    return new Response(gzipSync(raw));
+  });
+  const { sharedGear } = await import('../client/src/common/sharedGear.ts?independent');
+  const [helm, armor, pants] = await Promise.all(paths.map(sharedGear));
+  assert.ok(originals[0].equals(helm));
+  assert.equal(armor, undefined);
+  assert.equal(pants, undefined);
+  assert.equal(calls.length, 3);
+});

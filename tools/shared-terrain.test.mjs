@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -101,6 +101,27 @@ test('shares concurrent packs, preserves bytes across maps and returns private c
   assert.ok(tile.equals(again[0]) && light.equals(again[1]));
   assert.equal(calls.length, 3);
   assert.equal(calls.filter(url => url.endsWith('.bin')).length, 1);
+});
+
+test('an isolated tile loads alone even with a second owner in the same map', async t => {
+  const root = mkdtempSync(resolve('tile-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const assets = join(root, 'public/game-assets');
+  mkdirSync(join(assets, 'World1'), { recursive: true });
+  const source = Buffer.concat([Buffer.alloc(24), Buffer.from([255, 216]), tile]);
+  for (const name of files) writeFileSync(join(assets, name), source);
+  execFileSync('python3', ['-B', '-c', 'import sys, terrain; terrain.pack_terrain(sys.argv[1], isolated=True)', root],
+    { cwd: new URL('../', import.meta.url) });
+  const cache = join(root, 'public/munew-terrain');
+  const catalog = JSON.parse(readFileSync(join(cache, 'World1.json'), 'utf8'));
+  const name = catalog.files['TileGrass01.OZJ'][0] + '.bin';
+  const { sharedTerrainImage: load, calls, responses } = await setup(t);
+  responses.push(() => Response.json(catalog), () => new Response(readFileSync(join(cache, name))));
+  const first = await load(path, new Set([path]));
+  assert.ok(source.equals(first));
+  first.fill(0);
+  assert.ok(source.equals(await load(other, new Set([other]))));
+  assert.deepEqual(calls, ['./munew-terrain/World1.json', './munew-terrain/' + name]);
 });
 
 for (const search of ['', '?sharedTerrain=1&nogz']) {

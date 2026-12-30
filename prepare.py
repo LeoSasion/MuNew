@@ -7,10 +7,11 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+import assets as guard
 from gear import pack_gear
 from grass import bake_grass
 from rig import pack_rig
-from art import pack_art
+from art import pack_art, publish
 from models import pack_models
 from terrain import pack_terrain
 
@@ -84,8 +85,11 @@ def checkout_patterns(assets, full_data):
 
 
 def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
-            shared_core=None):
+            shared_core=None, isolate_assets=None, allow_shared_change=()):
     WORK.mkdir(parents=True, exist_ok=True)
+    guard.regular(WORK)
+    guard.regular(WORK / ".git")
+    guard.regular(STATE)
     if not (WORK / ".git").is_dir():
         if any(WORK.iterdir()):
             raise SystemExit(f"Expected an empty directory at {WORK}")
@@ -112,19 +116,23 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:
             git("checkout", "--quiet", "--detach", REV)
+            # A rejected first build must be retryable without a second checkout.
+            publish(STATE, json.dumps(dict(assets=assets, full_data=full_data, files={})).encode())
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
         files = overlay(Path(tmp))
         if assets:
             key = 'src/libs/mu/localGrass.ts'
             baked = Path(tmp) / 'localGrass.ts'
-            bake_grass(WORK / 'public/game-assets', files[key], baked)
+            exclude = frozenset(guard.read_rules()["independent"])
+            bake_grass(WORK / 'public/game-assets', files[key], baked, **({"exclude": exclude} if exclude else {}))
             files[key] = baked
-        install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data, shared_core)
+        install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data, shared_core,
+                isolate_assets, allow_shared_change)
 
 
 def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
-            shared_core=None):
+            shared_core=None, isolate_assets=None, allow_shared_change=()):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -141,32 +149,57 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
                        bool(git("diff", "--name-only", "HEAD", "--", name)))
         if changed:
             raise SystemExit(f"Local change in {target}. Save it before re-running.")
-    for name, p in files.items():
-        target = WORK / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or digest(target) != hashes[name]:
-            shutil.copyfile(p, target)
     shared_gear = assets and (shared_gear or old.get("shared_gear", False))
     shared_terrain = assets and (shared_terrain or old.get("shared_terrain", False))
     shared_models = assets and (shared_models or old.get("shared_models", False))
     if shared_core is None:
         shared_core = old.get("shared_core", False)
     shared_core = assets and shared_core
+    if isolate_assets is None:
+        isolate_assets = old.get("isolate_assets", True)
+    settings = dict(assets=assets, full_data=full_data, files=hashes, isolate_assets=isolate_assets,
+                    shared_models=shared_models, shared_terrain=shared_terrain,
+                    shared_gear=shared_gear, shared_core=shared_core)
     if assets:
-        pack_rig(WORK)
-        pack_art(WORK)
-        textures = pack_gear(WORK) if shared_gear else None
+        deleted = git("ls-files", "--deleted", "-z", "--", "Data", "public/game-assets", "public/items", "public/packs").split("\0")
+        removed = [path.removeprefix("public/") for path in deleted if path]
+        snapshot, _, problems = guard.inspect(WORK, allow_shared_change, removed, overlay=files)
+        guard.require_clean(problems)
+        exclude = frozenset(snapshot["rules"]["independent"])
+        skip = {"exclude": exclude} if exclude else {}
+        options = dict(isolated=isolate_assets, **skip)
+        # Keep explicitly referenced raw copies even if a wrapper is byte-identical.
+        keep = set(snapshot["references"]) | exclude | set(snapshot["rules"]["ids"].values())
+        settings["keep_world_files"] = sorted(k for k in keep if k.startswith("game-assets/World"))
+        settings["keep_hd_files"] = sorted(k for k in keep if k.startswith("packs/") and
+                                           (k in exclude or k in snapshot["rules"]["ids"].values() or
+                                            any("#" not in o for o in snapshot["references"].get(k, []))))
+        publish(WORK / guard.PENDING, b"Preparing S6 assets")
+    for name, p in files.items():
+        target = WORK / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or digest(target) != hashes[name]:
+            shutil.copyfile(p, target)
+    if assets:
+        if guard.PLAYER in exclude:
+            pack_rig(WORK, disabled=True)
+        else:
+            pack_rig(WORK)
+        pack_art(WORK, **skip)
+        textures = pack_gear(WORK, **options) if shared_gear else None
+        if shared_terrain:
+            pack_terrain(WORK, **options)
         # Rebuild once on opt-out to retire any previously generated core chunks.
         if shared_models or shared_core or old.get("shared_core"):
-            options = {"gear_textures": textures} if textures else {}
+            if textures and not isolate_assets:
+                options.update(gear_textures=textures)
             if shared_core or not shared_models:
                 options.update(core=shared_core, scene=shared_models)
             pack_models(WORK, **options)
-        if shared_terrain:
-            pack_terrain(WORK)
-    STATE.write_text(json.dumps({"assets": assets, "full_data": full_data, "files": hashes,
-                                 "shared_models": shared_models, "shared_terrain": shared_terrain,
-                                 "shared_gear": shared_gear, "shared_core": shared_core}), encoding="utf-8")
+        guard.save(WORK, snapshot)
+    publish(STATE, json.dumps(settings).encode())
+    if assets:
+        (WORK / guard.PENDING).unlink()
     print(f"Ready: {WORK} ({len(files)} MuNew files, assets={assets}, full_data={full_data})")
 
 
@@ -183,9 +216,16 @@ if __name__ == "__main__":
                         help="generate the optional S6 terrain and grass cache")
     parser.add_argument("--shared-gear", action="store_true",
                         help="generate the optional lossless S6 armour set cache")
+    parser.add_argument("--isolate-assets", action=argparse.BooleanOptionalAction,
+                        help="keep each S6 model and texture independent (default on)")
+    parser.add_argument("--allow-shared-change", action="append", default=[], metavar="PATH",
+                        help="intentionally change this shared external file for all owners this run")
     args = parser.parse_args()
     if args.source_only and (args.shared_models or args.shared_terrain or args.shared_gear or
-                             args.shared_core is not None):
+                             args.shared_core is not None or args.isolate_assets is not None or args.allow_shared_change):
         parser.error("asset cache options require runtime assets")
-    prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear, args.full_data,
-            args.shared_core)
+    try:
+        prepare(args.source_only, args.shared_models, args.shared_terrain, args.shared_gear, args.full_data,
+                args.shared_core, args.isolate_assets, args.allow_shared_change)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")

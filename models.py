@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
+import zlib
 from typing import NamedTuple, Union
 
 import model_codec
@@ -502,25 +504,15 @@ def model_files(folder):
                 yield from sorted(child.glob('*.glb'))
 
 
-def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False):
-    public = Path(client) / 'public'
-    root, dest = public / 'game-assets', public / 'munew-models'
-    if public.is_symlink() or root.is_symlink() or dest.is_symlink():
-        raise ValueError('Refusing to follow symlinks in the model cache')
-    dest.mkdir(parents=True, exist_ok=True)
+def grouped_models(dest, folders, gear_textures):
     # Count across folders without keeping every map's GLBs in memory.
     sources = {}
     labels, seen, edits = {}, {}, {}
     small = defaultdict(list)
     paths = []
-    for folder in sorted(root.glob('*')):
-        selected_folder = (scene and SCENE.fullmatch(folder.name)) or (core and folder.name in CORE)
-        if not selected_folder or folder.is_symlink() or not folder.is_dir():
-            continue
-        sources[folder.name] = {}
-        for path in model_files(folder):
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MODEL:
-                continue
+    for folder, files in folders.items():
+        sources[folder] = {}
+        for path in files:
             paths.append(path)
             raw = path.read_bytes()
             info = map_labels(path, raw)
@@ -528,7 +520,7 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False):
                 labels[path] = info
             regions = images(raw, minimum=128)
             if regions:
-                sources[folder.name][path] = regions
+                sources[folder][path] = regions
 
     eligible = external_groups(sources)
 
@@ -620,6 +612,161 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False):
             baseline += old
             record(path, store_body(entry.body[0], data, {path: entry})[path])
 
+    return manifests, chunks, baseline
+
+
+def isolated_model(raw, sha):
+    """One source determines its own recipe, even after the last peer leaves."""
+    # A fixed filename allowance makes encoding independent of the source path.
+    estimate = Path('model.glb')
+    parts = []
+    for start, size, key in images(raw):
+        # Keep compressible data in the body. Already-compressed images can
+        # be shared by content alone, without looking for a second consumer.
+        image = raw[start:start+size]
+        if len(gzip.compress(image, compresslevel=9, mtime=0)) + min(512, size // 20) >= size:
+            parts.append((start, size, key))
+    if parts:
+        masked = bytearray(raw)
+        for start, size, _ in parts:
+            masked[start:start+size] = bytes(size)
+        old = len(gzip.compress(raw, compresslevel=9, mtime=0))
+        data = model_codec.pack_stream(masked)
+        entry = Recipe(sha, digest(data)[:32], len(raw), parts)
+        candidate = Candidate(old, data, entry, entry_cost(estimate, entry))
+        better = packed_model(estimate, raw, candidate)
+        if better:
+            _, data, entry = better
+        # Bound the single-owner payload penalty even with many small slots.
+        image_bytes = sum({key: n for _, n, key in parts}.values())
+        if len(data) + image_bytes <= old + min(MAX_EXTRA, old // 10):
+            return old, data, entry
+    return packed_model(estimate, raw)
+
+
+def isolated_models(dest, folders, state):
+    """A private index avoids repeating codec selection on unchanged GLBs."""
+    # Changing either encoder or the local Deflate implementation invalidates
+    # old decisions. This state never enters a public catalog or a release.
+    version = digest(Path(__file__).read_bytes() + Path(model_codec.__file__).read_bytes()
+                     + (sys.version + zlib.ZLIB_RUNTIME_VERSION).encode())
+    prior = {}
+    if state.parent.is_dir() and not state.is_symlink():
+        try:
+            saved = read_index(state)
+            records = saved.get('records')
+            if (isinstance(records, dict) and saved.get('version') == version and
+                    saved.get('digest') == digest(model_codec.compact(records))):
+                prior = records
+        except (ValueError, RecursionError):
+            pass  # A damaged private cache can always be rebuilt from originals.
+    current, verified, manifests = {}, {}, {}
+    baseline = 0
+
+    def reusable(sha, size):
+        record = prior.get(sha)
+        if not isinstance(record, list) or len(record) != 3:
+            return
+        old, entry, files = record
+        if entry is None:
+            return record if record == [0, None, {}] else None
+        if (type(old) is not int or old <= 0 or not isinstance(files, dict)
+                or not isinstance(entry, list) or len(entry) != 4 or entry[0] != sha or entry[2] != size):
+            return
+        # Never let a partial file list retire a live image or retain a peer's
+        # chunks. Isolated entries only use literal image keys and one body.
+        body, parts = entry[1], entry[3]
+        if isinstance(body, list):
+            if (len(body) not in (2, 3) or type(body[1]) is not int or not 5 <= body[1] <= MAX_MODEL
+                    or len(body) == 3 and body[2] not in ('xyz', 'pred')):
+                return
+            body = body[0]
+        elif not parts:
+            return
+        if not isinstance(body, str) or not isinstance(parts, list) or len(parts) > MAX_IMAGES:
+            return
+        required = {body + '.bin'}
+        last = 0
+        for part in parts:
+            if not isinstance(part, list) or len(part) != 3:
+                return
+            at, n, key = part
+            if (type(at) is not int or type(n) is not int or not isinstance(key, str)
+                    or at < last or n < MIN_TEXTURE or at + n > size):
+                return
+            last = at + n
+            required.add(key + '.img')
+        if required != files.keys():
+            return
+        for name, expected in files.items():
+            if not CHUNK.fullmatch(name) or not isinstance(expected, str) or not expected.startswith(name[:32]):
+                return
+            if verified.get(name) == expected:
+                continue
+            target = dest / name
+            if (target.is_symlink() or not target.is_file() or target.stat().st_size > MAX_MODEL + 65536
+                    or digest(target.read_bytes()) != expected):
+                return
+        return record
+
+    def build(raw, sha):
+        result = isolated_model(raw, sha)
+        if not result:
+            return [0, None, {}]
+        old, data, entry = result
+        files = {}
+
+        def emit(name, payload):
+            fingerprint = digest(payload)
+            if verified.get(name) != fingerprint:
+                publish(dest / name, payload)
+            files[name] = fingerprint
+
+        emit(digest(data)[:32] + '.bin', data)
+        for start, size, key in entry.parts:
+            emit(key + '.img', raw[start:start+size])
+        return [old, entry, files]
+
+    for folder, paths in folders.items():
+        entries = manifests[folder + '.json'] = {}
+        for path in paths:
+            raw = path.read_bytes()
+            sha = digest(raw)
+            if sha not in current:
+                current[sha] = reusable(sha, len(raw)) or build(raw, sha)
+            old, entry, files = current[sha]
+            verified.update(files)
+            if entry:
+                entries[catalog_key(path)[1]] = entry
+                baseline += old
+    if state.parent.is_dir():
+        publish(state, model_codec.compact({'version': version, 'records': current,
+                                            'digest': digest(model_codec.compact(current))}))
+    return manifests, set(verified), baseline
+
+
+def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False,
+                isolated=False, exclude=frozenset()):
+    public = Path(client) / 'public'
+    root, dest = public / 'game-assets', public / 'munew-models'
+    if public.is_symlink() or root.is_symlink() or dest.is_symlink() or (Path(client) / '.git').is_symlink():
+        raise ValueError('Refusing to follow symlinks in the model cache')
+    dest.mkdir(parents=True, exist_ok=True)
+    folders = {}
+    for folder in sorted(root.glob('*')):
+        selected = (scene and SCENE.fullmatch(folder.name)) or (core and folder.name in CORE)
+        if not selected or folder.is_symlink() or not folder.is_dir():
+            continue
+        folders[folder.name] = [path for path in model_files(folder)
+                                if not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_MODEL
+                                and path.relative_to(public).as_posix() not in exclude]
+
+    if isolated:
+        cache = Path(client) / '.git/munew-model-cache.json'
+        manifests, chunks, baseline = isolated_models(dest, folders, cache)
+    else:
+        manifests, chunks, baseline = grouped_models(dest, folders, gear_textures)
+
     # Retire only our own old files, after all new chunks and indexes are live.
     state = Path(client) / '.git/munew-models.json'
     old = read_index(state)
@@ -640,4 +787,5 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False):
                         and digest(target.read_bytes())[:32] == name[:32]):
                     target.unlink()
     count = sum(len(x) for x in manifests.values())
-    print(f'Shared models: {count} GLBs, gzip {baseline} -> cache {total} bytes including catalogs')
+    mode = 'Isolated' if isolated else 'Shared'
+    print(f'{mode} models: {count} GLBs, gzip {baseline} -> cache {total} bytes including catalogs')

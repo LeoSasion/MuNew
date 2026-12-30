@@ -79,13 +79,15 @@ def grass_ramp(folder: Path) -> Optional[str]:
     return base64.b64encode(data).decode('ascii') if any(data) else ''
 
 
-def grass_table(root: Path):
+def grass_table(root: Path, *, exclude=frozenset()):
     """Bake only the RGB columns that exist. An omitted world must probe its original cards."""
     table = {}
     if any(p.is_symlink() for p in (root, *root.parents)):
         return table
     for folder in sorted(root.glob('World*')):
         if not re.fullmatch(r'World[1-9][0-9]{0,3}', folder.name):
+            continue
+        if any(f'game-assets/{folder.name}/TileGrass0{i+1}.OZT' in exclude for i in range(SLOTS)):
             continue
         ramp = grass_ramp(folder)
         if ramp is None:
@@ -102,13 +104,13 @@ def grass_table(root: Path):
     return table
 
 
-def bake_grass(root, template, output):
+def bake_grass(root, template, output, *, exclude=frozenset()):
     """Generate a local module in the preparation staging directory, never in the source repo."""
     marker = '/* local grass */ {}'
     source = template.read_text(encoding='utf8')
     if source.count(marker) != 1:
         raise ValueError('Missing local grass table marker')
-    table = json.dumps(grass_table(root), separators=(',', ':'))
+    table = json.dumps(grass_table(root, exclude=exclude), separators=(',', ':'))
     # Bound unconditional startup cost even in heavily customised data trees.
     if len(table) > 16 * 1024:
         table = '{}'

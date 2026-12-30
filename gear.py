@@ -161,7 +161,7 @@ def build_group(paths):
             return data, size, costs, images
 
 
-def pack_gear(client):
+def pack_gear(client, *, isolated=False, exclude=frozenset()):
     public = Path(client) / 'public'
     assets = public / 'game-assets'
     player, dest = assets / 'Player', public / 'munew-gear'
@@ -171,15 +171,17 @@ def pack_gear(client):
     groups = defaultdict(dict)
     for path in sorted(player.glob('*.glb')):
         match = NAME.fullmatch(path.name)
-        if match and not path.is_symlink() and path.is_file():
+        if match and path.relative_to(public).as_posix() not in exclude and not path.is_symlink() and path.is_file():
             prefix, slot, family, number = match.groups()
+            if isolated:
+                number += '/' + slot
             groups[prefix + family, number][SLOTS.index(slot)] = path
 
     indexes = defaultdict(dict)
     textures = set()
     active, original, total = {}, 0, 0
     for (family, number), paths in groups.items():
-        if len(paths) < 3:
+        if not isolated and len(paths) < 3:
             continue
         result = build_group(paths)
         if not result:
@@ -212,5 +214,5 @@ def pack_gear(client):
                 if not path.is_symlink() and path.is_file() and digest(path.read_bytes())[:32] == name[:32]:
                     path.unlink()
     count = sum(map(len, indexes.values()))
-    print(f'Equipment: {count} sets, full sets gzip {original} -> {total} bytes including indexes')
+    print(f'Equipment: {count} packs, gzip {original} -> {total} bytes including indexes')
     return textures

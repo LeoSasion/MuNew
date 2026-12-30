@@ -94,8 +94,9 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
       typeof sha !== 'string' || !/^[a-f0-9]{64}$/.test(sha) ||
       ![total, size, head, tail, worlds].every(Number.isSafeInteger) ||
       worlds < 1 || size < 28 || total > limit || head < 0 || head + first > tail || tail + size - first > total) return;
-  // A partial set may read an already downloaded pack, never fetch one.
-  const partial = Object.entries(files).some(([name, tile]) =>
+  // A single-tile pack has no extra bytes to fetch, even when another
+  // unrequested filename points to that same tile.
+  const partial = size < total && Object.entries(files).some(([name, tile]) =>
     tile[0] === key && !requested.has(world + '/' + name));
   let pending: Promise<Uint8Array>;
   if (partial && packs.get(key)?.size !== total) {

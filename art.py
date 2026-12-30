@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import struct
 from tempfile import TemporaryDirectory
+import unicodedata
 import zlib
 
 try:
@@ -167,25 +168,54 @@ def pack_sprite(dest, raw):
     return name
 
 
-def pack_art(client):
+def sprite_sources(root, exclude):
+    """Validate all browser lookup keys before publishing even the first image."""
+    keys, sources = {}, []
+    for folder in sorted(root.glob("*")):
+        interface = folder.name.lower() == "interface"
+        if not interface and not folder.name.lower().startswith("world"):
+            continue
+        if folder.is_symlink():
+            raise ValueError(f"Refusing to read sprites through a symlink: {folder}")
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.rglob("*") if interface else folder.iterdir()):
+            if not interface and path.name.lower() != "mini_map.ozt":
+                continue
+            if path.is_symlink():
+                raise ValueError(f"Refusing to read sprites through a symlink: {path}")
+            if path.suffix.lower() != ".ozt" or not path.is_file():
+                continue
+            name = path.relative_to(root).as_posix()
+            # The loader lowercases paths. Reject equivalent Unicode spellings
+            # too, including excluded files that could otherwise hit this key.
+            key = name.lower()
+            canonical = unicodedata.normalize("NFC", key.casefold())
+            if canonical in keys:
+                raise ValueError(f"Sprite key collision: {keys[canonical]} and {name}")
+            keys[canonical] = name
+            if "Data/" + name not in exclude:
+                sources.append((path, key))
+    return sources
+
+
+def pack_art(client, *, exclude=frozenset()):
     root = Path(client) / "Data"
     dest = Path(client) / "public/munew-sprites"
-    if dest.is_symlink() or dest.parent.is_symlink():
-        raise ValueError(f"Refusing to write through a symlink: {dest}")
-    dest.mkdir(exist_ok=True, parents=True)
     index = dest / "index.json"
     cache = Path(client) / ".git/munew-art.json"
+    for path in (Path(client), root, dest.parent, dest, index, cache.parent, cache):
+        if path.is_symlink():
+            raise ValueError(f"Refusing to access sprite cache through a symlink: {path}")
+    sources = sprite_sources(root, exclude)
+    dest.mkdir(exist_ok=True, parents=True)
     previous = {name for name in read_index(index).values() if isinstance(name, str)}
     fingerprints = read_index(cache)
     codec = f"{Image.__version__}:{features.version('webp')}" if Image else "png"
     current = {}
     entries = {}
-    sources = list((root / "Interface").rglob("*")) + list(root.glob("World*/mini_map.OZT"))
-    for file in sorted(sources):
-        if file.suffix.lower() != ".ozt" or not file.is_file():
-            continue
+    for file, key in sources:
         raw = file.read_bytes()
-        key = file.relative_to(root).as_posix().lower()
         # Key the private build cache by content so aliases and renames share
         # one conversion. The public manifest remains keyed by game path.
         signature = "v3:" + codec + ":" + hashlib.sha256(raw).hexdigest()

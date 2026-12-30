@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from art import Image, publish, read_index
-from grass import grass_ramp
+from grass import SLOTS, grass_ramp
 
 TILE = re.compile(r'(?:TerrainLight|Tile(?:Grass0[12]|Ground0[123]|Water0[12]|Wood01|Rock0[1-7]))\.OZJ')
 PACK_LIMIT = 2 * 1024 * 1024
@@ -101,10 +101,29 @@ def layer_plan(usage, sizes):
     return [cells, aliases]
 
 
-def pack_terrain(client):
+def terrain_packs(sources, isolated):
+    if isolated:
+        # One immutable payload per distinct file. 'worlds' is only an
+        # eviction hint, so keep it stable as duplicate owners come and go.
+        for item in sources.items():
+            yield [item], 1
+        return
+
+    # The compact mode only groups images used by the same set of maps.
+    groups = defaultdict(list)
+    for sha, paths in sources.items():
+        worlds = frozenset(p.parent.name for p in paths)
+        groups[worlds].append((sha, paths))
+    for worlds, items in groups.items():
+        for group in batches(items):
+            yield group, len(worlds)
+
+
+def pack_terrain(client, *, isolated=False, exclude=frozenset()):
     public = Path(client) / 'public'
     root, dest = public / 'game-assets', public / 'munew-terrain'
-    if public.is_symlink() or root.is_symlink() or dest.is_symlink():
+    state = Path(client) / '.git/munew-terrain.json'
+    if any(path.is_symlink() for path in (Path(client), public, root, dest, state.parent, state)):
         raise ValueError('Refusing to follow symlinks in the terrain cache')
     dest.mkdir(parents=True, exist_ok=True)
     usage = terrain_usage(client)
@@ -112,14 +131,19 @@ def pack_terrain(client):
     for folder in sorted(root.glob('World*')):
         if not re.fullmatch('World[0-9]+', folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
-        ramp = grass_ramp(folder)
+        prefix = folder.relative_to(public).as_posix() + '/'
+        # All card columns form one runtime texture. An excluded input
+        # requires this world to load the original cards together.
+        skip_ramp = any(prefix + f'TileGrass0{i+1}.OZT' in exclude for i in range(SLOTS))
+        ramp = None if skip_ramp else grass_ramp(folder)
         entry = {'files': {}}
         if ramp is not None:
             entry['grass'] = [ramp, digest(base64.b64decode(ramp))]
         catalogs[folder.name] = entry
         files, sizes = {}, {}
         for path in sorted(folder.glob('*.OZJ')):
-            if (not TILE.fullmatch(path.name) or path.is_symlink() or not path.is_file()
+            if (prefix + path.name in exclude or not TILE.fullmatch(path.name)
+                    or path.is_symlink() or not path.is_file()
                     or not 28 <= path.stat().st_size <= PACK_LIMIT):
                 continue
             raw = path.read_bytes()
@@ -131,41 +155,40 @@ def pack_terrain(client):
                             sizes[path.name] = image.size
                     except (OSError, ValueError, Image.DecompressionBombError):
                         pass
-        plan = layer_plan(usage.get(folder.name), sizes)
+        mapping = prefix + f'EncTerrain{folder.name[5:]}.map'
+        plan = None if mapping in exclude else layer_plan(usage.get(folder.name), sizes)
         omit = {}
         if plan:
+            if isolated:
+                # Keep the landing order without binding an unused tile to
+                # a different same-size tile in the browser or downloader.
+                plan = [plan[0], {}]
             entry['layers'] = plan
             omit = plan[1]
         for path, sha in files.items():
             if path.name not in omit:
                 sources[sha].append(path)
 
-    # Only group images used by the same set of maps. A shared image gets
-    # one URL and never drags another map's private art into a cold load.
-    groups = defaultdict(list)
-    for sha, paths in sources.items():
-        worlds = frozenset(p.parent.name for p in paths)
-        groups[worlds].append((sha, paths))
-
-    state = Path(client) / '.git/munew-terrain.json'
     previous, active = read_index(state), {}
 
     def write(name, data):
         publish(dest / name, data)
         active[name] = digest(data)
 
-    for worlds, items in groups.items():
-        for group in batches(items):
-            name, packed, files, size = encode(group, len(worlds))
-            # Avoid adding a sidecar if gzip and new index entries cost more
-            # than the originals on the first visit.
-            if len(packed) + 192 * len(group) >= size:
-                continue
-            write(name, packed)
-            for path, entry in files.items():
-                catalogs[path.parent.name]['files'][path.name] = entry
+    for group, worlds in terrain_packs(sources, isolated):
+        name, packed, files, size = encode(group, worlds)
+        # Avoid adding a sidecar if gzip and new index entries cost more
+        # than the originals on the first visit.
+        if len(packed) + 192 * len(group) >= size:
+            continue
+        write(name, packed)
+        for path, entry in files.items():
+            catalogs[path.parent.name]['files'][path.name] = entry
 
     for world, catalog in catalogs.items():
+        if isolated:
+            # The first owner of a digest must not reorder another map.
+            catalog['files'] = dict(sorted(catalog['files'].items()))
         write(world + '.json', json.dumps(catalog, separators=(',', ':')).encode())
     if state.parent.is_dir():
         publish(state, json.dumps(active, sort_keys=True).encode())

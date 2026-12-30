@@ -452,3 +452,59 @@ test('unused terrain rows share the representative pack only under shared terrai
   assert.equal(cached.jobs.get('./munew-terrain/' + key + '.bin').originals.size, 2);
   assert.equal(cached.catalogs.size, 1);
 });
+
+test('isolated builds retain referenced world copies and stock HD URLs, recalculate edited sizes', t => {
+  const tree = fixture(t);
+  const { write, file, run } = tree;
+  const raw = 'game-assets/World1/tile.jpg';
+  write('../.git/munew.json', JSON.stringify({ isolate_assets: true, keep_world_files: [raw] }));
+  write(raw, 'pixels');
+  write('game-assets/World1/tile.OZJ', Buffer.concat([Buffer.alloc(24), Buffer.from('pixels')]));
+  write('packs/index.json', JSON.stringify({ packs: [hdPack(tree)] }));
+  const original = readFileSync(file('packs/upscaled-512/pack.json'));
+  write('packs/upscaled-512/tile.webp', 'new gray');
+  run();
+  assert.equal(readFileSync(file(raw), 'utf8'), 'pixels');
+  assert.deepEqual(readFileSync(file('packs/upscaled-512/pack.json')), original);
+  assert.equal(JSON.parse(readFileSync(file('packs/index.json'))).packs[0].bytes, 20);
+});
+
+test('versioned isolated HD URLs do not depend on who else uses a texture', t => {
+  const build = color => {
+    const tree = fixture(t);
+    const { write, file, run } = tree;
+    const dir = 'packs/upscaled-512/';
+    const keep = 'Player/Lucky item.webp';
+    write('../.git/munew.json', JSON.stringify({ isolate_assets: true, keep_hd_files: [dir + keep] }));
+    write('packs/index.json', JSON.stringify({ packs: [hdPack(tree)] }));
+    write(dir + 'tile.webp', color);
+    run({ MU_PRUNE_PACKS: '1' });
+    run({ MU_PRUNE_PACKS: '1' });
+    const table = JSON.parse(readFileSync(file(dir + 'pack.json'))).textures;
+    const fixed = table['Object71/stone|64x128|ozj'];
+    assert.equal(table['Player/LuckyItem|32x16'], keep);
+    assert.equal(readFileSync(file(dir + keep), 'utf8'), 'grey');
+    assert.equal(readFileSync(file(dir + fixed), 'utf8'), 'grey');
+    assert.equal(readFileSync(file(dir + table['Object8/tile|512x512']), 'utf8'), color);
+    assert.equal(existsSync(file(dir + 'tile.webp')), false);
+    assert.equal(JSON.parse(readFileSync(file('packs/index.json'))).packs[0].bytes,
+      12 + (color === 'grey' ? 0 : color.length));
+    return fixed;
+  };
+  assert.equal(build('grey'), build('orange'));
+});
+
+test('gear catalog resolves isolated slots without claiming another slot or an invalid pack', t => {
+  const { dist, write } = fixture(t);
+  const raw = gzipSync('helm'), key = digest(raw).slice(0, 32);
+  write('munew-gear/Class.json', JSON.stringify({
+    '01/Helm': [key, 4, raw.length, [500, 0, 0, 0, 0]],
+    '01/Pant': ['a'.repeat(32), 4, raw.length, [0, 0, 500, 0, 0]],
+  }));
+  write('munew-gear/' + key + '.bin', raw);
+  const c = downloadCatalog(dist);
+  const id = c.replacement('game-assets/Player/HelmClass01.glb');
+  assert.equal(c.variants[id][0], './munew-gear/' + key + '.bin');
+  assert.equal(c.replacement('game-assets/Player/ArmorClass01.glb'), undefined);
+  assert.equal(c.replacement('game-assets/Player/PantClass01.glb'), undefined);
+});
