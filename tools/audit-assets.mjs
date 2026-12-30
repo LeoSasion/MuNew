@@ -4,6 +4,7 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { recommendation } from '../client/src/common/downloadProfiles.ts';
 import { downloadPlan } from '../client/src/common/downloadPlan.ts';
 
 function bucket(path) {
@@ -52,7 +53,18 @@ function coldPlan(raw, name, language, s6) {
     { estimate: true, indexUrl: './' + name }).total;
   const core = g => g.kind === 'core' || g.id === 'language:' + language;
   const hasLanguage = language === 'Eng' || index.groups.some(g => g.id === 'language:' + language);
+  const presets = {};
+  if (s6 && hasLanguage) for (const mode of ['quick', 'standard']) {
+    const { includeCore, suggested } = recommendation(mode, index.groups);
+    const groups = index.groups.filter(g => core(g) || suggested.has(g.id));
+    const original = cost(groups);
+    const bytes = raw.length + downloadPlan(index, groups, prefs, () => false,
+      { estimate: true, indexUrl: './' + name, includeCore }).total;
+    presets[mode] = { maps: [...suggested], bytes, unrestrictedSameMaps: original,
+      savedPercent: +((1 - bytes / original) * 100).toFixed(2) };
+  }
   return {
+    ...(s6 && hasLanguage ? { presets } : {}),
     language: hasLanguage ? language : null,
     coreAndLanguage: hasLanguage ? cost(index.groups.filter(core)) : null,
     withWorld1: hasLanguage && index.groups.some(g => g.id === 'map:1')

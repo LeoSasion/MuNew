@@ -9,7 +9,8 @@ vi.mock('./compressedAssets', () => ({
 }));
 
 import { settleSidecars } from './compressedAssets';
-import { assetDownload as store, clearDownloaded, startDownload, cancelDownload } from './assetDownload';
+import { assetDownload as store, clearDownloaded, startDownload, cancelDownload, loadAssetsIndex } from './assetDownload';
+import { rememberModel } from './downloadProfiles';
 
 function setup(n: number) {
   const files: [string, number][] = Array.from({length:n}, (_,i)=>[String(i),10]);
@@ -30,6 +31,67 @@ afterEach(async()=>{
 });
 
 describe('download lifecycle',()=>{
+  it('rechecks the light core after a gear change on an unchanged build', async () => {
+    setup(1);
+    const core = { ...store.index!.groups[0], files: 2, bytes: 60, transfer: 60,
+      dirs: [['./game-assets/Player/', [['HelmMale55.glb', 50], ['player.glb', 10]]]] as [string, [string, number][]][] };
+    const index = { ...store.index!, variants: [], groups: [core] };
+    store.index = index;
+    vi.stubGlobal('fetch', async (url: string) =>
+      new Response(url.endsWith('assets-index.json') ? JSON.stringify(index) : 'ok'));
+    try {
+      store.setProfile('quick');
+      await startDownload();
+      await loadAssetsIndex();
+      expect(store.cached.has('core')).toBe(true);
+      expect(store.selectedTransfer).toBe(10);
+      rememberModel('./game-assets/Player/HelmMale55.glb', true);
+      await loadAssetsIndex();
+      expect(store.cached.has('core')).toBe(false);
+      expect(store.done).toBe(false);
+      expect(store.selectedTransfer).toBe(60);
+    } finally {
+      store.setProfile('custom');
+    }
+  });
+
+  it('uses the same filtered core for estimates and requests, retaining custom choices', async () => {
+    setup(1);
+    const core = { ...store.index!.groups[0], files: 2, bytes: 60, transfer: 60,
+      dirs: [['./game-assets/Item/', [['Event.glb', 50]]], ['./game-assets/Player/', [['player.glb', 10]]]] as [string, [string, number][]][] };
+    const map = { ...core, kind: 'map' as const, id: 'map:1', world: 1, files: 1, bytes: 5, transfer: 5,
+      dirs: [['./game-assets/World1/', [['Tile.OZJ', 5]]]] as [string, [string, number][]][] };
+    store.index = { ...store.index!, variants: [], groups: [core, map] };
+    const fetch = vi.fn(async (_url: string) => new Response('ok'));
+    vi.stubGlobal('fetch', fetch);
+    store.setProfile('custom');
+    const previous = store.isChosen(map);
+    try {
+      store.setProfile('quick');
+      expect(store.isChosen(map)).toBe(true);
+      expect(store.groups[0].transfer).toBe(10);
+      expect(store.selectedTransfer).toBe(15);
+      const task = startDownload();
+      store.setProfile('full');
+      expect(store.profile).toBe('quick');
+      await task;
+      expect(fetch.mock.calls.map(([url]) => url).sort()).toEqual(
+        ['./game-assets/Player/player.glb', './game-assets/World1/Tile.OZJ']);
+      expect(store.expected).toBe(15);
+      store.toggle(map);
+      expect(store.selectedTransfer).toBe(10);
+      store.setProfile('full');
+      expect(store.cached.size).toBe(0);
+      expect(store.selectedTransfer).toBe(65);
+      expect(store.required(map)).toBe(true);
+      await startDownload();
+      expect(fetch.mock.calls.at(-1)?.[0]).toBe('./game-assets/Item/Event.glb');
+    } finally {
+      store.setProfile('custom');
+      expect(store.isChosen(map)).toBe(previous);
+    }
+  });
+
   it('locks the current language with Core, keeping manually selected languages', async () => {
     setup(1);
     const make = (folder: string) => ({

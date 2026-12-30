@@ -82,9 +82,26 @@ function manifest(path) {
   }
 }
 
+// Never delete an unrecognized file, a symlink or an edited sidecar.
+function previousHD(dir, desc) {
+  if (!Array.isArray(desc) || desc.length !== 3 || desc[0] !== 2 ||
+      typeof desc[1] !== 'string' || !/^[a-f0-9]{64}$/.test(desc[1]) ||
+      !Number.isSafeInteger(desc[2]) || desc[2] <= 0 || desc[2] > 2 * 1024 * 1024) return;
+  const path = join(dir, 'mu-hd-' + desc[1] + '.bin');
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size !== desc[2]) return;
+  const data = readFileSync(path);
+  if (createHash('sha256').update(data).digest('hex') !== desc[1]) return;
+  const table = manifest(path);
+  if (Array.isArray(table) && table.length === 2 && table[0] === 1 &&
+      Array.isArray(table[1]) && table[1].length && table[1].every(row =>
+        Array.isArray(row) && row.length >= 3 && /^[a-f0-9]{64}$/.test(row[0]) &&
+        Number.isSafeInteger(row[1]) && row[1] > 0)) return path;
+}
+
 // The label (including its dimensions and container) is part of the game's
 // lookup key. Only the path on the right of that lookup may be shared.
-function planPack(root, info) {
+function planPack(root, info, indexBytes) {
   const dir = join(root, info.id);
   if (!directory(dir)) return;
   const path = join(dir, 'pack.json');
@@ -104,7 +121,7 @@ function planPack(root, info) {
   }
 
   const byContent = new Map(), aliases = new Map();
-  const outputs = new Map(), copies = [];
+  const outputs = new Map(), copies = [], groups = new Map();
   const prune = process.env.MU_PRUNE_PACKS === '1';
   let total = 0, bytes = 0;
   // Use an existing, short URL to keep old downloads useful. Resolve ties
@@ -125,8 +142,18 @@ function planPack(root, info) {
     if (isolated) {
       // On a versioned deployment give even a singleton the same stable URL
       // it would have with peers. Otherwise keep every original URL intact.
-      const dest = prune && !keepHD.has('packs/' + info.id + '/' + name)
-        ? 'munew-' + hash + '.webp' : name;
+      const independent = keepHD.has('packs/' + info.id + '/' + name);
+      if (!prune) {
+        // Preserve every URL. The local downloader may copy verified bytes
+        // between these names, but an explicit exclusion always stands alone.
+        const key = independent ? '/' + name : hash;
+        const row = groups.get(key);
+        if (row) {
+          if (!data.equals(readFileSync(join(dir, row[2])))) throw Error('Texture collision in ' + info.id);
+          row.push(name);
+        } else groups.set(key, [hash, data.length, name]);
+      }
+      const dest = prune && !independent ? 'munew-' + hash + '.webp' : name;
       if (dest !== name) {
         aliases.set(name, dest);
         copies.push(source);
@@ -150,7 +177,33 @@ function planPack(root, info) {
     }
   }
   if (isolated) {
-    if (!aliases.size && info.bytes === bytes && info.textures === textures.length) return;
+    const previous = JSON.stringify(pack.muHD), transfer = info.muTransfer;
+    let retired = previousHD(dir, pack.muHD), sidecar;
+    delete pack.muHD;
+    delete info.muTransfer;
+    if (!prune && groups.size < names.length && names.length <= 16384) {
+      const rows = [...groups.values()];
+      const cold = rows.reduce((sum, row) => sum + row[1], 0);
+      const before = bytes + Buffer.byteLength(JSON.stringify(pack)) + indexBytes;
+      // Only explicit predownloads need the copy map. Keep the renderer
+      // manifest small and include the separate request body in the gate.
+      const data = Buffer.from(JSON.stringify([1, rows]));
+      const hash = createHash('sha256').update(data).digest('hex');
+      const descriptor = [2, hash, data.length];
+      const metadata = Buffer.byteLength(JSON.stringify({ ...pack, muHD: descriptor }));
+      const extra = Buffer.byteLength(',"muTransfer":' + cold);
+      const after = cold + data.length + metadata + indexBytes + extra;
+      if (Math.max(data.length, metadata) <= 2 * 1024 * 1024 && after * 10 <= 9 * before) {
+        pack.muHD = descriptor;
+        info.muTransfer = cold;
+        const target = join(dir, 'mu-hd-' + hash + '.bin');
+        if (target === retired) retired = undefined;
+        else if (!lstatSync(target, { throwIfNoEntry: false })) sidecar = { target, data };
+        else if (!previousHD(dir, descriptor)) throw Error('Conflicting HD transfer index: ' + target);
+      }
+    }
+    if (!aliases.size && !sidecar && info.bytes === bytes && info.textures === textures.length &&
+        previous === JSON.stringify(pack.muHD) && transfer === info.muTransfer) return;
     const create = [];
     for (const [name, source] of outputs) {
       const target = join(dir, name);
@@ -161,7 +214,7 @@ function planPack(root, info) {
     }
     for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
     info.textures = textures.length;
-    return { path, pack, bytes, copies, create };
+    return { path, pack, bytes, copies, create, sidecar, retired };
   }
   if (!aliases.size || total !== info.bytes || bytes > total * 0.9) return;
   for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
@@ -182,21 +235,28 @@ function sharePacks() {
   const index = manifest(path);
   if (!Array.isArray(index?.packs)) return;
   const plans = [];
+  // Include the shared index in the gate, reserving space for the other
+  // stock pack's estimate so both decisions survive repeated builds.
+  const indexBytes = Buffer.byteLength(JSON.stringify(index, (key, value) =>
+    key === 'muTransfer' ? undefined : value)) + 32;
   for (const info of index.packs) {
     if (!['upscaled-512', 'upscaled-1024'].includes(info?.id) ||
         info.name !== 'Upscaled ' + info.id.slice(9) ||
         index.packs.some(other => other !== info && other?.id === info.id)) continue;
-    const plan = planPack(root, info);
+    const plan = planPack(root, info, indexBytes);
     if (!plan) continue;
-    console.log(`trim-dist: ${info.id} shares ${plan.copies.length} images (${info.bytes} -> ${plan.bytes} bytes)`);
+    console.log(`trim-dist: ${info.id} predownload ${info.muTransfer ?? plan.bytes} bytes (${plan.bytes} on disk)`);
     info.bytes = plan.bytes;
     plans.push(plan);
   }
   if (!plans.length) return;
   for (const plan of plans) for (const [source, target] of plan.create ?? [])
     copyFileSync(source, target, constants.COPYFILE_EXCL);
+  for (const { sidecar } of plans) if (sidecar)
+    writeFileSync(sidecar.target, sidecar.data, { flag: 'wx' });
   for (const plan of plans) publish(plan.path, plan.pack);
   publish(path, index);
+  for (const { retired } of plans) if (retired) unlinkSync(retired);
   // Older clients may still be running with a cached pack.json. Only prune
   // physical copies on deployments using a fresh versioned path.
   if (process.env.MU_PRUNE_PACKS === '1')

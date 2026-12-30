@@ -1,3 +1,4 @@
+import { hdPlan, type HDGroup } from './hdDownloads.ts';
 import { modelPath, modelScope } from './modelPath.ts';
 
 // Old builds have two fields per file. In v2 a zero gzip size explicitly
@@ -66,6 +67,7 @@ export type Job = {
   groups: Set<string>;
   catalogs: Set<string>;
   modelPart?: boolean;
+  hd?: HDGroup;
 };
 
 type ModelDownload = Original & { group: string; catalog: string; parts: string[] };
@@ -73,7 +75,9 @@ type ModelDownload = Original & { group: string; catalog: string; parts: string[
 // A model row points to [catalog, body, ...images]. Compare the entire
 // group, so repeated images are charged once and a single expensive atlas
 // cannot turn a small map selection into a larger download.
-function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
+type Include = (url: string) => boolean;
+
+function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences, include?: Include) {
   if (!prefs.models || !['core', 'monsters', 'map'].includes(group.kind)) return;
   const choices = new Map<string, Variant[]>();
   const unique = new Set<string>();
@@ -82,6 +86,7 @@ function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
     for (const [name, bytes, packed, ids] of rows) {
       if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 ||
           !ids.every(Number.isSafeInteger) || !/^[^/?#]+\.glb$/.test(name)) continue;
+      if (include && !include(dir + name)) continue;
       const location = modelPath(dir + name);
       if (!location || (prefs.models === 'core' && !location.predownloadOnly)) continue;
       const items = ids.map(id => table[id]);
@@ -105,11 +110,12 @@ function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences) {
 export function downloadPlan(
   index: AssetsIndex, groups: AssetGroup[], prefs: Preferences,
   legacyCompressed: (url: string) => boolean,
-  { extras = [], extraBytes = 0, estimate = false, indexUrl = './assets-index.json' }: {
-    extras?: string[]; extraBytes?: number; estimate?: boolean; indexUrl?: string;
+  { extras = [], extraBytes = 0, estimate = false, indexUrl = './assets-index.json', includeCore }: {
+    extras?: string[]; extraBytes?: number; estimate?: boolean; indexUrl?: string; includeCore?: Include;
   } = {}
 ) {
   const jobs = new Map<string, Job>();
+  const deferred = new Set<string>();
   const models = new Map<string, ModelDownload>();
   const updates = new Map<string, { slot: string; groups: AssetGroup[] }>();
   const catalogs = new Map<string, Variant>();
@@ -129,7 +135,8 @@ export function downloadPlan(
 
   for (const group of groups) {
     const members = new Map<string, number>();
-    const choices = modelChoices(group, table, prefs);
+    const include = group.kind === 'core' ? includeCore : undefined;
+    const choices = modelChoices(group, table, prefs, include);
     let updateBytes = 0;
     if (group.updates) {
       const [key, size] = group.updates;
@@ -158,6 +165,12 @@ export function downloadPlan(
     for (const [dir, rows] of group.dirs) {
       for (const [name, bytes, packed, id] of rows) {
         const url = dir + name;
+        // Do not slice group.dirs. Revision blocks and model recipes use
+        // positions in the original, unfiltered group.
+        if (include && !include(url)) {
+          if (!estimate && group.updates) deferred.add(url);
+          continue;
+        }
         const gzip = prefs.gzip && (packed === undefined ? !index.variants && legacyCompressed(url) : packed > 0);
         const model = choices?.get(url);
         if (model) {
@@ -211,8 +224,15 @@ export function downloadPlan(
   }
   // Pack manifests only quote a total size. Apportion that weight once
   // across distinct URLs so progress includes the selected pack.
+  const hd = hdPlan(extras);
   const added: Job[] = [];
   for (const url of extras) {
+    const group = hd?.groups.get(url);
+    if (group) {
+      add(url, group.bytes).hd = group;
+      total += group.bytes;
+      continue;
+    }
     const gzip = prefs.gzip && legacyCompressed(url);
     const path = gzip ? url + '.gz' : url;
     if (jobs.has(path)) continue;
@@ -225,5 +245,5 @@ export function downloadPlan(
     added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % added.length); });
     total += extraBytes;
   }
-  return { jobs, catalogs, models, updates, total, costs, listBytes };
+  return { jobs, catalogs, models, updates, total, costs, listBytes, deferred };
 }

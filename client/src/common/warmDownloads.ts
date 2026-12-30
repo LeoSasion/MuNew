@@ -1,3 +1,4 @@
+import { warmHD } from './hdDownloads.ts';
 import { localCatalog, reuseModels, type Catalog } from './modelReuse.ts';
 import type { AssetGroup, AssetsIndex, downloadPlan, DownloadRow } from './downloadPlan.ts';
 import { currentAsset, discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
@@ -129,6 +130,27 @@ export async function warmDownloads(
   });
   if (indexError && !signal.aborted) throw indexError;
 
+  // A previous full download may still contain an older version of a
+  // now-deferred file. Keep verified hits, retire stale entries without
+  // downloading the replacement until it is actually requested.
+  if (plan.deferred.size && !signal.aborted) {
+    const paths = new Set<string>();
+    const base = globalThis.document?.baseURI;
+    if (base && cache.keys) {
+      const names = new Map<string, string>();
+      for (const path of plan.deferred) names.set(new URL(path, base).href, path);
+      for (const key of await cache.keys()) {
+        const path = names.get(key.url.replace(/\.gz$/, ''));
+        if (path) paths.add(path);
+      }
+    } else for (const path of plan.deferred) paths.add(path);
+    await workers(paths.values(), async path => {
+      if (!revisions.has(path)) return;
+      await discardStale(path, revisions, cache, signal);
+      await discardStale(path + '.gz', revisions, cache, signal);
+    });
+  }
+
   const oldCatalogs = new Map<string, Catalog>();
   async function store(url: string, size?: number, expected?: string): Promise<boolean> {
     if (signal.aborted) return false;
@@ -153,13 +175,14 @@ export async function warmDownloads(
       const rev = revisions.get(url);
       if (rev) return await updateAsset(url, rev, cache, signal);
       const hit = await cache.match(url);
-      if (hit && await validate(hit)) return true;
+      const oldHD = url.startsWith('./packs/') && hit?.headers.has('X-Mu-HD');
+      if (hit && !oldHD && await validate(hit)) return true;
       if (signal.aborted) return false;
       if (hit && url.startsWith('./munew-models/') && url.endsWith('.json')) {
         const old = await localCatalog(path => cache.match(path), url);
         if (old) oldCatalogs.set(url, old);
-      } else if (hit) await cache.delete(url);
-      const response = await fetch(url, { cache: key ? 'reload' : 'no-store', signal });
+      } else if (hit && !oldHD) await cache.delete(url);
+      const response = await fetch(url, { cache: key || oldHD ? 'reload' : 'no-store', signal });
       const checked = await validate(response);
       if (!checked || signal.aborted) return false;
       await cache.put(url, checked instanceof Uint8Array ? verifiedResponse(response, checked) : checked);
@@ -232,6 +255,11 @@ export async function warmDownloads(
   const unavailable = new Set<string>();
   const pending = new Set<string>();
   await workers(plan.jobs.values(), async job => {
+    if (job.hd) {
+      if (await warmHD(job.hd, cache, signal)) credit(job.bytes);
+      else if (!signal.aborted) failed.add(job.url);
+      return;
+    }
     if (job.modelPart) {
       const users = needed.get(job.url);
       if (users && (![...users].some(url => !missing.has(url)) || !await store(job.url, job.bytes)))

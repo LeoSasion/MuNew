@@ -17,6 +17,7 @@ import { evictContainers } from '../../common/modelLoader';
 import { primeMapBody, sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
 import { gameVersion } from '../../version';
 import { assetWorldNum } from '../../common/worldAssets';
+import { rememberWorld } from '../../common/downloadProfiles';
 import { Vector3, type IVector3Like } from '../babylon/exports';
 import { toRadians } from '../../common/utils';
 import { MapTileObject } from '../../common/mapTileObject';
@@ -488,6 +489,7 @@ async function runLoad(
 
   if (world.playerEntity) {
     world.playerEntity.worldIndex = map;
+    if (gameVersion.data.assets === './game-assets/') rememberWorld(assetWorldNum(map));
     const playerPos = world.playerEntity.transform.pos;
 
     if (pos) {

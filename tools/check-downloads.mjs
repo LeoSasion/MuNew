@@ -8,7 +8,8 @@ import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { localCatalog, localModel, reuseSuffix } from '../client/src/common/modelReuse.ts';
 import { downloadPlan, preferences } from '../client/src/common/downloadPlan.ts';
-import { expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
+import { profiles, recommendation } from '../client/src/common/downloadProfiles.ts';
+import { expandIcons, expandModels, warmDownloads } from '../client/src/common/warmDownloads.ts';
 import { modelPath } from '../client/src/common/modelPath.ts';
 
 const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
@@ -16,11 +17,17 @@ const { positionals: [language = 'Chi', ...maps], values } = parseArgs({
   options: {
     dist: { type: 'string', default: fileURLToPath(new URL('../runtime/client/dist/', import.meta.url)) },
     origin: { type: 'string' }, from: { type: 'string' },
+    profile: { type: 'string', default: 'custom' },
+    'from-profile': { type: 'string' },
     monsters: { type: 'boolean' }, 'all-maps': { type: 'boolean' },
     'no-range': { type: 'boolean' }, v097d: { type: 'boolean' }, 'core-models': { type: 'boolean' },
   },
 });
 
+const fromProfile = values['from-profile'] ?? values.profile;
+for (const mode of [fromProfile, values.profile])
+  assert.ok(profiles.includes(mode) && (!values.v097d || mode === 'custom'),
+    'Use --profile or --from-profile custom|quick|standard|full on S6, custom on v097d');
 const transport = globalThis.fetch;
 function build(directory, origin) {
   const root = pathToFileURL(resolve(directory) + sep);
@@ -44,7 +51,8 @@ function build(directory, origin) {
 }
 
 const current = build(values.dist, values.origin);
-const before = values.from && build(values.from);
+// With no previous build, use the same local assets to isolate a profile switch.
+const before = values.from ? build(values.from) : values['from-profile'] && build(values.dist);
 const selected = new Set(['core']);
 if (language !== 'Eng') selected.add('language:' + language);
 if (values.monsters) selected.add('monsters');
@@ -57,7 +65,7 @@ if (before) assert.ok(current.index.groups.every(g => g.updates), 'Rebuild the n
 // These core models may only use local chunks. Start with a fresh renderer
 // for each build and verify both restored GLBs and worker-served originals.
 let session = 0;
-async function offlineCore(groups, read, cache) {
+async function offlineCore(groups, read, cache, include) {
   const network = globalThis.fetch;
   const misses = [];
   globalThis.fetch = async url => { misses.push(url); throw Error('Offline'); };
@@ -71,7 +79,7 @@ async function offlineCore(groups, read, cache) {
       for (const [dir, rows] of group.dirs) {
         for (const [name] of rows) {
           const url = dir + name;
-          if (!modelPath(url)?.predownloadOnly) continue;
+          if (!modelPath(url)?.predownloadOnly || (include && !include(url))) continue;
           let bytes = await sharedModel(url, true);
           if (bytes) restored++;
           else {
@@ -96,7 +104,7 @@ async function offlineCore(groups, read, cache) {
   }
 }
 
-async function run({ index, read, request, indexBytes }, shared, stored, cold) {
+async function run({ index, read, request, indexBytes }, shared, stored, cold, profile = values.profile) {
   const prefs = preferences(index.sidecars, true, true);
   prefs.gear = prefs.terrain = shared && !values['core-models'];
   prefs.models = shared && (values['core-models'] ? 'core' : true);
@@ -140,10 +148,11 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
     index = structuredClone(index);
     assert.ok(await expandModels(index, indexUrl), 'Invalid shared model index');
   }
-  const groups = index.groups.filter(g => selected.has(g.id) || (values['all-maps'] && g.kind === 'map'));
+  const { includeCore, suggested } = recommendation(profile, index.groups);
+  const groups = index.groups.filter(g => selected.has(g.id) || suggested.has(g.id) ||
+    (values['all-maps'] && g.kind === 'map'));
   assert.ok(groups.length, 'Empty test selection');
-  const plan = downloadPlan(index, groups, prefs, () => false, { indexUrl });
-  const lookup = new Map([...plan.updates].map(([path, { slot }]) => [slot, path]));
+  const lookup = new Map();
   // A cached path points to the build that actually supplied its bytes.
   const cache = {
     match: async path => stored.has(path) ? new Response(stored.get(path)()) : undefined,
@@ -159,6 +168,9 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
       stored.set(path, () => read(source));
     },
   };
+  const expanded = await expandIcons(groups, indexUrl, cache, new AbortController().signal);
+  const plan = downloadPlan(index, expanded, prefs, () => false, { indexUrl, includeCore });
+  for (const [path, { slot }] of plan.updates) lookup.set(slot, path);
   const warm = async () => {
     const { failed } = await warmDownloads(plan, cache, new AbortController().signal, 6, () => {});
     assert.deepEqual([...failed], []);
@@ -196,8 +208,8 @@ async function run({ index, read, request, indexBytes }, shared, stored, cold) {
   const first = requests;
   await warm();
   assert.equal(requests, first, 'Repeated network reads');
-  const offline = shared && index.modelList ? await offlineCore(groups, read, cache) : undefined;
-  return { shared, groups: groups.length, ...(offline && { offline }), requests: first + 1, bytes: bytes + indexBytes,
+  const offline = shared && index.modelList ? await offlineCore(groups, read, cache, includeCore) : undefined;
+  return { shared, profile, deferred: plan.deferred.size, groups: groups.length, ...(offline && { offline }), requests: first + 1, bytes: bytes + indexBytes,
     indexBytes, revisionBytes, ranges, rangeBytes, reusedModels, repeatPayloadRequests: requests - first };
 }
 
@@ -206,7 +218,8 @@ for (const shared of [false, true]) {
   if (!before) console.log(cold);
   else {
     const saved = new Map();
-    await run(before, shared, saved, true);
-    console.log({ cold, update: await run(current, shared, saved, false) });
+    const previous = await run(before, shared, saved, true, fromProfile);
+    const update = await run(current, shared, saved, false);
+    console.log({ cold, ...(values['from-profile'] && { previous, cumulativeBytes: previous.bytes + update.bytes }), update });
   }
 }

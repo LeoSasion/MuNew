@@ -42,7 +42,7 @@ async function setup(t, shared = false) {
         RequestTerrainHeight: () => 2,
       };
     },
-    disposePreparedTerrain: noop, lookDirector: noop, assetWorldNum: Number,
+    disposePreparedTerrain: noop, lookDirector: noop, assetWorldNum: Number, rememberWorld: noop,
     weather: system, lighting: system, effects: system, events: system,
     skills: system, combat: system, quests: system, sound: system,
     disposeGrassField: noop, disposePropBatches: noop, disposeEffectLights: noop,

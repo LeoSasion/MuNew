@@ -13,7 +13,7 @@ test('separate shipped bytes and cold selections, counting shared replacements a
     groups: [
       { id: 'core', kind: 'core', dirs: [['./Data/', [['a.ozt', 100, 50, 0]]]], updates: ['x', 4] },
       { id: 'language:Chi', kind: 'language', dirs: [['./Data/Local/Chi/', [['text.bmd', 99, 30]]]] },
-      { id: 'map:1', kind: 'map', dirs: [['./Data/World1/', [['b.ozt', 100, 50, 0], ['c.map', 90]]]],
+      { id: 'map:1', kind: 'map', world: 1, dirs: [['./Data/World1/', [['b.ozt', 100, 50, 0], ['c.map', 90]]]],
         updates: ['x', 4] },
       { id: 'icons', kind: 'icons', dirs: [], iconList: ['y', 8], transfer: 120 },
     ],
@@ -31,7 +31,9 @@ test('separate shipped bytes and cold selections, counting shared replacements a
   assert.equal(dist.categories.find(c => c.group === 'hd').bytes, 6);
   assert.equal(observed, null);
   const min = raw.length + 7 + 5 + 4 + 30;
+  const compare = { maps: ['map:1'], bytes: min + 90, unrestrictedSameMaps: min + 90, savedPercent: 0 };
   assert.deepEqual(coldBytes.season6, { language: 'Chi', coreAndLanguage: min,
+    presets: { quick: compare, standard: compare },
     withWorld1: min + 90, allGroups: min + 90 + 128 });
   assert.equal(coldBytes.v097d.coreAndLanguage, raw.length + 50 + 4 + 30);
   assert.equal(audit(root, 'Jpn').coldBytes.season6.withWorld1, null);

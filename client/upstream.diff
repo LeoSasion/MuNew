@@ -231,10 +231,10 @@ index dd326d9c..14511e97 100644
    it('never lets Core be unticked', async () => {
      const { assetDownload } = await import('./assetDownload');
 diff --git a/src/common/assetDownload.ts b/src/common/assetDownload.ts
-index 3611725c..f98de95c 100644
+index 3611725c..fcbc0845 100644
 --- a/src/common/assetDownload.ts
 +++ b/src/common/assetDownload.ts
-@@ -1,12 +1,15 @@
+@@ -1,12 +1,16 @@
 -import { makeAutoObservable, runInAction } from 'mobx';
 +import { makeAutoObservable, observable, runInAction } from 'mobx';
  import { gameVersion } from '../version';
@@ -246,6 +246,7 @@ index 3611725c..f98de95c 100644
  } from './compressedAssets';
  import { resolveDataUrl } from '../libs/mu/dataFolder';
 
++import { asProfile, forgetRecent, recommendation, savedProfile, saveProfile } from './downloadProfiles';
 +import { i18n } from '../i18n';
 +import { downloadPlan, preferences, type AssetGroup, type AssetsIndex } from './downloadPlan';
 +import { expandIcons, expandModels, warmDownloads } from './warmDownloads';
@@ -253,7 +254,7 @@ index 3611725c..f98de95c 100644
 +
  /**
   * Downloading the game's assets before entering the world.
-@@ -33,24 +36,4 @@ import { resolveDataUrl } from '../libs/mu/dataFolder';
+@@ -33,24 +37,4 @@ import { resolveDataUrl } from '../libs/mu/dataFolder';
   */
 
 -export type AssetGroup = {
@@ -278,7 +279,7 @@ index 3611725c..f98de95c 100644
 -
  const CHOSEN_KEY = 'mu_download_groups';
  /** How many files are in flight at once. */
-@@ -60,5 +43,6 @@ function indexUrl(): string {
+@@ -60,5 +44,6 @@ function indexUrl(): string {
    // Beside the version's own assets, like the pack index.
    const assets = gameVersion.data.assets.replace(/\/+$/, '');
 -  return `${assets.replace(/game-assets.*/, '')}assets-index.json`;
@@ -286,7 +287,7 @@ index 3611725c..f98de95c 100644
 +  return assets.replace(/game-assets.*/, '') + 'assets-index' + suffix + '.json';
  }
 
-@@ -72,10 +56,9 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
+@@ -72,10 +57,10 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
  }
 
 -/**
@@ -299,13 +300,16 @@ index 3611725c..f98de95c 100644
 +  const prefs = preferences(gzip, gameVersion.data.assets === './game-assets/', resolveDataUrl('') === './Data/');
 +  return downloadPlan(index, groups, prefs, url => isCompressedAsset(url), {
 +    extras, extraBytes, estimate: !extras, indexUrl: indexUrl(),
++    includeCore: assetDownload.selection.includeCore,
 +  });
  }
 
-@@ -84,9 +67,8 @@ class AssetDownloadStore {
+@@ -84,9 +69,10 @@ class AssetDownloadStore {
    /** Group ids the player has ticked. */
    chosen: Set<string> = new Set(load());
 -  /** Pack id to download with them, or '' for none. */
++  mode = savedProfile();
++  overrides = new Set<string>();
    running = false;
    /** 0..1 over the whole selection. */
    progress = 0;
@@ -313,11 +317,33 @@ index 3611725c..f98de95c 100644
 +  /** Planned bytes completed, including already cached files. */
    received = 0;
    /** Denominator for this run. */
-@@ -98,28 +80,39 @@ class AssetDownloadStore {
+@@ -98,30 +84,66 @@ class AssetDownloadStore {
 
    constructor() {
 -    makeAutoObservable(this);
 +    makeAutoObservable(this, { index: observable.ref });
++  }
++
++  get supportsProfiles(): boolean {
++    return !!this.index?.variants && gameVersion.data.assets === './game-assets/';
++  }
++
++  get profile() {
++    return this.supportsProfiles ? this.mode : 'custom';
++  }
++
++  get selection() {
++    return recommendation(this.profile, this.index?.groups ?? []);
++  }
++
++  setProfile(value: string) {
++    if (!this.supportsProfiles || this.running || this.profile === value) return;
++    this.mode = asProfile(value);
++    lastRecommendation = undefined;
++    this.overrides.clear();
++    this.cached.clear();
++    resetProgress();
++    saveProfile(this.mode);
    }
 
    get groups(): AssetGroup[] {
@@ -342,26 +368,34 @@ index 3611725c..f98de95c 100644
 +  }
 +
 +  required(group: AssetGroup): boolean {
-+    return group.kind === 'core' ||
++    return this.profile === 'full' || group.kind === 'core' ||
 +      (group.kind === 'language' && group.id === 'language:' + i18n.dataPack?.folder);
    }
 
    isChosen(group: AssetGroup): boolean {
 -    // Core is not optional: without it there is no game to enter.
 -    return group.kind === 'core' || this.chosen.has(group.id);
-+    return this.required(group) || this.chosen.has(group.id);
++    if (this.required(group)) return true;
++    if (this.profile === 'custom') return this.chosen.has(group.id);
++    return this.selection.suggested.has(group.id) !== this.overrides.has(group.id);
    }
 
    toggle(group: AssetGroup): void {
 -    if (group.kind === 'core') return;
 +    if (this.running || this.required(group)) return;
++    const changed = this.profile === 'custom' ? this.chosen : this.overrides;
      runInAction(() => {
-       if (this.chosen.has(group.id)) this.chosen.delete(group.id);
-       else this.chosen.add(group.id);
+-      if (this.chosen.has(group.id)) this.chosen.delete(group.id);
+-      else this.chosen.add(group.id);
++      if (changed.has(group.id)) changed.delete(group.id);
++      else changed.add(group.id);
 +      resetProgress();
      });
-     save(this.chosen);
-@@ -131,5 +124,6 @@ export const assetDownload = new AssetDownloadStore();
+-    save(this.chosen);
++    if (changed === this.chosen) save(this.chosen);
+   }
+ }
+@@ -131,5 +153,6 @@ export const assetDownload = new AssetDownloadStore();
  function load(): string[] {
    try {
 -    return JSON.parse(localStorage.getItem(CHOSEN_KEY) ?? '[]');
@@ -369,7 +403,13 @@ index 3611725c..f98de95c 100644
 +    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
    } catch {
      return [];
-@@ -151,8 +145,11 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+@@ -146,4 +169,5 @@ function save(chosen: Set<string>): void {
+
+ let indexPending: Promise<AssetsIndex | null> | null = null;
++let lastRecommendation: string | undefined;
+
+ /** The catalogue, or null when the build did not write one. */
+@@ -151,9 +175,20 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
    indexPending ??= (async () => {
      try {
 -      const res = await fetch(indexUrl());
@@ -379,17 +419,26 @@ index 3611725c..f98de95c 100644
 +      if (parsed.modelList && preferences(parsed.sidecars, gameVersion.data.assets === './game-assets/', false).models)
 +        await expandModels(parsed, indexUrl());
        runInAction(() => {
-+        if (assetDownload.index?.built !== parsed.built) assetDownload.cached.clear();
++        const changed = assetDownload.index?.built !== parsed.built;
++        if (changed) assetDownload.cached.clear();
          assetDownload.index = parsed;
++        const signature = assetDownload.selection.signature;
++        if (signature && lastRecommendation && signature !== lastRecommendation) {
++          assetDownload.cached.delete('core');
++          assetDownload.overrides.clear();
++          lastRecommendation = undefined;
++        }
++        if (!assetDownload.running && (changed || signature !== lastRecommendation)) resetProgress();
        });
-@@ -164,5 +161,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+       return parsed;
+@@ -164,5 +199,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
        return null;
      }
 -  })();
 +  })().finally(() => { indexPending = null; });
    return indexPending;
  }
-@@ -193,27 +190,18 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
+@@ -193,27 +228,23 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
  }
 
 -function ask<T>(worker: ServiceWorker, message: unknown): Promise<T | null> {
@@ -404,11 +453,7 @@ index 3611725c..f98de95c 100644
 -    setTimeout(() => resolve(null), 15000);
 -  });
 -}
-+// The page and the service worker share the origin's CacheStorage.
-+// Let any in-flight put finish before deleting the cache.
-+const CACHE = 'mu-assets-v1';
-+let clearing: Promise<void> | undefined;
-
+-
 -/** Wipe everything the player downloaded. */
 -export async function clearDownloaded(): Promise<void> {
 -  const worker = await ensureCacheWorker();
@@ -419,18 +464,28 @@ index 3611725c..f98de95c 100644
 -    assetDownload.done = false;
 -    assetDownload.progress = 0;
 -  });
++// The page and the service worker share the origin's CacheStorage.
++// Let any in-flight put finish before deleting the cache.
++const CACHE = 'mu-assets-v1';
++let clearing: Promise<void> | undefined;
++
 +export function clearDownloaded(): Promise<void> {
 +  cancelDownload();
 +  return clearing ??= Promise.resolve(active).then(async () => {
 +    await caches.delete(CACHE);
++    lastRecommendation = undefined;
++    forgetRecent();
 +    runInAction(() => {
 +      assetDownload.cached.clear();
++      // Invalidate the current recommendation without altering the manifest.
++      if (assetDownload.index) assetDownload.index = { ...assetDownload.index };
++      assetDownload.overrides.clear();
 +      resetProgress();
 +    });
 +  }).catch(reportError).finally(() => { clearing = undefined; });
  }
 
-@@ -230,107 +218,85 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
+@@ -230,107 +261,86 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
  // ------------------------------------------------------------ downloading
 
 -let cancelled = false;
@@ -587,6 +642,7 @@ index 3611725c..f98de95c 100644
 +  const expanded = await expandIcons(groups, indexUrl(), cache, signal);
 +  const requests = plan(index, expanded, !!sidecars, extras, packBytes);
 +  if (signal.aborted) return;
++  lastRecommendation = assetDownload.selection.signature;
 +  runInAction(() => {
 +    assetDownload.expected = requests.total;
 +    for (const group of groups) assetDownload.cached.delete(group.id);
@@ -1029,24 +1085,25 @@ index 70f24ef5..9a90ab82 100644
  }
 
 diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
-index 351fae0b..eef79bf1 100644
+index 351fae0b..691d185e 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
-@@ -14,4 +14,7 @@ import {
+@@ -14,4 +14,8 @@ import {
    type Node,
  } from '../libs/babylon/exports';
++import { rememberModel } from './downloadProfiles';
 +import { sharedGear } from './sharedGear';
 +import { sharedModel, sharedModelsEnabled } from './sharedModels';
 +import { loadRig, attachRig } from './playerRig';
  import type { World } from '../ecs/world';
  import { BMD, BMDReader } from './BMD';
-@@ -21,4 +24,5 @@ import {
+@@ -21,4 +25,5 @@ import {
    plainBytes,
    sidecarFailed,
 +  sidecarsAvailable,
  } from './compressedAssets';
  import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
-@@ -61,14 +65,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
+@@ -61,14 +66,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
    const dir = filePath.split('/').slice(0, -1).join('/') + '/';
 
 -  cache[filePath] = new Promise(async r => {
@@ -1068,7 +1125,7 @@ index 351fae0b..eef79bf1 100644
 +  return pending;
  }
 
-@@ -85,8 +87,31 @@ type MaterialArgs = readonly [
+@@ -85,8 +88,31 @@ type MaterialArgs = readonly [
  ];
 
 -const materialsCache: Map<string, ItemMaterial> = new Map();
@@ -1102,7 +1159,7 @@ index 351fae0b..eef79bf1 100644
 +const materialArgs = new WeakMap<ItemMaterial, MaterialArgs>();
 
  /** Babylon `Material.MATERIAL_ALPHATESTANDBLEND`. */
-@@ -115,5 +140,7 @@ export function getMaterial(
+@@ -115,5 +141,7 @@ export function getMaterial(
    }${flatLit ? '_flat' : ''}${pbr ? '_pbr' : ''}`;
 
 -  if (materialsCache.has(name)) return materialsCache.get(name)!;
@@ -1111,21 +1168,21 @@ index 351fae0b..eef79bf1 100644
 +  if (cached) return cached;
 
    let material: ItemMaterial;
-@@ -186,5 +213,5 @@ export function getMaterial(
+@@ -186,5 +214,5 @@ export function getMaterial(
 
  /**
 - * The scrolling variants, kept in their own cache and deliberately **not**
 + * The scrolling variants, keyed separately and deliberately **not**
   * shared with `getMaterial`.
   *
-@@ -198,6 +225,4 @@ export function getMaterial(
+@@ -198,6 +226,4 @@ export function getMaterial(
   * what it was.
   */
 -const scrollMaterialsCache: Map<string, ItemMaterial> = new Map();
 -
  export function getScrollMaterial(
    scene: Scene,
-@@ -212,5 +237,6 @@ export function getScrollMaterial(
+@@ -212,5 +238,6 @@ export function getScrollMaterial(
    }${flatLit ? '_flat' : ''}`;
 
 -  const cached = scrollMaterialsCache.get(name);
@@ -1133,14 +1190,14 @@ index 351fae0b..eef79bf1 100644
 +  const cached = materialsCache.get(name);
    if (cached) return cached;
 
-@@ -245,5 +271,5 @@ export function getScrollMaterial(
+@@ -245,5 +272,5 @@ export function getScrollMaterial(
    material.freeze();
 
 -  scrollMaterialsCache.set(name, material);
 +  materialsCache.set(name, material);
 
    // Deliberately not in `materialArgs`: a quality flip must not re-resolve
-@@ -363,15 +389,7 @@ export function syncMaterialQuality(scene: Scene): void {
+@@ -363,15 +390,7 @@ export function syncMaterialQuality(scene: Scene): void {
    }
 
 -  syncTextureFiltering();
@@ -1157,7 +1214,7 @@ index 351fae0b..eef79bf1 100644
 -
  /**
   * The model textures' samplers follow the lighting tier (`textureFiltering`).
-@@ -386,11 +404,12 @@ function applyTextureFiltering(texture: Texture): void {
+@@ -386,11 +405,12 @@ function applyTextureFiltering(texture: Texture): void {
  }
 
 -function syncTextureFiltering(): void {
@@ -1173,7 +1230,7 @@ index 351fae0b..eef79bf1 100644
 +  const texturesCache = resourcesFor(scene).textures;
    let byName = texturesCache.get(filePath);
 
-@@ -422,7 +441,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
+@@ -422,7 +442,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
   * being rebuilt.
   */
 -export async function syncTexturePack(): Promise<void> {
@@ -1183,7 +1240,7 @@ index 351fae0b..eef79bf1 100644
 +  for (const byName of resourcesFor(scene).textures.values()) {
      for (const texture of byName.values()) all.push(texture);
    }
-@@ -437,26 +456,4 @@ export type LoadedModel = {
+@@ -437,26 +457,4 @@ export type LoadedModel = {
  };
 
 -/**
@@ -1210,13 +1267,13 @@ index 351fae0b..eef79bf1 100644
 -
  /**
   * Per-file preparation: everything that used to run inside the per-instance
-@@ -497,4 +494,5 @@ function prepareMeshes(
+@@ -497,4 +495,5 @@ function prepareMeshes(
      if (m && !!m._albedoTexture) {
        const cached = getTexture(
 +        scene,
          filePath,
          m._albedoTexture.name,
-@@ -579,4 +577,8 @@ async function loadContainerBytes(
+@@ -579,4 +578,8 @@ async function loadContainerBytes(
    scene: Scene
  ): Promise<AssetContainer> {
 +  if (fileName === 'player.glb') {
@@ -1225,7 +1282,7 @@ index 351fae0b..eef79bf1 100644
 +  }
    const parse = (bytes: Uint8Array) =>
      SceneLoader.LoadAssetContainerAsync(
-@@ -588,4 +590,17 @@ async function loadContainerBytes(
+@@ -588,4 +591,17 @@ async function loadContainerBytes(
      );
 
 +  const packed = sharedGear(filePath) ??
@@ -1243,13 +1300,13 @@ index 351fae0b..eef79bf1 100644
 +  }
    const { bytes, fromSidecar } = await fetchAsset(filePath);
 
-@@ -609,4 +624,5 @@ function loadContainer(
+@@ -609,4 +625,5 @@ function loadContainer(
    characterAsset: boolean
  ): Promise<AssetContainer> {
 +  const { containers: containersCache, textures } = resourcesFor(scene);
    const cached = containersCache.get(filePath);
    if (cached) return cached;
-@@ -614,28 +630,42 @@ function loadContainer(
+@@ -614,28 +631,42 @@ function loadContainer(
    const pending = loadContainerBytes(filePath, fileName, scene)
      .then(container => {
 -      prepareMeshes(
@@ -1312,7 +1369,7 @@ index 351fae0b..eef79bf1 100644
 +      }
        throw error;
      });
-@@ -718,32 +748,4 @@ export async function loadGLTF(
+@@ -718,32 +749,4 @@ export async function loadGLTF(
    const scene = world.scene;
 
 -  if (!USE_MODEL_CONTAINER_CACHE) {
@@ -1345,7 +1402,7 @@ index 351fae0b..eef79bf1 100644
 -
    const container = await loadContainer(filePath, scene, fileName, characterAsset);
 
-@@ -764,4 +766,9 @@ export async function loadGLTF(
+@@ -764,4 +767,9 @@ export async function loadGLTF(
    for (const mesh of root.getChildMeshes(false)) {
      mesh.metadata = { ...mesh.metadata };
 +    // Babylon populates a private CPU pick array when cloning. Rigid clones
@@ -1355,7 +1412,7 @@ index 351fae0b..eef79bf1 100644
 +    }
    }
 
-@@ -777,5 +784,6 @@ export async function loadGLTF(
+@@ -777,5 +785,6 @@ export async function loadGLTF(
    // the raw, tilted BMD orientation. Instantiated clones do not inherit the
    // auto-play, so reproduce it here.
 -  const first = entries.animationGroups[0];
@@ -1363,20 +1420,24 @@ index 351fae0b..eef79bf1 100644
 +  const first = animationGroups[0];
 
    if (first) {
-@@ -790,5 +798,5 @@ export async function loadGLTF(
+@@ -787,8 +796,9 @@ export async function loadGLTF(
+   }
+
++  if (world.playerEntity) rememberModel(filePath);
+   return {
      mesh: root,
      skeleton,
 -    animationGroups: entries.animationGroups,
 +    animationGroups,
    };
  }
-@@ -796,5 +804,4 @@ export async function loadGLTF(
+@@ -796,5 +806,4 @@ export async function loadGLTF(
  /** Fetch and parse a GLB into the cache without placing a clone, so a later `loadGLTF` of it is not late. */
  export function warmGLTF(filePath: string, world: World): Promise<void> {
 -  if (!USE_MODEL_CONTAINER_CACHE) return Promise.resolve();
    const characterAsset = isCharacterAsset(filePath);
    const path = resolveUrlToDataFolder(filePath);
-@@ -813,5 +820,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
+@@ -813,5 +822,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
   * `Item/`, `Npc/`) are never passed here.
   */
 -export function evictContainers(pathPrefix: string): void {
@@ -1871,10 +1932,10 @@ index 75a9e512..a4f7b918 100644
  }
 
 diff --git a/src/common/playerObject.ts b/src/common/playerObject.ts
-index e66b1b94..e3acdaf5 100644
+index e66b1b94..b78734b2 100644
 --- a/src/common/playerObject.ts
 +++ b/src/common/playerObject.ts
-@@ -5,9 +5,9 @@ import {
+@@ -5,9 +5,11 @@ import {
    type TransformNode,
  } from '../libs/babylon/exports';
 -import { ModelObject } from './modelObject';
@@ -1883,10 +1944,12 @@ index e66b1b94..e3acdaf5 100644
  import { Entity, World, type Item } from '../ecs/world';
  import { PlayerAction } from './objects/enum';
 -import { loadGLTF } from './modelLoader';
++import { rememberModel } from './downloadProfiles';
++import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
 +import { loadGLTF, type LoadedModel } from './modelLoader';
  import { Store } from '../store';
  import {
-@@ -33,4 +33,23 @@ import { playerPlaySpeed } from './playSpeed';
+@@ -33,4 +35,23 @@ import { playerPlaySpeed } from './playSpeed';
  import type { ShatterDeath } from './deathVisuals';
 
 +// Appearance packets reapply all slots even when only one item changed.
@@ -1910,7 +1973,7 @@ index e66b1b94..e3acdaf5 100644
 +
  export class PlayerObject extends ModelObject {
    /**
-@@ -291,6 +310,10 @@ export class PlayerObject extends ModelObject {
+@@ -291,6 +312,10 @@ export class PlayerObject extends ModelObject {
      const seq = ++this.Pet.loadSeq;
      const gltf = await loadGLTF(spec.model, Store.world!);
 -    if (seq !== this.Pet.loadSeq) return;
@@ -1922,12 +1985,13 @@ index e66b1b94..e3acdaf5 100644
 +    if (this.Pet.gltf !== gltf) return;
 
      for (const mesh of this.Pet.getMeshes(true)) {
-@@ -454,7 +477,21 @@ export class PlayerObject extends ModelObject {
+@@ -454,8 +479,23 @@ export class PlayerObject extends ModelObject {
      this.PartsPending++;
      try {
 -      const gltf = await loadGLTF(dir + modelPath, Store.world!);
 -      if (seq !== part.loadSeq) return;
 -      part.load(gltf);
+-
 +      const path = dir + modelPath;
 +      let gltf = part.gltf;
 +      const worn = gltf && wornParts.get(gltf);
@@ -1945,8 +2009,10 @@ index e66b1b94..e3acdaf5 100644
 +        const rig = armourRig(this, part);
 +        if (rig) wornParts.set(gltf, { slot: part, path, rig });
 +      }
-
++
++      if (Store.world?.playerEntity?.modelObject === this) rememberModel(resolveUrlToDataFolder(path), true);
        gltf.mesh.isPickable = this.IsInteractable;
+       const meshes = part.getMeshes(true);
 diff --git a/src/common/propBatchLight.test.ts b/src/common/propBatchLight.test.ts
 index 76eae2f7..8de9cf7d 100644
 --- a/src/common/propBatchLight.test.ts
@@ -4050,6 +4116,17 @@ index 0abab9ea..425790f8 100644
 +    }
 +    blit(tile, data, layer, size);
    }
+
+diff --git a/src/common/texturePacks.ts b/src/common/texturePacks.ts
+index 4458e4d2..b1f78500 100644
+--- a/src/common/texturePacks.ts
++++ b/src/common/texturePacks.ts
+@@ -46,4 +46,6 @@ export type TexturePackInfo = {
+   /** Total bytes, so the player can see what selecting it costs. */
+   bytes?: number;
++  /** Verified, deduplicated transfer for the built-in HD downloader. */
++  muTransfer?: number;
+ };
 
 diff --git a/src/common/utils.ts b/src/common/utils.ts
 index 2ca2f6d6..38dee588 100644
@@ -6346,7 +6423,7 @@ index 6ccc5537..c3c9d63e 100644
      'options.renderScale': 'Renderskalierung',
      'options.upscale': 'Hochskalierung',
 diff --git a/src/i18n/index.ts b/src/i18n/index.ts
-index b6decd22..003504ca 100644
+index b6decd22..42efddc3 100644
 --- a/src/i18n/index.ts
 +++ b/src/i18n/index.ts
 @@ -11,5 +11,5 @@
@@ -6356,15 +6433,16 @@ index b6decd22..003504ca 100644
 +import { makeAutoObservable, observable, runInAction } from 'mobx';
  import { LocalStorage } from '../libs/localStorage';
  import { EN_TEXT, type TextKey } from './recipes';
-@@ -18,5 +18,6 @@ import type { PackRepairs } from './packRepairs';
+@@ -18,5 +18,7 @@ import type { PackRepairs } from './packRepairs';
  import type { ItemNameFixes } from './itemNames';
  import type { DialogPageFixes } from './dialogPages';
 -import { LANGUAGE_LAYERS } from './layers';
 +import { LANGUAGE_LAYERS, type LanguageChoice } from './layers';
++import { installedLanguages } from '../common/installedAssets';
 +import { englishLayer } from './english';
 
  const LANGUAGE_KEY = 'mu_language';
-@@ -54,7 +55,7 @@ function fill(text: string, params?: Params): string {
+@@ -54,7 +56,7 @@ function fill(text: string, params?: Params): string {
   */
  function match(
 -  layers: readonly LanguageLayer[],
@@ -6374,14 +6452,14 @@ index b6decd22..003504ca 100644
 +): LanguageChoice | undefined {
    const wanted = locale.toLowerCase();
    const primary = wanted.split('-')[0];
-@@ -68,5 +69,5 @@ function match(
+@@ -68,5 +70,5 @@ function match(
  }
 
 -function load(layers: readonly LanguageLayer[]): string {
 +function load(layers: readonly LanguageChoice[]): string {
    const stored = LocalStorage.load(LANGUAGE_KEY);
    if (stored && layers.some(l => l.code === stored)) return stored;
-@@ -87,42 +88,36 @@ function load(layers: readonly LanguageLayer[]): string {
+@@ -87,43 +89,39 @@ function load(layers: readonly LanguageLayer[]): string {
 
  class I18n {
 -  private readonly layers: LanguageLayer[] = [...LANGUAGE_LAYERS];
@@ -6392,6 +6470,7 @@ index b6decd22..003504ca 100644
 +  // Never ask MobX to instrument thousands of immutable catalogue entries.
 +  private active: LanguageLayer = englishLayer;
 +  private request = 0;
++  private edition = 'season6';
 
    constructor() {
 -    this.code = load(this.layers);
@@ -6414,8 +6493,9 @@ index b6decd22..003504ca 100644
 
 -  // ---- readers -----------------------------------------------------------
 +  /** Awaited alongside the version, before any application module reads t(). */
-+  initialize() {
-+    return this.setLanguage(load(this.layers), false);
++  initialize(edition = 'season6') {
++    this.edition = edition;
++    return this.setLanguage(load(this.languages), false);
 +  }
 
 -  /** The active code, e.g. `es`. */
@@ -6436,17 +6516,19 @@ index b6decd22..003504ca 100644
 
    /** Every language, in `layers.ts` order - what the selector lists. */
 -  get languages(): readonly LanguageLayer[] {
+-    return this.layers;
 +  get languages(): readonly LanguageChoice[] {
-     return this.layers;
++    return installedLanguages(this.layers, this.edition);
    }
-@@ -165,5 +160,5 @@ class I18n {
+
+@@ -165,5 +163,5 @@ class I18n {
     */
    t(key: TextKey, params?: Params): string {
 -    const line = this.current.strings[key] ?? EN_TEXT[key];
 +    const line = this.active.strings[key] ?? EN_TEXT[key];
      return fill(line, params);
    }
-@@ -171,21 +166,34 @@ class I18n {
+@@ -171,21 +169,34 @@ class I18n {
    /** Has this language actually translated the key, or is English showing? */
    translated(key: TextKey): boolean {
 -    return this.current.strings[key] !== undefined;
@@ -6460,7 +6542,7 @@ index b6decd22..003504ca 100644
 -    if (!this.layers.some(l => l.code === code)) return;
 -
 +  async setLanguage(code: string, persist = true): Promise<void> {
-+    const choice = this.layers.find(layer => layer.code === code);
++    const choice = this.languages.find(layer => layer.code === code);
 +    if (!choice) return;
 +
 +    // Choosing the *current* language also cancels an in-flight switch.
@@ -6492,13 +6574,13 @@ index b6decd22..003504ca 100644
 +    for (const listener of listeners) listener(code);
    }
 
-@@ -196,4 +204,5 @@ class I18n {
+@@ -196,4 +207,5 @@ class I18n {
        const at = this.layers.indexOf(layer);
        if (at >= 0) this.layers.splice(at, 1);
 +      if (this.active === layer) void this.setLanguage(FALLBACK_CODE);
      };
    }
-@@ -222,18 +231,13 @@ class I18n {
+@@ -222,18 +234,13 @@ class I18n {
  export const i18n = new I18n();
 
 -// Dev only: a language that has fallen behind the catalogue shows English for
@@ -9642,7 +9724,7 @@ index 38a98cf0..944cb8e4 100644
  }
 
 diff --git a/src/main.tsx b/src/main.tsx
-index ff625a5c..33a8e9bc 100644
+index ff625a5c..063da878 100644
 --- a/src/main.tsx
 +++ b/src/main.tsx
 @@ -9,4 +9,6 @@
@@ -9652,13 +9734,14 @@ index ff625a5c..33a8e9bc 100644
 +import { i18n } from './i18n';
  import { ServerConfig } from './common/serverConfig';
  import { loadGameVersion, versionIdForTag } from './version';
-@@ -22,5 +24,10 @@ watchInstallState();
+@@ -22,5 +24,11 @@ watchInstallState();
 
  async function bootstrap() {
 -  await loadGameVersion(versionIdForTag(ServerConfig.active.version));
++  const edition = versionIdForTag(ServerConfig.active.version);
 +  const ready = Promise.all([
-+    loadGameVersion(versionIdForTag(ServerConfig.active.version)),
-+    i18n.initialize(),
++    loadGameVersion(edition),
++    i18n.initialize(edition),
 +  ]);
 +  warmBoot(document);
 +  await ready;
@@ -11237,11 +11320,35 @@ index 96599589..7b4b1807 100644
    display: grid;
    place-content: center;
 diff --git a/src/ui/pages/preloaderPage/downloadView.tsx b/src/ui/pages/preloaderPage/downloadView.tsx
-index 8081b38f..2333b40d 100644
+index 8081b38f..43086250 100644
 --- a/src/ui/pages/preloaderPage/downloadView.tsx
 +++ b/src/ui/pages/preloaderPage/downloadView.tsx
-@@ -44,15 +44,12 @@ const mb = (bytes: number) =>
+@@ -2,5 +2,7 @@ import { useEffect, useState } from 'react';
+ import { observer } from 'mobx-react-lite';
+ import { uiClick } from '../../../libs/sfx';
+-import { t, type TextKey } from '../../../i18n';
++import { loadHDUrls } from '../../../common/hdDownloads';
++import { profileLabels } from '../../../common/profileLabels';
++import { i18n, t, type TextKey } from '../../../i18n';
+ import { Store } from '../../../store';
+ import {
+@@ -19,4 +21,5 @@ import {
+   setActivePack,
+   texturePacks,
++  type TexturePackInfo,
+ } from '../../../common/texturePacks';
+ import { Button, Icon, Progress, Select } from './controls';
+@@ -43,16 +46,21 @@ const mb = (bytes: number) =>
+     : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
++function packCost(p: TexturePackInfo | null) {
++  const size = p?.bytes ?? 0;
++  if (p && packsBase() === './packs/' && /^upscaled-(512|1024)$/.test(p.id) &&
++      globalThis.crypto?.subtle && p.muTransfer && Number.isSafeInteger(p.muTransfer) &&
++      p.muTransfer > 0 && p.muTransfer < size) return p.muTransfer;
++  return size;
++}
++
  /** The pack's own files, which the assets index does not cover. */
 -async function packUrls(): Promise<string[]> {
 +async function packUrls(signal: AbortSignal): Promise<string[]> {
@@ -11256,20 +11363,35 @@ index 8081b38f..2333b40d 100644
 -    return [];
 -  }
 +  const base = `${packsBase()}${id}/`;
-+  const res = await fetch(base + 'pack.json', { signal });
++  const res = await fetch(base + 'pack.json', { signal, cache: 'no-cache' });
 +  if (!res.ok) throw new Error(`pack.json · HTTP ${res.status}`);
 +  const manifest = (await res.json()) as { textures: Record<string, string> };
-+  return Object.values(manifest.textures).map(file => base + file);
++  return loadHDUrls(base, manifest, signal);
  }
 
-@@ -100,5 +97,5 @@ export const DownloadView = observer(() => {
+@@ -72,5 +80,6 @@ export const DownloadView = observer(() => {
+
+   const groups = assetDownload.groups;
+-  const packBytes = texturePacks.active?.bytes ?? 0;
++  const labels = profileLabels(i18n.language);
++  const packBytes = packCost(texturePacks.active);
+   const total = assetDownload.selectedTransfer + packBytes;
+
+@@ -80,5 +89,5 @@ export const DownloadView = observer(() => {
+       value: p.id,
+       label: p.name,
+-      hint: p.bytes ? mb(p.bytes) : undefined,
++      hint: p.bytes ? mb(packCost(p)) : undefined,
+     })),
+   ];
+@@ -100,5 +109,5 @@ export const DownloadView = observer(() => {
              const on = assetDownload.isChosen(group);
              // The base game is always part of the download.
 -            const fixed = group.kind === 'core';
 +            const fixed = assetDownload.required(group);
              const stored = assetDownload.cached.has(group.id);
 
-@@ -108,10 +105,10 @@ export const DownloadView = observer(() => {
+@@ -108,10 +117,10 @@ export const DownloadView = observer(() => {
                  key={group.id}
                  className={`ws-row ws-check-row${on ? ' is-checked' : ''}`}
 -                disabled={fixed}
@@ -11282,24 +11404,36 @@ index 8081b38f..2333b40d 100644
 +                  {group.kind === 'map' || group.kind === 'language' ? group.name : t(GROUP_LABEL[group.kind])}
                  </span>
                  <span className={`ws-row-end ws-mono${stored ? ' is-gold' : ''}`}>
-@@ -130,5 +127,5 @@ export const DownloadView = observer(() => {
+@@ -126,9 +135,17 @@ export const DownloadView = observer(() => {
+       <div className="ws-split-form scrollable">
+         <div className="ws-form">
++          {assetDownload.supportsProfiles && (
++            <>
++              <Select label={labels.title} value={assetDownload.profile} options={labels.options}
++                onChange={id => assetDownload.setProfile(id)} />
++              {(assetDownload.profile === 'quick' || assetDownload.profile === 'standard') &&
++                <p className="ws-note">{labels.hint}</p>}
++            </>
++          )}
+           <Select
+             label={t('options.texturePack')}
              value={texturePacks.activeId}
              options={packOptions}
 -            onChange={id => void setActivePack(id)}
 +            onChange={id => { if (!assetDownload.running) void setActivePack(id); }}
            />
            <p className="ws-note">{t('options.texturePackHint')}</p>
-@@ -143,4 +140,5 @@ export const DownloadView = observer(() => {
+@@ -143,4 +160,5 @@ export const DownloadView = observer(() => {
          </div>
          <Progress progress={assetDownload.progress} />
 +        {assetDownload.error && <p className="ws-note is-bad" role="alert">{assetDownload.error}</p>}
 
          <div className="ws-row-actions">
-@@ -153,5 +151,5 @@ export const DownloadView = observer(() => {
+@@ -153,5 +171,5 @@ export const DownloadView = observer(() => {
                icon="download"
                variant="primary"
 -              onClick={() => void packUrls().then(extra => startDownload(extra))}
-+              onClick={() => void startDownload(packUrls, packBytes)}
++              onClick={() => void startDownload(packUrls, texturePacks.active?.bytes ?? 0)}
              >
                {assetDownload.done ? t('download.again') : t('download.start')}
 diff --git a/src/ui/pages/preloaderPage/index.tsx b/src/ui/pages/preloaderPage/index.tsx
@@ -11471,6 +11605,36 @@ index 8a203cf9..995cba4a 100644
 +  if (Store.uiState !== UIState.World || Store.optionsEnabled) return null;
 
    return (
+diff --git a/src/version/index.ts b/src/version/index.ts
+index 40f45620..742c3855 100644
+--- a/src/version/index.ts
++++ b/src/version/index.ts
+@@ -14,6 +14,6 @@
+  */
+ import {
+-  DEFAULT_VERSION_ID,
+-  VERSION_REGISTRY,
++  DEFAULT_VERSION_ID as preferred,
++  VERSION_REGISTRY as registry,
+   type VersionEntry,
+   type VersionPackets,
+@@ -22,4 +22,9 @@ import {
+ import type { GameVersion } from './contract';
+
++import { installedVersions } from '../common/installedAssets';
++
++const VERSION_REGISTRY = installedVersions(registry);
++const DEFAULT_VERSION_ID = VERSION_REGISTRY.find(v => v.id === preferred)?.id ?? VERSION_REGISTRY[0].id;
++
+ export let gameVersion: GameVersion;
+ export let versionPackets: VersionPackets;
+@@ -100,4 +105,6 @@ export function versionUi(): VersionUi | null {
+  */
+ export function ensureActiveVersion(tag: string | undefined): boolean {
++  if (tag && registry.some(v => v.listTag.toLowerCase() === tag.trim().toLowerCase()) &&
++      !versionByTag(tag)) return false;
+   if (versionIdForTag(tag) === gameVersion.id) return true;
+
 diff --git a/src/weather/footprints.test.ts b/src/weather/footprints.test.ts
 index b4ebf857..3ec61e19 100644
 --- a/src/weather/footprints.test.ts
