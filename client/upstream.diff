@@ -9611,23 +9611,26 @@ index 38a98cf0..944cb8e4 100644
  }
 
 diff --git a/src/main.tsx b/src/main.tsx
-index ff625a5c..c7e072bb 100644
+index ff625a5c..33a8e9bc 100644
 --- a/src/main.tsx
 +++ b/src/main.tsx
-@@ -9,4 +9,5 @@
+@@ -9,4 +9,6 @@
   * imported only after it is assigned.
   */
++import { warmBoot } from './common/preloadBoot';
 +import { i18n } from './i18n';
  import { ServerConfig } from './common/serverConfig';
  import { loadGameVersion, versionIdForTag } from './version';
-@@ -22,5 +23,8 @@ watchInstallState();
+@@ -22,5 +24,10 @@ watchInstallState();
 
  async function bootstrap() {
 -  await loadGameVersion(versionIdForTag(ServerConfig.active.version));
-+  await Promise.all([
++  const ready = Promise.all([
 +    loadGameVersion(versionIdForTag(ServerConfig.active.version)),
 +    i18n.initialize(),
 +  ]);
++  warmBoot(document);
++  await ready;
    await import('./boot');
  }
 diff --git a/src/maps/rooms.ts b/src/maps/rooms.ts
@@ -11887,41 +11890,41 @@ index dd69033..4a5e4a2 100644
 
  const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 diff --git a/vite.config.ts b/vite.config.ts
-index d0b5b221..b55cee99 100644
+index d0b5b221..71b315ea 100644
 --- a/vite.config.ts
 +++ b/vite.config.ts
-@@ -1,4 +1,5 @@
+@@ -1,11 +1,15 @@
  /// <reference types="vitest/config" />
  import { defineConfig } from 'vite';
++import { clientChunk, preloadBoot } from './src/build/startup';
 +import { compactLocales } from './src/i18n/packLocale';
 
  // Game versions are selected at runtime (versions/registry.ts, loaded by
-@@ -7,5 +8,5 @@ import { defineConfig } from 'vite';
+ // src/main.tsx before the app boots); one build carries all of them.
+
++const optimizeStartup = process.env.MU_STARTUP !== 'legacy';
++
  export default defineConfig({
    base: './',
 -  plugins: [],
-+  plugins: [compactLocales],
++  plugins: [compactLocales, optimizeStartup && preloadBoot],
    /**
     * The two services the UI talks to, each its own process. Proxied here so
-@@ -40,6 +41,13 @@ export default defineConfig({
+@@ -40,15 +44,6 @@ export default defineConfig({
      rollupOptions: {
        output: {
 -        // Function form: assigns exactly these modules, nothing rides along.
-+        // Group each root with its static dependencies. The shell resolves the
-+        // version before boot runs. Grouping the store avoids many tiny shared
-+        // chunks around boot's top-level await. Maps and WebGPU stay lazy.
-+        onlyExplicitManualChunks: false,
-         manualChunks(id: string) {
-+          if (id.endsWith('/index.html')) return 'shell';
-+          if (id.endsWith('/src/store.ts')) return 'world';
-+          if (id.endsWith('/src/boot.tsx')) return 'boot';
-+
-           // The generated packet classes are ~40 000 lines and were the bulk
-           // of the app chunk (todo C9). They import only common/binaryUtils
-@@ -50,4 +58,6 @@ export default defineConfig({
-             return 'packets';
-           }
-+          // Keep optional WebGPU code out of the WebGL entry chunk.
-+          if (/\/(WebGPU\/|webgpuEngine\.|thinWebGPUEngine\.|computeShaderParticleSystem\.)/.test(id)) return;
-           if (/@babylonjs\/(core|loaders|materials)\//.test(id)) return 'bjs';
+-        manualChunks(id: string) {
+-          // The generated packet classes are ~40 000 lines and were the bulk
+-          // of the app chunk (todo C9). They import only common/binaryUtils
+-          // and common/types, both engine-free, so they split cleanly; while
+-          // they still imported common/utils this dragged 2.4 MB of Babylon
+-          // into the chunk with them.
+-          if (/\/src\/common\/packets\/(ServerToClient|ClientToServer|ConnectServer)Packets\.ts$/.test(id)) {
+-            return 'packets';
+-          }
+-          if (/@babylonjs\/(core|loaders|materials)\//.test(id)) return 'bjs';
++        manualChunks(id, graph) {
++          return clientChunk(id, graph, optimizeStartup);
          },
+       },

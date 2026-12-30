@@ -90,24 +90,44 @@ export function observeStartup(context) {
 
 async function summarize(requests) {
   const byCategory = {};
+  const buildFiles = [];
+  let navigationStart;
   const completed = [];
   for (const [request, state] of requests) {
-    const stats = byCategory[category(request)] ??= counters();
+    const group = category(request);
+    const stats = byCategory[group] ??= counters();
     stats.requests++;
     stats[state]++;
-    if (state === 'finished') completed.push([request, stats]);
+    let file;
+    if (group === 'document') navigationStart ??= request.timing?.().startTime;
+    if (group === 'code') {
+      // Keep each Vite request, including duplicate or failed preload hits.
+      // Omit query strings and server details from the trace.
+      const match = /\/assets\/([\w.-]+\.(?:m?js|css))$/.exec(new URL(request.url()).pathname);
+      if (match) {
+        const offset = request.timing?.().startTime - navigationStart;
+        file = { name: match[1], state, startMs: Number.isFinite(offset) ? offset : null,
+          encodedBodyBytes: null };
+        buildFiles.push(file);
+      }
+    }
+    if (state === 'finished') completed.push([request, stats, file]);
   }
   // Response bytes reported by Chrome, excluding requests and TLS. A cache
   // hit can report a negative body offset by reconstructed response headers.
   // Do not replace a zero transfer with the decoded or Content-Length size.
-  async function measure([request, stats]) {
+  async function measure([request, stats, file]) {
     const sizes = await request.sizes().catch(() => null);
     const body = sizes?.responseBodySize, headers = sizes?.responseHeadersSize;
     if (!Number.isSafeInteger(body) || !Number.isSafeInteger(headers) || headers < 0)
       stats.unknownSize++;
-    else if (headers + body === 0) stats.zeroTransfer++;
+    else if (headers + body === 0) {
+      stats.zeroTransfer++;
+      if (file) file.encodedBodyBytes = 0;
+    }
     else if (body < 0) stats.unknownSize++;
     else {
+      if (file) file.encodedBodyBytes = body;
       stats.encodedBodyBytes += body;
       stats.estimatedTransferBytes += headers + body;
     }
@@ -117,5 +137,5 @@ async function summarize(requests) {
   const totals = counters();
   for (const group of Object.values(byCategory))
     for (const key of Object.keys(totals)) totals[key] += group[key];
-  return { ...totals, byCategory };
+  return { ...totals, byCategory, buildFiles };
 }

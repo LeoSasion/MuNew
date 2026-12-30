@@ -205,3 +205,28 @@ test('counts equipment sets and their indexes in the model budget', async () => 
   for (const file of ['Class.json', 'a.bin']) complete(context, request('/munew-gear/' + file));
   assert.equal((await stop()()).byCategory.models.encodedBodyBytes, 200);
 });
+
+test('reports Vite script and style starts from navigation, including duplicates and failed requests', async () => {
+  const context = new EventEmitter();
+  const stop = observeStartup(context);
+  const at = (startTime, req) => ({ ...req, timing: () => ({ startTime }) });
+  complete(context, at(900, request('/offline', 250, 25, 'document')));
+  const path = '/client/assets/boot-Q2_k-2.js?v=not-logged';
+  complete(context, at(931, request(path, 500)));
+  complete(context, at(941, request(path, -25)));
+  complete(context, request('/assets/base.css', 90));
+  complete(context, request('/js/unrelated.js', 10));
+  const failed = at(953, request('/assets/bjs-wgsl-a2.js'));
+  context.emit('request', failed);
+  context.emit('requestfailed', failed);
+  context.emit('request', at(963, request('/assets/world-23.js')));
+  const result = await stop()();
+  assert.deepEqual(result.buildFiles, [
+    { name: 'boot-Q2_k-2.js', state: 'finished', startMs: 31, encodedBodyBytes: 500 },
+    { name: 'boot-Q2_k-2.js', state: 'finished', startMs: 41, encodedBodyBytes: 0 },
+    { name: 'base.css', state: 'finished', startMs: null, encodedBodyBytes: 90 },
+    { name: 'bjs-wgsl-a2.js', state: 'failed', startMs: 53, encodedBodyBytes: null },
+    { name: 'world-23.js', state: 'pending', startMs: 63, encodedBodyBytes: null },
+  ]);
+  assert.equal(result.byCategory.code.encodedBodyBytes, 600);
+});
