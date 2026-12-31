@@ -281,7 +281,7 @@ index d25ac398..049bca7d 100644
      return false;
    }
 diff --git a/src/logic.ts b/src/logic.ts
-index e766eab8..3e4f05ca 100644
+index e766eab8..85c0b4d9 100644
 --- a/src/logic.ts
 +++ b/src/logic.ts
 @@ -254,4 +254,5 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
@@ -317,7 +317,19 @@ index e766eab8..3e4f05ca 100644
 +} from './ecs/systems/teleportSystem';
  import { getBaseClass, BaseClass } from './common/characterStats';
  import { SKILL_TO_EFFECT } from './common/magicEffects';
-@@ -798,5 +799,10 @@ function placeHero(world: World, hero: Entity, pos: { x: number; y: number }): v
+@@ -643,5 +644,11 @@ type CharacterInformationView = Pick<
+ const GAME_MASTER_STATUS = 0x20;
+ 
++// A world may send wide current values but short maxima, or vice versa.
++// Negotiate each stream from its own actual updates, fresh on every join.
++let wideCurrent = false;
++let wideMaximum = false;
++
+ function applyCharacterInformation(p: CharacterInformationView) {
++  wideCurrent = wideMaximum = false;
+   const playerData = Store.playerData;
+ 
+@@ -798,5 +805,10 @@ function placeHero(world: World, hero: Entity, pos: { x: number; y: number }): v
  
  EventBus.on('CharacterInventory', packet => {
 -  const p = new CharacterInventoryPacket(packet);
@@ -329,7 +341,7 @@ index e766eab8..3e4f05ca 100644
 +  if (packet.byteLength < 6 + p.ItemCount * 13) return;
    const entries = p.getItems(p.ItemCount).map(item => ({
      slot: item.ItemSlot,
-@@ -804,16 +810,8 @@ EventBus.on('CharacterInventory', packet => {
+@@ -804,16 +816,8 @@ EventBus.on('CharacterInventory', packet => {
    }));
  
 -  runInAction(() => {
@@ -350,6 +362,185 @@ index e766eab8..3e4f05ca 100644
 +  if (!accepted) return;
  
    Store.syncPlayerAppearance();
+@@ -823,4 +827,5 @@ EventBus.on('CharacterInventory', packet => {
+ 
+ EventBus.on('CurrentHealthAndShield', packet => {
++  if (wideCurrent) return;
+   const p = new CurrentHealthAndShieldPacket(packet);
+ 
+@@ -835,4 +840,6 @@ EventBus.on('CurrentHealthAndShield', packet => {
+ 
+ EventBus.on('CurrentStatsExtended', packet => {
++  if (packet.byteLength < CurrentStatsExtendedPacket.Length!) return;
++  wideCurrent = true;
+   const p = new CurrentStatsExtendedPacket(packet);
+   const playerEntity = Store.world?.playerEntity;
+@@ -851,4 +858,6 @@ EventBus.on('CurrentStatsExtended', packet => {
+ 
+ EventBus.on('MaximumStatsExtended', packet => {
++  if (packet.byteLength < MaximumStatsExtendedPacket.Length!) return;
++  wideMaximum = true;
+   const p = new MaximumStatsExtendedPacket(packet);
+   runInAction(() => {
+@@ -862,4 +871,5 @@ EventBus.on('MaximumStatsExtended', packet => {
+ 
+ EventBus.on('MaximumHealthAndShield', packet => {
++  if (wideMaximum) return;
+   const p = new MaximumHealthAndShieldPacket(packet);
+   runInAction(() => {
+@@ -870,4 +880,5 @@ EventBus.on('MaximumHealthAndShield', packet => {
+ 
+ EventBus.on('MaximumManaAndAbility', packet => {
++  if (wideMaximum) return;
+   const p = new MaximumManaAndAbilityPacket(packet);
+   runInAction(() => {
+@@ -878,4 +889,5 @@ EventBus.on('MaximumManaAndAbility', packet => {
+ 
+ EventBus.on('CurrentManaAndAbility', packet => {
++  if (wideCurrent) return;
+   const p = new CurrentManaAndAbilityPacket(packet);
+ 
+@@ -2329,5 +2341,5 @@ EventBus.on('AddLetter', packet => {
+     index: p.LetterIndex,
+     sender: cleanName(p.SenderName),
+-    subject: cleanName(p.Subject),
++    subject: cleanName(fromChatWire(p.Subject)),
+     timestamp: p.Timestamp.replace(/\0+$/, '').trim(),
+     read: p.State === AddLetterLetterStateEnum.Read,
+@@ -2347,5 +2359,5 @@ EventBus.on('AddLetter', packet => {
+ EventBus.on('OpenLetter', packet => {
+   const p = new OpenLetterPacket(packet);
+-  Messenger.setLetterBody(p.LetterIndex, p.Message.replace(/\0+$/, ''));
++  Messenger.setLetterBody(p.LetterIndex, fromChatWire(p.Message.replace(/\0+$/, '')));
+ });
+ 
+@@ -3257,5 +3269,5 @@ EventBus.on('ObjectMessage', packet => {
+   EventBus.emit('objectMessage', {
+     netId: p.ObjectId & 0x7fff,
+-    message: translateServerText(cleanName(p.Message)),
++    message: translateServerText(cleanName(fromChatWire(p.Message))),
+   });
+ });
+@@ -3340,12 +3352,15 @@ function handleRespawnAfterDeath(packet: DataView) {
+   const pos = { x: p.PositionX, y: p.PositionY };
+ 
++  const applyPools = isExtended || !wideCurrent;
+   runInAction(() => {
+-    Store.playerData.currentHP = p.CurrentHealth;
+-    Store.playerData.currentMP = p.CurrentMana;
+-    if (!(p instanceof RespawnAfterDeath075Packet)) {
+-      Store.playerData.currentAG = p.CurrentAbility;
+-    }
+-    if (!(p instanceof RespawnAfterDeath075Packet) && !(p instanceof RespawnAfterDeath095Packet)) {
+-      Store.playerData.currentSD = p.CurrentShield;
++    if (applyPools) {
++      Store.playerData.currentHP = p.CurrentHealth;
++      Store.playerData.currentMP = p.CurrentMana;
++      if (!(p instanceof RespawnAfterDeath075Packet)) {
++        Store.playerData.currentAG = p.CurrentAbility;
++      }
++      if (!(p instanceof RespawnAfterDeath075Packet) && !(p instanceof RespawnAfterDeath095Packet)) {
++        Store.playerData.currentSD = p.CurrentShield;
++      }
+     }
+     Store.playerData.money = p.Money;
+@@ -3367,6 +3382,8 @@ function handleRespawnAfterDeath(packet: DataView) {
+   const playerEntity = world?.playerEntity;
+   if (playerEntity) {
+-    playerEntity.attributeSystem.setValue('currentHealth', p.CurrentHealth);
+-    playerEntity.attributeSystem.setValue('currentMana', p.CurrentMana);
++    if (applyPools) {
++      playerEntity.attributeSystem.setValue('currentHealth', p.CurrentHealth);
++      playerEntity.attributeSystem.setValue('currentMana', p.CurrentMana);
++    }
+     playerEntity.playerAnimation.action = PlayerAction.PLAYER_STOP_MALE;
+     if (playerEntity.dying) {
+@@ -3423,5 +3440,5 @@ EventBus.on('PoisonDamage', packet => {
+       Store.playerData.currentHP - p.HealthDamage
+     );
+-    Store.playerData.currentSD = p.CurrentShield;
++    if (!wideCurrent) Store.playerData.currentSD = p.CurrentShield;
+   });
+ 
+@@ -3587,8 +3604,10 @@ EventBus.on('ItemDropRemoved', packet => {
+ EventBus.on('ServerMessage', packet => {
+   const p = new ServerMessagePacket(packet);
+-  // The text is server-built; only its packet padding is ours to strip -
++  // The pinned packet reader returns a byte string. Decode once before
++  // trimming: the last byte of a multi-byte character can look like NBSP.
++  // Strip packet padding
+   // plus OpenMU's nine-zero prefix (`ShowMessagePlugIn.cs`: "000000000" +
+   // message for every Season > 0 client), which the original client skips.
+-  const text = cleanName(p.Message).replace(/^0{9}/, '');
++  const text = cleanName(fromChatWire(p.Message)).replace(/^0{9}/, '');
+ 
+   // `ReceiveNotice` (WSclient.cpp:1605): 0 = golden notice banner, 1 = the
+@@ -4013,5 +4032,5 @@ EventBus.on('PlayerShops', packet => {
+   const p = new PlayerShopsPacket(packet);
+   for (const shop of p.getShops()) {
+-    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(shop.StoreName));
++    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(fromChatWire(shop.StoreName)));
+   }
+ });
+@@ -4070,5 +4089,5 @@ EventBus.on('PlayerShopItemList', packet => {
+     playerId: p.PlayerId & 0x7fff,
+     playerName: cleanName(p.PlayerName),
+-    shopName: cleanName(p.ShopName),
++    shopName: cleanName(fromChatWire(p.ShopName)),
+     items,
+   });
+@@ -4165,9 +4184,9 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+       case StatType.Vitality:
+         playerData.sta++;
+-        playerData.maxHP = p.UpdatedDependentMaximumStat;
++        if (!wideMaximum) playerData.maxHP = p.UpdatedDependentMaximumStat;
+         break;
+       case StatType.Energy:
+         playerData.eng++;
+-        playerData.maxMP = p.UpdatedDependentMaximumStat;
++        if (!wideMaximum) playerData.maxMP = p.UpdatedDependentMaximumStat;
+         break;
+       case StatType.Leadership:
+@@ -4176,6 +4195,8 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+     }
+ 
+-    playerData.maxSD = p.UpdatedMaximumShield;
+-    playerData.maxAG = p.UpdatedMaximumAbility;
++    if (!wideMaximum) {
++      playerData.maxSD = p.UpdatedMaximumShield;
++      playerData.maxAG = p.UpdatedMaximumAbility;
++    }
+ 
+     if (playerData.points > 0) playerData.points--;
+@@ -4199,5 +4220,5 @@ type LevelUpdateView = Pick<
+ >;
+ 
+-function applyLevelUpdate(p: LevelUpdateView) {
++function applyLevelUpdate(p: LevelUpdateView, extended = false) {
+   const playerData = Store.playerData;
+ 
+@@ -4205,8 +4226,10 @@ function applyLevelUpdate(p: LevelUpdateView) {
+     playerData.level = p.Level;
+     playerData.points = p.LevelUpPoints;
+-    playerData.maxHP = p.MaximumHealth;
+-    playerData.maxMP = p.MaximumMana;
+-    playerData.maxSD = p.MaximumShield;
+-    playerData.maxAG = p.MaximumAbility;
++    if (extended || !wideMaximum) {
++      playerData.maxHP = p.MaximumHealth;
++      playerData.maxMP = p.MaximumMana;
++      playerData.maxSD = p.MaximumShield;
++      playerData.maxAG = p.MaximumAbility;
++    }
+     playerData.usedFruitPoints = p.FruitPoints;
+     playerData.maxFruitPoints = p.MaximumFruitPoints;
+@@ -4228,5 +4251,5 @@ EventBus.on('CharacterLevelUpdate', packet =>
+ );
+ EventBus.on('CharacterLevelUpdateExtended', packet =>
+-  applyLevelUpdate(new CharacterLevelUpdateExtendedPacket(packet))
++  applyLevelUpdate(new CharacterLevelUpdateExtendedPacket(packet), true)
+ );
+ 
 diff --git a/src/store.ts b/src/store.ts
 index ac65cd9a..43c97276 100644
 --- a/src/store.ts
