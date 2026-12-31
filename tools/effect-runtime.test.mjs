@@ -147,3 +147,25 @@ test('a disposed spirit wave frees its buffers and cannot be borrowed from the p
   spiritSwarmLayer.reset();
   for (const mesh of scene.meshes) assert.equal(mesh.freed, 1);
 });
+
+test('batched paths upload one fixed UV table after each rebuild, without private mesh fields', () => {
+  const scene = {meshes: []};
+  const count = 140;
+  const fx = spawnJoint(scene, new Vector3(), {
+    texture: 'flare', textureRepeats: 2, maxTails: 3, seconds: 1,
+    paths: { count, fill(k, j, out) { out.set(k, 0, j); return j / 3; } },
+  });
+  const [mesh] = scene.meshes;
+  assert.equal(mesh.options.uvs, undefined);
+  assert.deepEqual(mesh.options.points[0], [0,-1000,0, 0,-1000,0, 0,-1000,0, 0,-1000,0]);
+  const uploads = [];
+  mesh.updateVerticesData = (_, data) => uploads.push(data);
+  fx.update(.04);
+  fx.update(.04);
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0], uploads[1]);
+  const row = new Float32Array([2,0,2,1, 4/3,0,4/3,1, 2/3,0,2/3,1, 0,0,0,1]);
+  assert.equal(uploads[0].length, count * row.length);
+  for (let k=0; k<count; k++) assert.deepEqual(uploads[0].subarray(k*16,k*16+16),row);
+  fx.release();
+});

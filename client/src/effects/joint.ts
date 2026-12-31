@@ -397,7 +397,7 @@ export function makeLine(scene: Scene, lines: number[][], colour: RGB, width: nu
     {
       points: lines,
       updatable: true,
-      ...(textured ? { uvs: rampUVs(lines, repeats, !!opts.polyline) } : {}),
+      ...(textured && !(opts.paths && widths) ? { uvs: rampUVs(lines, repeats, !!opts.polyline) } : {}),
       ...(widths ? { widths } : opts.taper ? { widths: taperWidths(lines, opts.taper === true ? {} : opts.taper) } : {}),
     },
     {
@@ -558,8 +558,9 @@ function spawnBolt(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle 
   for (let i = 0; i <= segments; i++) arc[i] = Math.sin((i / segments) * Math.PI);
   const lines: number[][] = [];
   for (let i = 0; i < (pairs?.length ?? 1 + forks); i++) {
-    const points = new Array<number>((segments + 1) * 3).fill(0);
+    const points = new Array<number>((segments + 1) * 3);
     if (pairs) park(points);
+    else points.fill(0);
     lines.push(points);
   }
   const line = makeLine(scene, lines, colour, opts.width ?? DEFAULT_WIDTH, opts);
@@ -631,15 +632,19 @@ function spawnPathSet(scene: Scene, opts: JointOptions): EffectHandle {
   const paths = opts.paths!;
   const seconds = opts.seconds ?? DEFAULT_SECONDS;
   const points = Math.max(1, opts.maxTails ?? DEFAULT_TAILS) + 1;
-  const lines: number[][] = [];
-  for (let k = 0; k < paths.count; k++) lines.push(new Array<number>(points * 3).fill(0));
-  for (const l of lines) park(l);
+  // Each path starts parked and invisible. Supply UVs only after setPoints:
+  // the engine copies the entire options.uvs table once for every line.
+  const first = new Array<number>(points * 3);
+  park(first);
+  const lines = Array.from({ length: paths.count }, (_, i) => i ? first.slice() : first);
   const widths = new Array<number>(paths.count * points * 2).fill(0);
   const line = makeLine(scene, lines, opts.colour ?? RGBS.arc, opts.width ?? DEFAULT_WIDTH, opts, widths);
   const mesh = line.mesh;
-  // GreasedLineMesh._setPoints copies the whole uv table once per line (7 ms for 140 lines): drop it, write the ramp after.
-  const uvs = opts.texture ? new Float32Array(rampUVs(lines, opts.textureRepeats ?? 1)) : null;
-  if (uvs) (mesh as unknown as { _options: { uvs?: number[] } })._options.uvs = undefined;
+  const uvs = opts.texture ? new Float32Array(paths.count * points * 4) : null;
+  if (uvs) {
+    const row = rampUVs([first], opts.textureRepeats ?? 1);
+    for (let i = 0; i < uvs.length; i += row.length) uvs.set(row, i);
+  }
   let t = 0;
   let sinceSample = TAIL_SAMPLE_SECONDS;
   return live.push({
