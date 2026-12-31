@@ -123,19 +123,19 @@ test('32-bit current and maximum stats outlive narrow packets, reset on characte
   const handlers = {}, values = {}, pd = {sta:1, points:3};
   const attr = { setValue:(k,v)=>{values[k]=v;} };
   const resetters = {reset:noop};
-  const hooks = only(logic,'let wideCurrent =',"\nEventBus.on('CharacterInformation'")+
+  const hooks = only(logic,'const GAME_MASTER_STATUS =',"\nEventBus.on('CharacterInformation'")
+    .replace(/void import\('\.\/libs\/mu\/preloadSprites'\).+;/,'') +
     names.map(listener).join('\n') + '\n' +
     only(logic,'function applyLevelUpdate', "EventBus.on('CharacterLevelUpdate'") +
     only(logic,'function handleRespawnAfterDeath','// OpenMU Season 6 sends');
-  // Skip the character UI and map bootstrap after the synchronous per-character reset.
-  let selecting = false;
+  // Character selection runs in full except for the sprite preloader.
   const actions = bind(hooks, {
     ...constructors, EventBus:{ on:(n,f)=>{handlers[n]=f;}, emit:noop },
     StatType:{Vitality:2}, t:v=>v, experienceForLevel:()=>0,
     Store:{ addNotification:noop,playerData:pd,world:{mapIndex:-1, playerEntity:{attributeSystem:attr, playerAnimation:{}}} },
     PlayerAction:{ PLAYER_STOP_MALE:0 }, Commands:{stopFollowing:noop},
     Social:resetters, Economy:resetters, Messenger:resetters, GmPanel:resetters,
-    runInAction:fn=>selecting ? undefined : fn(),
+    ...mobx, UIState:{ World:1 }, SessionResume:{remember:noop, finish:noop},
     ...Object.fromEntries(['','Extended','075','095'].map(k=>{
       const n = 'RespawnAfterDeath'+k;
       return [n+'Packet',packet(n)];
@@ -176,11 +176,52 @@ test('32-bit current and maximum stats outlive narrow packets, reset on characte
   actions.applyLevelUpdate({ Level:406, MaximumHealth:80002, MaximumMana:90002 },true);
   assert.deepEqual([pd.level,pd.maxHP,pd.maxMP],[406,80002,90002]);
 
-  selecting=true;
-  actions.applyCharacterInformation({});
-  selecting=false;
+  // A death clears HP in both places. Short respawn is the only
+  // announcement of life on some worlds until another wide update.
+  const shortLife = packet('RespawnAfterDeath').createPacket();
+  shortLife.CurrentHealth = 2345;
+  shortLife.CurrentMana = 567;
+  shortLife.buffer.setBigUint64(16, 12345678901n, false);
+  pd.currentHP = values.currentHealth = 0;
+  actions.handleRespawnAfterDeath(shortLife.buffer);
+  assert.deepEqual([pd.currentHP,values.currentHealth,pd.currentMP,values.currentMana],[2345,2345,80000,80000]);
+  assert.equal(pd.exp,12345678901);
+  fire('CurrentStatsExtended',{Health:101000,Mana:92000,Ability:47,Shield:12});
+  actions.handleRespawnAfterDeath(shortLife.buffer);
+  assert.deepEqual([pd.currentHP,values.currentHealth,pd.currentMP,values.currentMana],[101000,101000,92000,92000]);
+
+  // A new hero's initial values can precede the periodic stats stream.
+  const initial = packet('CharacterInformationExtended').createPacket();
+  initial.CurrentHealth=90000;
+  initial.MaximumHealth=95000;
+  actions.applyCharacterInformation(initial);
+  narrow();
+  assert.deepEqual([pd.currentHP,pd.maxHP],[90000,95000]);
+  const ordinary = packet('CharacterInformation').createPacket();
+  actions.applyCharacterInformation(ordinary);
+  actions.applyLevelUpdate({Level:350, MaximumHealth:100004, MaximumMana:100005},true);
+  const longLife = packet('RespawnAfterDeathExtended').createPacket();
+  longLife.CurrentHealth=86543;
+  longLife.buffer.setBigUint64(24, 9876543210n, true);
+  longLife.Money=123456;
+  actions.handleRespawnAfterDeath(longLife.buffer);
+  assert.deepEqual([pd.exp,pd.money],[9876543210,123456]);
+  longLife.buffer.setBigUint64(24, 0n, true);
+  actions.handleRespawnAfterDeath(longLife.buffer);
+  assert.equal(pd.exp,9876543210);
+  narrow();
+  assert.deepEqual([pd.currentHP,pd.maxHP,pd.maxMP,values.currentHealth],[86543,100004,100005,86543]);
+  actions.applyCharacterInformation(ordinary);
   narrow();
   assert.deepEqual([pd.currentHP,pd.maxHP,values.currentHealth],[4464,4464,4464]);
+  for (const suffix of ['075','095']) {
+    const life=packet('RespawnAfterDeath'+suffix).createPacket();
+    life.CurrentHealth=123;
+    life.CurrentMana=456;
+    life.Experience=0xface;
+    actions.handleRespawnAfterDeath(life.buffer);
+    assert.deepEqual([pd.currentHP,pd.currentMP,pd.exp],[123,456,0xface]);
+  }
 });
 
 test('UTF-8 notices, NULs, short legacy bytes and an intentional double-decode trap', () => {
@@ -202,9 +243,14 @@ test('UTF-8 notices, NULs, short legacy bytes and an intentional double-decode t
   assert.deepEqual(messages,['勇者大陆','à','Ã©','Việt Nam','世界','é']);
 });
 
-test('keyboard and attack cuts send at most one stop on the active walk, none offline', () => {
+test('release and melee stop at the same tile once, correct a changed tile and never send offline', () => {
   const calls=[];
-  const Store={uiState:1, sendWalkStop(...args){calls.push(args);this.lastWalkRequest={steps:0};}};
+  const stopSource=only(source('store'),'  sendWalkStop(', '\n  }')+'\n  }';
+  const Store=bind('const Store = {'+stopSource+'};',{
+    WalkRequestPacket:{createPacket:()=>({})}, walkDirection:yaw=>yaw,
+  },'Store');
+  Store.uiState=1;
+  Store.sendToGS=()=>calls.push([Store.lastWalkRequest.x,Store.lastWalkRequest.y]);
   const keySource=only(source('ecs/systems/playerControllerSystem'),'  function stopWalking(', '\n  }')+'\n  }';
   const attackSource=only(source('ecs/systems/attackSystem'),'      const { pathfinding } = playerEntity;',
     '      if (attackCooldown');
@@ -213,12 +259,21 @@ test('keyboard and attack cuts send at most one stop on the active walk, none of
   const makePlayer=()=>({transform:{rot:{y:1},pos:{x:7,z:8}},pathfinding:{path:[{x:7,y:9},{x:8,y:9}]}});
   const hero=makePlayer(),end=release();
   end(hero);end(hero);attack(hero);
-  assert.deepEqual(calls,[[7,9,1]]);
+  assert.deepEqual(calls,[[7,9],[7,8]]);
+  const close=makePlayer();
+  close.transform.pos.z=8.6;
+  release()(close);
+  attack(close);
+  assert.deepEqual(calls,[[7,9],[7,8],[7,9]]);
+  const shifted=makePlayer();
+  shifted.transform.pos={x:7.8,z:9};
+  attack(shifted);
+  assert.deepEqual(calls.at(-1),[8,9]);
   Store.lastWalkRequest={steps:3};
   attack(makePlayer());
-  assert.deepEqual(calls,[[7,9,1],[7,8,1]]);
+  assert.deepEqual(calls.at(-1),[7,8]);
   Store.isOffline=true;Store.lastWalkRequest={steps:3};
   release()(makePlayer());
   attack(makePlayer());
-  assert.equal(calls.length,2);
+  assert.equal(calls.length,5);
 });
