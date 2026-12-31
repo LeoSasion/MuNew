@@ -339,7 +339,7 @@ index 134cd8d1..dc91a8d1 100644
    }
  
 diff --git a/src/logic.ts b/src/logic.ts
-index e766eab8..fd539f86 100644
+index e766eab8..7f938b44 100644
 --- a/src/logic.ts
 +++ b/src/logic.ts
 @@ -254,4 +254,5 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
@@ -542,14 +542,64 @@ index e766eab8..fd539f86 100644
 +    if (applyPools) playerEntity.attributeSystem.setValue('currentMana', p.CurrentMana);
      playerEntity.playerAnimation.action = PlayerAction.PLAYER_STOP_MALE;
      if (playerEntity.dying) {
-@@ -3423,5 +3453,5 @@ EventBus.on('PoisonDamage', packet => {
+@@ -3374,4 +3404,27 @@ function handleRespawnAfterDeath(packet: DataView) {
+       playerEntity.modelObject?.setAlpha(1);
+     }
++
++    // Cancel both an unconsumed approach and any path already in progress.
++    // The cross-map loader resets path endpoints but leaves controller input alone.
++    const { playerMoveTo, pathfinding, movement } = playerEntity;
++    playerMoveTo.handled = true;
++    playerMoveTo.sendToServer = false;
++    playerMoveTo.silent = false;
++    if (movement) {
++      movement.velocity.x = 0;
++      movement.velocity.y = 0;
++    }
++    pathfinding.path = null;
++    pathfinding.calculated = true;
++    delete pathfinding.sentThrough;
++    pathfinding.from = { x: pos.x, y: pos.y };
++    pathfinding.to = { x: pos.x, y: pos.y };
++  }
++
++  if (world) {
++    world.attackTarget = null;
++    world.castApproach = null;
++    world.talkTarget = null;
++    world.pickupTarget = null;
+   }
+ 
+@@ -3388,21 +3441,4 @@ function handleRespawnAfterDeath(packet: DataView) {
+   playerPos.y = world.getTerrainHeight(pos.x, pos.y);
+   playerEntity.transform.rot.y = convertDirectionToAngle(p.Direction);
+-
+-  // Whatever the hero was doing when it died is over: a pending approach walk
+-  // or attack target would otherwise drag the client hero back to the death
+-  // tile with no WalkRequest (seen once live: 46-tile resync).
+-  playerEntity.playerMoveTo.handled = true;
+-  if (playerEntity.movement) {
+-    playerEntity.movement.velocity.x = 0;
+-    playerEntity.movement.velocity.y = 0;
+-  }
+-  world.attackTarget = null;
+-  world.talkTarget = null;
+-  world.pickupTarget = null;
+-
+-  const { pathfinding } = playerEntity;
+-  pathfinding.path = null;
+-  pathfinding.from = { x: pos.x, y: pos.y };
+-  pathfinding.to = { x: pos.x, y: pos.y };
+ }
+ 
+@@ -3423,5 +3459,5 @@ EventBus.on('PoisonDamage', packet => {
        Store.playerData.currentHP - p.HealthDamage
      );
 -    Store.playerData.currentSD = p.CurrentShield;
 +    if (!keepWideCurrent()) Store.playerData.currentSD = p.CurrentShield;
    });
  
-@@ -3587,8 +3617,9 @@ EventBus.on('ItemDropRemoved', packet => {
+@@ -3587,8 +3623,9 @@ EventBus.on('ItemDropRemoved', packet => {
  EventBus.on('ServerMessage', packet => {
    const p = new ServerMessagePacket(packet);
 -  // The text is server-built; only its packet padding is ours to strip -
@@ -562,21 +612,21 @@ index e766eab8..fd539f86 100644
 +  const text = cleanName(fromChatWire(p.Message)).replace(/^0{9}/, '');
  
    // `ReceiveNotice` (WSclient.cpp:1605): 0 = golden notice banner, 1 = the
-@@ -4013,5 +4044,5 @@ EventBus.on('PlayerShops', packet => {
+@@ -4013,5 +4050,5 @@ EventBus.on('PlayerShops', packet => {
    const p = new PlayerShopsPacket(packet);
    for (const shop of p.getShops()) {
 -    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(shop.StoreName));
 +    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(fromChatWire(shop.StoreName)));
    }
  });
-@@ -4070,5 +4101,5 @@ EventBus.on('PlayerShopItemList', packet => {
+@@ -4070,5 +4107,5 @@ EventBus.on('PlayerShopItemList', packet => {
      playerId: p.PlayerId & 0x7fff,
      playerName: cleanName(p.PlayerName),
 -    shopName: cleanName(p.ShopName),
 +    shopName: cleanName(fromChatWire(p.ShopName)),
      items,
    });
-@@ -4165,9 +4196,9 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+@@ -4165,9 +4202,9 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
        case StatType.Vitality:
          playerData.sta++;
 -        playerData.maxHP = p.UpdatedDependentMaximumStat;
@@ -588,7 +638,7 @@ index e766eab8..fd539f86 100644
 +        if (!keepWideMaximum()) playerData.maxMP = p.UpdatedDependentMaximumStat;
          break;
        case StatType.Leadership:
-@@ -4176,6 +4207,8 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+@@ -4176,6 +4213,8 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
      }
  
 -    playerData.maxSD = p.UpdatedMaximumShield;
@@ -599,14 +649,14 @@ index e766eab8..fd539f86 100644
 +    }
  
      if (playerData.points > 0) playerData.points--;
-@@ -4199,5 +4232,5 @@ type LevelUpdateView = Pick<
+@@ -4199,5 +4238,5 @@ type LevelUpdateView = Pick<
  >;
  
 -function applyLevelUpdate(p: LevelUpdateView) {
 +function applyLevelUpdate(p: LevelUpdateView, extended = false) {
    const playerData = Store.playerData;
  
-@@ -4205,8 +4238,10 @@ function applyLevelUpdate(p: LevelUpdateView) {
+@@ -4205,8 +4244,10 @@ function applyLevelUpdate(p: LevelUpdateView) {
      playerData.level = p.Level;
      playerData.points = p.LevelUpPoints;
 -    playerData.maxHP = p.MaximumHealth;
@@ -621,7 +671,7 @@ index e766eab8..fd539f86 100644
 +    }
      playerData.usedFruitPoints = p.FruitPoints;
      playerData.maxFruitPoints = p.MaximumFruitPoints;
-@@ -4228,5 +4263,5 @@ EventBus.on('CharacterLevelUpdate', packet =>
+@@ -4228,5 +4269,5 @@ EventBus.on('CharacterLevelUpdate', packet =>
  );
  EventBus.on('CharacterLevelUpdateExtended', packet =>
 -  applyLevelUpdate(new CharacterLevelUpdateExtendedPacket(packet))

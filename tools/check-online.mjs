@@ -116,6 +116,84 @@ test('empty and partial inventories, subviews and boundary between inventory and
   assert.deepEqual([inventory[1],stall[1]],[null,null]);
 });
 
+const respawnPackets = Object.fromEntries(['', 'Extended', '075', '095'].map(suffix => {
+  const name = 'RespawnAfterDeath' + suffix;
+  return [name + 'Packet', packet(name)];
+}));
+
+for (const [className, Packet] of Object.entries(respawnPackets)) {
+  const event = className.slice(0, -'Packet'.length);
+  for (const map of [2, 0]) {
+    const crossMap = map !== 0;
+    test(event + ' cancels pre-death movement and approaches ' + (crossMap ? 'across maps' : 'in place'), () => {
+      const old = {x:134,y:45}, spawn = {x:37,y:42}, start = {x:133,y:2,z:44};
+      const hero = {
+        localPlayer:true, dying:{}, attributeSystem:{setValue:noop}, playerAnimation:{},
+        transform:{pos:{...start},rot:{y:1}},
+        playerMoveTo:{handled:false, sendToServer:true, silent:true, point:{...old}},
+        movement:{velocity:{x:2,y:-1}},
+        pathfinding:{calculated:false, path:[old], sentThrough:old, from:{x:start.x,y:start.z}, to:old},
+      };
+      const world = {
+        mapIndex:0, playerEntity:hero, attackTarget:{}, castApproach:{}, talkTarget:{}, pickupTarget:{},
+        removeComponent:(obj,key)=>{delete obj[key];},
+        getTerrainHeight(x,y) {
+          assert.equal(world.mapIndex,map,'never sample the old map for a new spawn');
+          assert.deepEqual({x,y},spawn);
+          return 7;
+        },
+      };
+      const handlers = {}, warps = [];
+      const EventBus = {
+        on:(name,fn)=>{handlers[name]=fn;},
+        emit:(name,value)=>warps.push([name,value]),
+      };
+      const Store = {playerData:{currentHP:0},world};
+      bind(only(logic,'let wideCurrent =','function applyCharacterInformation') +
+        only(logic,'function handleRespawnAfterDeath',"EventBus.on('PoisonDamage'"), {
+          ...mobx, ...respawnPackets, EventBus, Store, Commands:{stopFollowing:noop},
+          PlayerAction:{PLAYER_STOP_MALE:0}, convertDirectionToAngle:n=>n,
+        }, 'true');
+      const life = Packet.createPacket();
+      Object.assign(life,{MapNumber:map,PositionX:spawn.x,PositionY:spawn.y,CurrentHealth:120,Direction:3});
+      handlers[event](life.buffer);
+      assert.equal(Store.playerData.currentHP,120);
+      assert.equal(hero.dying,undefined);
+      const {pathfinding,playerMoveTo} = hero;
+      if (crossMap) {
+        assert.deepEqual(warps,[['requestWarp',{map,pos:spawn}]]);
+        assert.deepEqual(hero.transform.pos,start);
+        // Simulate the loader placing the player after terrain arrives. Its
+        // path reset alone cannot cancel a pending controller request.
+        world.mapIndex = map;
+        Object.assign(hero.transform.pos,{x:spawn.x,y:7,z:spawn.y});
+        pathfinding.from = {...spawn};
+        pathfinding.to = {...spawn};
+      } else {
+        assert.deepEqual(warps,[]);
+        assert.equal(hero.transform.rot.y,3);
+      }
+      // The next input pass must leave the hero on the spawn tile.
+      const controller = source('ecs/systems/playerControllerSystem');
+      bind(only(controller,'for (const entity of query) {\n        const { playerMoveTo','\n    },\n  };'), {
+        query:[hero],world,teleportBusy:()=>false,teleportGate:{isPending:()=>false},
+        moveTarget:{spawn:()=>assert.fail('stale move marker')},
+      }, 'true');
+      assert.deepEqual(pathfinding.to,spawn);
+      assert.deepEqual(pathfinding.from,spawn);
+      assert.equal(pathfinding.path,null);
+      assert.equal(pathfinding.sentThrough,undefined);
+      assert.equal(pathfinding.calculated,true);
+      assert.deepEqual(hero.transform.pos,{x:spawn.x,y:7,z:spawn.y});
+      assert.equal(playerMoveTo.handled,true);
+      assert.equal(playerMoveTo.silent,false);
+      assert.equal(playerMoveTo.sendToServer,false);
+      assert.deepEqual(hero.movement.velocity,{x:0,y:0});
+      for (const key of ['attackTarget','castApproach','talkTarget','pickupTarget']) assert.equal(world[key],null,key);
+    });
+  }
+}
+
 test('32-bit current and maximum stats outlive narrow packets, reset on character change', () => {
   const names = ['CurrentStatsExtended','CurrentHealthAndShield','CurrentManaAndAbility',
     'MaximumStatsExtended','MaximumHealthAndShield','MaximumManaAndAbility','PoisonDamage','CharacterStatIncreaseResponse'];
@@ -132,14 +210,11 @@ test('32-bit current and maximum stats outlive narrow packets, reset on characte
   const actions = bind(hooks, {
     ...constructors, EventBus:{ on:(n,f)=>{handlers[n]=f;}, emit:noop },
     StatType:{Vitality:2}, t:v=>v, experienceForLevel:()=>0,
-    Store:{ addNotification:noop,playerData:pd,world:{mapIndex:-1, playerEntity:{attributeSystem:attr, playerAnimation:{}}} },
+    Store:{ addNotification:noop,playerData:pd,world:{mapIndex:-1, playerEntity:{attributeSystem:attr, playerAnimation:{}, playerMoveTo:{point:{}}, pathfinding:{}}} },
     PlayerAction:{ PLAYER_STOP_MALE:0 }, Commands:{stopFollowing:noop},
     Social:resetters, Economy:resetters, Messenger:resetters, GmPanel:resetters,
     ...mobx, UIState:{ World:1 }, SessionResume:{remember:noop, finish:noop},
-    ...Object.fromEntries(['','Extended','075','095'].map(k=>{
-      const n = 'RespawnAfterDeath'+k;
-      return [n+'Packet',packet(n)];
-    })),
+    ...respawnPackets,
   },'{ applyCharacterInformation, handleRespawnAfterDeath, applyLevelUpdate }');
   const fire = (name, fields) => {
     const C = constructors[name+'Packet'];
