@@ -196,6 +196,12 @@ export const after = (seconds: number, step: Step): Step => (at, c) => {
   const p = at.clone();
   delay(seconds, () => step(p, c));
 };
+/** Effects with their own anchor share one callback. Keep the original timer order and reset behaviour. */
+export function repeatTicks(n: number, fn: () => void): void {
+  if (n <= 0) return;
+  fn();
+  for (let i = 1; i < n; i++) delay(i * TICK, fn);
+}
 /** `step` `n` times, `every` seconds apart (a per-frame spawn over a few frames). */
 export const repeat = (n: number, every: number, step: Step): Step => (at, c) => {
   for (let i = 0; i < n; i++) {
@@ -315,8 +321,8 @@ export const HELLFIRE_TOUCHDOWN = 15;
  * of only where he lands. Ten cards a tick is a particle system's price, not a
  * sprite layer's; four reads the same at a quarter of the spawns.
  */
-export const bodyFire = (tickCount: number, perTick: number): Step =>
-  repeat(tickCount, TICK, (_at, c) => {
+export const bodyFire = (tickCount: number, perTick: number): Step => (_at, c) =>
+  repeatTicks(tickCount, () => {
     const bones = c.caster.modelObject?.gltf?.skeleton?.bones.length ?? 0;
     if (bones <= 1) return;
 

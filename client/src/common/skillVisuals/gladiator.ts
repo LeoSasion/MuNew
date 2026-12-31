@@ -616,7 +616,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
   let lt = 20;
   let light = 1;
   let strip: TailStrip | null = null;
-  const rings: { strip: TailStrip; x: number; y: number; z: number; phase: number; lt: number }[] = [];
+  const rings: { strip: TailStrip; x: number; z: number; phase: number; lt: number }[] = [];
   const muzzle = enh ? new Vector3(feet.x + f.x * 0.4, sy, feet.z + f.z * 0.4) : null;
   const head = new Vector3();
   let flash = enh ? 8 : 0;
@@ -646,7 +646,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
         const hx = feet.x + f.x * cm(s);
         const hz = feet.z + f.z * cm(s);
         if (cm(s) < MG_CANNON_DRESSED) {
-          rings.push({ strip: fx.strip(MG_CANNON_RING), x: hx, y: sy, z: hz, phase: randInt(360), lt: 15 });
+          rings.push({ strip: fx.strip(MG_CANNON_RING), x: hx, z: hz, phase: randInt(360), lt: 15 });
           fx.sprite(TEX.flare, MG_CANNON_BLUE, hx, sy, hz, cm(64) * 1.6, cm(64) * 1.6, 0);
           fx.sprite(TEX.shiny2, MG_CANNON_BLUE, hx, sy, hz, cm(32) * 1.5, cm(64) * 1.5, fxNow() * 100 * DEG);
           if (muzzle) emitBurst(c.scene, MG_CANNON_SPARKS, head.set(hx, sy, hz), 3);
@@ -664,7 +664,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
         const a = r.phase + r.lt * 0.8;
         const rad = cm(Math.max(r.lt, 1) * 2);
         const side = -Math.cos(a) * rad;
-        r.strip.push(r.x + Math.cos(yaw) * side, r.y + Math.sin(a) * rad, r.z + Math.sin(yaw) * side, cm(15), yaw, 0);
+        r.strip.push(r.x - f.z * side, sy + Math.sin(a) * rad, r.z + f.x * side, cm(15), yaw, 0);
         if (--r.lt < 0) {
           fx.drop(r.strip);
           rings[i] = rings[rings.length - 1];

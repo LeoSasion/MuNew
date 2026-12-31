@@ -18,7 +18,7 @@ import { tierIndex } from '../lightingQuality';
 import { PlayerAction } from '../objects/enum';
 import { storeRef } from '../storeRef';
 import {
-  seq, after, ticks, scorch, burn, CAST_HEIGHT, ring, cm, repeat, TICK, perTick, randInt, rad, humTurn, deg,
+  seq, after, ticks, scorch, burn, CAST_HEIGHT, ring, cm, repeatTicks, TICK, perTick, randInt, rad, humTurn, deg,
   forwardOf, muForward, lightFollow, skillFlash, ENHANCED_TIER, IMPACT_HEIGHT, weaponsOf, particles, type SkillVisual,
   type Step, type SkillContext,
 } from './shared';
@@ -58,6 +58,8 @@ function bodyLight(at: Vector3, tint: RGB): RGB {
 
 /** Hand FX tints, the three `vLight` blocks of the PLAYER_SKILL_SLEEP hand code (ZzzCharacter.cpp:10591-10740). */
 interface CurseHand {
+  // The static hand style owns the recipes for both tiers. No caster is retained.
+  recipes?: { cra: ParticleRecipe; clud: ParticleRecipe; smoke: ParticleRecipe };
   shiny: RGB;
   pin: RGB;
   puff: RGB;
@@ -73,17 +75,12 @@ const CURSE_HAND_MAX = 3;
 /** CLUD64 sub3/5 dies once `Light[0]` falls under 0.05 at x 1/1.1 a tick (ZzzEffectParticle.cpp:5120-5150). */
 const cludTicks = (red: number): number => Math.max(1, Math.ceil(Math.log(red / 0.05) / Math.log(1.1)));
 
-const curseHandRecipes = new Map<string, { cra: ParticleRecipe; clud: ParticleRecipe; smoke: ParticleRecipe }>();
-
 /**
  * The per-tick hand particles: BITMAP_LIGHT+2 sub0/4 (cra_04, LT 16, Scale 1.48..1.79, held at full
  * light) and BITMAP_CLUD64 sub3/5 (clud64 or smoke01, Scale 0.6..0.69 growing 0.08 a tick, 20 cm under
  * the hand +-10, light x 1/1.1 a tick) (ZzzEffectParticle.cpp:816-823, :851-856, :975-1009, :5120-5150).
  */
-function curseHandRecipesFor(h: CurseHand): { cra: ParticleRecipe; clud: ParticleRecipe; smoke: ParticleRecipe } {
-  const key = `${h.puff.join(',')}|${h.dark}`;
-  let r = curseHandRecipes.get(key);
-  if (r) return r;
+function curseHandRecipesFor(h: CurseHand): NonNullable<CurseHand['recipes']> {
   const n = cludTicks(h.puff[0]);
   const blend = h.dark ? 'dark' : 'add';
   const size = (64 * 0.645) / 100;
@@ -101,7 +98,7 @@ function curseHandRecipesFor(h: CurseHand): { cra: ParticleRecipe; clud: Particl
     blend,
     capacity: 96,
   });
-  r = {
+  return {
     cra: {
       texture: TEX.cra04,
       colour: h.puff,
@@ -122,8 +119,6 @@ function curseHandRecipesFor(h: CurseHand): { cra: ParticleRecipe; clud: Particl
     clud: puff(TEX.clud),
     smoke: puff(TEX.smoke),
   };
-  curseHandRecipes.set(key, r);
-  return r;
 }
 
 const CURSE_HAND_SLEEP: CurseHand = { shiny: [0.5, 0.2, 0.8], pin: [0.7, 0, 0.8], puff: [0.6, 0.1, 0.8], dark: false };
@@ -145,7 +140,7 @@ const CURSE_HAND_BERSERKER: CurseHand = { shiny: BERSERKER, pin: BERSERKER, puff
  * local hero's current skill, so another Summoner's cast shows the wrong colours or none; here they
  * are the caster's own skill's.
  */
-const summonerHand = (h: CurseHand): Step => (_at, c) => {
+const summonerHand = (h: CurseHand, lit = false): Step => (_at, c) => {
   const caster = c.caster;
   const anim = caster.playerAnimation;
   if (!anim || entityGone(caster)) return;
@@ -155,18 +150,24 @@ const summonerHand = (h: CurseHand): Step => (_at, c) => {
   const hand: PointSource = out => bonePos(caster, CURSE_HAND_BONE, out, CAST_HEIGHT);
   const at = hand(new Vector3());
   const blend = h.dark ? 'subtract' : 'add';
-  const card = (texture: string, colour: RGB, scale: number, px: number, extra: Partial<SpriteOptions>): void => {
-    effects.spawn('sprite', c.scene, at, { texture, colour, size: (px * scale) / 100, seconds: CURSE_HAND_MAX, follow: hand, until: done, fadeTail: 0, blend, ...extra });
+  const base = { seconds: CURSE_HAND_MAX, follow: hand, until: done };
+  const shiny = { ...base, texture: TEX.shiny5, colour: h.shiny, blend } as const;
+  const pin = { ...base, texture: TEX.pinLights, colour: h.pin, blend, stretch: 8, randomRoll: true } as const;
+  effects.spawn('sprite', c.scene, at, { ...shiny, size: 0.64, fadeTail: 0, spin: 3.77 });
+  effects.spawn('sprite', c.scene, at, { ...shiny, size: (64 * 0.7) / 100, fadeTail: 0, spin: -3.77 });
+  effects.spawn('sprite', c.scene, at, { ...pin, size: (16 * 1.7) / 100, fadeTail: 0 });
+  effects.spawn('sprite', c.scene, at, { ...pin, size: (16 * 1.5) / 100, fadeTail: 0 });
+  const r = (h.recipes ??= curseHandRecipesFor(h));
+  effects.spawn('particles', c.scene, at, { ...base, recipe: r.cra, rate: 25 });
+  effects.spawn('particles', c.scene, at, { ...base, recipe: r.clud, rate: 12.5, height: -0.2 });
+  effects.spawn('particles', c.scene, at, { ...base, recipe: r.smoke, rate: 12.5, height: -0.2 });
+  if (!lit) return;
+  let light: LightSource | null = null;
+  const ride: PointSource = out => {
+    if (light && done()) light.stop();
+    return hand(out);
   };
-  // fRot = WorldTime * 0.0006 * 360 deg: 216 deg/s.
-  card(TEX.shiny5, h.shiny, 1, 64, { spin: 3.77 });
-  card(TEX.shiny5, h.shiny, 0.7, 64, { spin: -3.77 });
-  card(TEX.pinLights, h.pin, 1.7, 16, { stretch: 8, randomRoll: true });
-  card(TEX.pinLights, h.pin, 1.5, 16, { stretch: 8, randomRoll: true });
-  const r = curseHandRecipesFor(h);
-  effects.spawn('particles', c.scene, at, { recipe: r.cra, rate: 25, seconds: CURSE_HAND_MAX, follow: hand, until: done });
-  effects.spawn('particles', c.scene, at, { recipe: r.clud, rate: 12.5, seconds: CURSE_HAND_MAX, follow: hand, until: done, height: -0.2 });
-  effects.spawn('particles', c.scene, at, { recipe: r.smoke, rate: 12.5, seconds: CURSE_HAND_MAX, follow: hand, until: done, height: -0.2 });
+  light = skillFlash(c.scene, h.pin, 0.6, CURSE_HAND_MAX, at, ride, { attack: 0.1, release: 0.25, floorGain: 0.15, flicker: { min: 0.8, max: 1, steps: 3 } });
 };
 
 /** The Sleep / Blind colours: the circle's Light, the model tint, then the model's flare01, shiny05 and joint Light. */
@@ -309,68 +310,51 @@ const zinWideAlpha = (p: number): number => {
  * and BITMAP_PIN_LIGHT a pin_lights one every other tick for 40, anywhere within 2.5 tiles and 0.5-1.5
  * up (ZzzEffect.cpp:6790-6797, MoveHandlers.cpp:1519-1532). The sound plays now, not at the cast.
  */
-const zinCurse = (k: ZinCurse): Step => (_at, c) => {
-  if (entityGone(c.caster)) return;
-  const feet = entityPos(c.caster, 0, new Vector3());
-  playLandingSound(c.skill, feet);
-  ring({ texture: TEX.magicZin, colour: scaleRGB(k.wide, 1 / 2.5), seconds: ticks(40), scale: 7, alphaAt: zinWideAlpha })(feet, c);
-  ring({ texture: TEX.magicZin, colour: scaleRGB(k.core, 2), seconds: ticks(50), scale: 2, alphaAt: p => Math.min(1, (1 - p) * 2.5) })(feet, c);
-  for (const s of [1, 0.2, 0.1]) {
-    ring({ texture: TEX.magicZin, colour: k.core, seconds: ticks(30), scale: s, grow: (s + 0.1 * 30) / s, cap: 3.5, alphaAt: p => Math.min(1, (1 - p) * 1.5) })(feet, c);
-  }
-  const lit = bodyLight(feet, k.core);
-  [MODEL.suhwanzin2, MODEL.suhwanzin22, MODEL.suhwanzin222].forEach((m, i) => {
-    effects.spawn('model', c.scene, feet, { model: m, seconds: ticks(37), scale: 0.6, colour: lit, alpha: 0.5, fadeIn: 10 / 37, fadeTail: 17 / 37, spin: (i % 2 ? -1 : 1) * degPerTick(3) });
-  });
-  const origin = feet.clone();
-  const drop = (): Vector3 => new Vector3(origin.x + (Math.random() - 0.5) * 5, origin.y + 1.5 - Math.random(), origin.z + (Math.random() - 0.5) * 5);
-  // SHINY+6 particle: LT 30, Scale 0.5 + 0/0.1/0.2 shrinking 0.02 a tick, falling 1.3 cm and turning 5 deg a tick, drawn as shiny05 and again as flare01.
-  repeat(24, TICK, (_p, cc) => {
-    const p = drop();
-    const scale = 0.5 + randInt(3) * 0.1;
-    for (const texture of [TEX.shiny5, TEX.flare]) {
-      effects.spawn('sprite', cc.scene, p, { texture, colour: k.rain, size: (64 * scale) / 100, scaleRate: -perTick(64 * 0.02), rise: -perTick(1.3), spin: degPerTick(5), seconds: ticks(30), fadeTail: 0 });
-    }
-  })(feet, c);
-  // PIN_LIGHT particle: LT 30, Scale 1.0 + 0..0.4 shrinking 0.02 a tick, falling 10 cm a tick.
-  repeat(40, TICK, (_p, cc) => {
-    if (Math.random() < 0.5) return;
-    const scale = 1 + randInt(5) * 0.1;
-    effects.spawn('sprite', cc.scene, drop(), { texture: TEX.pinLights, colour: k.rain, size: (16 * scale) / 100, stretch: 8, scaleRate: -perTick(16 * 0.02), rise: -perTick(10), seconds: ticks(30), fadeTail: 0 });
-  })(feet, c);
-};
+function zinCurse(k: ZinCurse): Step {
+  // These five ring recipes and eleven rain variants are immutable. Each
+  // cast keeps its own origin and rolls each drop at the original timer.
+  const circles = seq(
+    ring({ texture: TEX.magicZin, colour: scaleRGB(k.wide, 1 / 2.5), seconds: ticks(40), scale: 7, alphaAt: zinWideAlpha }),
+    ring({ texture: TEX.magicZin, colour: scaleRGB(k.core, 2), seconds: ticks(50), scale: 2, alphaAt: p => Math.min(1, (1 - p) * 2.5) }),
+    ...[1, 0.2, 0.1].map(s => ring({ texture: TEX.magicZin, colour: k.core, seconds: ticks(30), scale: s, grow: (s + 0.1 * 30) / s, cap: 3.5, alphaAt: p => Math.min(1, (1 - p) * 1.5) }))
+  );
+  const shiny = [0, 1, 2].map(i => [TEX.shiny5, TEX.flare].map(texture => ({
+    texture, colour: k.rain, size: (64 * (0.5 + i * 0.1)) / 100, scaleRate: -perTick(64 * 0.02), rise: -perTick(1.3), spin: degPerTick(5), seconds: ticks(30), fadeTail: 0,
+  })));
+  const pins = [0, 1, 2, 3, 4].map(i => ({
+    texture: TEX.pinLights, colour: k.rain, size: (16 * (1 + i * 0.1)) / 100, stretch: 8, scaleRate: -perTick(16 * 0.02), rise: -perTick(10), seconds: ticks(30), fadeTail: 0,
+  }));
+  return (_at, c) => {
+    if (entityGone(c.caster)) return;
+    const feet = entityPos(c.caster, 0, new Vector3());
+    playLandingSound(c.skill, feet);
+    circles(feet, c);
+    const lit = bodyLight(feet, k.core);
+    [MODEL.suhwanzin2, MODEL.suhwanzin22, MODEL.suhwanzin222].forEach((m, i) => {
+      effects.spawn('model', c.scene, feet, { model: m, seconds: ticks(37), scale: 0.6, colour: lit, alpha: 0.5, fadeIn: 10 / 37, fadeTail: 17 / 37, spin: (i % 2 ? -1 : 1) * degPerTick(3) });
+    });
+    const { x, y, z } = feet;
+    const drop = () => new Vector3(x + (Math.random() - 0.5) * 5, y + 1.5 - Math.random(), z + (Math.random() - 0.5) * 5);
+    repeatTicks(24, () => {
+      const p = drop();
+      for (const opts of shiny[randInt(3)]) effects.spawn('sprite', c.scene, p, opts);
+    });
+    repeatTicks(40, () => {
+      if (Math.random() < 0.5) return;
+      const pin = pins[randInt(5)];
+      effects.spawn('sprite', c.scene, drop(), pin);
+    });
+  };
+}
 
 // Enhanced and Ultra: the same curses with a light that follows their art, ground contact and a
 // little secondary motion. Classic draws none of this.
 
-/** The hand light: the pins' tint, as long as the hand FX run (Blind's hand is dark and has none). */
-const curseHandLight = (h: CurseHand): Step => (_at, c) => {
-  const caster = c.caster;
-  const anim = caster.playerAnimation;
-  if (!anim || entityGone(caster)) return;
-  const inClip = (): boolean => anim.action >= PlayerAction.PLAYER_SKILL_SLEEP && anim.action <= PlayerAction.PLAYER_SKILL_SLEEP_FENRIR;
-  if (!inClip()) return;
-  const hand: PointSource = out => bonePos(caster, CURSE_HAND_BONE, out, CAST_HEIGHT);
-  let light: LightSource | null = null;
-  const ride: PointSource = out => {
-    if (light && (entityGone(caster) || !inClip())) light.stop();
-    return hand(out);
-  };
-  light = skillFlash(c.scene, h.pin, 0.6, CURSE_HAND_MAX, hand(new Vector3()), ride, { attack: 0.1, release: 0.25, floorGain: 0.15, flicker: { min: 0.8, max: 1, steps: 3 } });
-};
-
-const curseDust = new Map<string, ParticleRecipe>();
-
 /** Slow motes settling round a cursed body: Sleep's violet dust, Blind's dark smoke. */
 function curseDustFor(colour: RGB, dark: boolean): ParticleRecipe {
-  const key = `${colour.join(',')}|${dark}`;
-  let r = curseDust.get(key);
-  if (r) return r;
-  r = dark
+  return dark
     ? { texture: TEX.smoke, colour, size: 0.9, sizeJitter: 0.3, life: 0.9, lifeJitter: 0.3, box: [0.7, 0.5, 0.7], dir1: [-0.3, 0.2, -0.3], dir2: [0.3, 0.6, 0.3], power: 0.3, spin: 1.2, endScale: 1.8, fade: [[0, 0], [0.3, 1], [1, 0]], blend: 'dark', capacity: 64 }
     : { texture: TEX.flare, colour, size: 0.3, sizeJitter: 0.4, life: 1.2, lifeJitter: 0.4, box: [0.9, 0.4, 0.9], dir1: [-0.2, -1, -0.2], dir2: [0.2, -0.3, 0.2], power: 0.35, gravity: -0.15, endScale: 0.3, fade: [[0, 0], [0.2, 1], [0.7, 0.7], [1, 0]], capacity: 96 };
-  curseDust.set(key, r);
-  return r;
 }
 
 /**
@@ -378,35 +362,32 @@ function curseDustFor(colour: RGB, dark: boolean): ParticleRecipe {
  * ground under the vortex, a ring pulse where it lands, motes settling on the body (embers rising round
  * it where `k.grace` says), and the light it throws (Blind is subtractive art and stays unlit).
  */
-const aliceGrace = (k: AliceCurse): Step => (_at, c) => {
-  const target = aliceBody(k, c);
-  if (!target) return;
-  const feet = entityPos(c.caster, 0, new Vector3());
-  const ground = holding(target, 0.05);
-  const centre = holding(target, 1);
-  const gone = (): boolean => entityGone(target);
-  const blend = k.dark ? 'subtract' : 'add';
-  const at = ground(new Vector3());
-  effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: scaleRGB(k.flare, 0.22), size: 2.4, seconds: ticks(30), fadeIn: 0.3, fadeTail: 0.5, flat: true, follow: ground, until: gone, blend });
-  effects.spawn('sprite', c.scene, at, { texture: TEX.ring, colour: scaleRGB(k.circle, 0.8), size: 0.8, grow: 3.2, growFrom: 1, seconds: ticks(12), fadeTail: 0.7, flat: true, follow: ground, blend });
-  if (k.grace) effects.spawn('particles', c.scene, at, { recipe: risingEmbersFor(k.grace.ember, 0.9), rate: 25, seconds: ticks(20), follow: ground, until: gone, height: 0.1 });
-  else effects.spawn('particles', c.scene, at, { recipe: curseDustFor(k.dark ? [0.6, 0.6, 0.6] : k.flare, k.dark), rate: 26, seconds: ticks(26), follow: centre, until: gone, height: 0.4 });
-  if (k.dark) return;
-  // The caster's Magic_Ground2 (3 tiles, 20 ticks), unless the rings stand on the caster too, and the vortex's flare pair (3.2 tiles, about 30 ticks).
-  if (target !== c.caster) skillFlash(c.scene, k.flare, 1.5, ticks(20), feet, undefined, { attack: ticks(4), release: ticks(8), heightOffset: 0.4, floorGain: 0.35 });
-  skillFlash(c.scene, k.grace?.light ?? k.flare, 1.6, ticks(30), centre(new Vector3()), centre, { attack: ticks(6), release: ticks(12), floorGain: 0.4 });
-};
-
-const risingEmbers = new Map<string, ParticleRecipe>();
+function aliceGrace(k: AliceCurse): Step {
+  let recipe: ParticleRecipe | undefined;
+  return (_at, c) => {
+    const target = aliceBody(k, c);
+    if (!target) return;
+    const feet = entityPos(c.caster, 0, new Vector3());
+    const ground = holding(target, 0.05);
+    const centre = holding(target, 1);
+    const gone = (): boolean => entityGone(target);
+    const blend = k.dark ? 'subtract' : 'add';
+    const at = ground(new Vector3());
+    effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: scaleRGB(k.flare, 0.22), size: 2.4, seconds: ticks(30), fadeIn: 0.3, fadeTail: 0.5, flat: true, follow: ground, until: gone, blend });
+    effects.spawn('sprite', c.scene, at, { texture: TEX.ring, colour: scaleRGB(k.circle, 0.8), size: 0.8, grow: 3.2, growFrom: 1, seconds: ticks(12), fadeTail: 0.7, flat: true, follow: ground, blend });
+    recipe ??= k.grace ? risingEmbersFor(k.grace.ember, 0.9) : curseDustFor(k.dark ? [0.6, 0.6, 0.6] : k.flare, k.dark);
+    if (k.grace) effects.spawn('particles', c.scene, at, { recipe, rate: 25, seconds: ticks(20), follow: ground, until: gone, height: 0.1 });
+    else effects.spawn('particles', c.scene, at, { recipe, rate: 26, seconds: ticks(26), follow: centre, until: gone, height: 0.4 });
+    if (k.dark) return;
+    // The caster's Magic_Ground2 (3 tiles, 20 ticks), unless the rings stand on the caster too, and the vortex's flare pair (3.2 tiles, about 30 ticks).
+    if (target !== c.caster) skillFlash(c.scene, k.flare, 1.5, ticks(20), feet, undefined, { attack: ticks(4), release: ticks(8), heightOffset: 0.4, floorGain: 0.35 });
+    skillFlash(c.scene, k.grace?.light ?? k.flare, 1.6, ticks(30), centre(new Vector3()), centre, { attack: ticks(6), release: ticks(12), floorGain: 0.4 });
+  };
+}
 
 /** Sparks lifting off the ground within `spread` tiles: off the ZIN circle in the rain's colour, round a buffed body. */
 function risingEmbersFor(colour: RGB, spread: number): ParticleRecipe {
-  const key = `${colour.join(',')}|${spread}`;
-  let r = risingEmbers.get(key);
-  if (r) return r;
-  r = { texture: TEX.flare, colour: scaleRGB(colour, 1 / Math.max(colour[0], colour[1], colour[2])), size: 0.24, sizeJitter: 0.4, life: 1.0, lifeJitter: 0.4, box: [spread, 0.05, spread], dir1: [-0.15, 1, -0.15], dir2: [0.15, 1, 0.15], power: 1.1, powerJitter: 0.5, gravity: -0.4, endScale: 0.4, fade: [[0, 0], [0.15, 1], [0.6, 0.8], [1, 0]], capacity: 96 };
-  risingEmbers.set(key, r);
-  return r;
+  return { texture: TEX.flare, colour: scaleRGB(colour, 1 / Math.max(colour[0], colour[1], colour[2])), size: 0.24, sizeJitter: 0.4, life: 1.0, lifeJitter: 0.4, box: [spread, 0.05, spread], dir1: [-0.15, 1, -0.15], dir2: [0.15, 1, 0.15], power: 1.1, powerJitter: 0.5, gravity: -0.4, endScale: 0.4, fade: [[0, 0], [0.15, 1], [0.6, 0.8], [1, 0]], capacity: 96 };
 }
 
 /**
@@ -414,13 +395,17 @@ function risingEmbersFor(colour: RGB, spread: number): ParticleRecipe {
  * sparks lifting off it while the circles are bright, and the light the circles throw, climbing with
  * the sub1 Alpha ramp (12 ticks) and falling with it.
  */
-const zinGrace = (k: ZinCurse): Step => (_at, c) => {
-  if (entityGone(c.caster)) return;
-  const feet = entityPos(c.caster, 0.05, new Vector3());
-  effects.spawn('sprite', c.scene, feet, { texture: TEX.flare, colour: scaleRGB(k.core, 0.12), size: 2.4, seconds: ticks(40), fadeIn: 0.3, fadeTail: 0.5, flat: true });
-  effects.spawn('particles', c.scene, feet, { recipe: risingEmbersFor(k.rain, 1.3), rate: 32, seconds: ticks(32), height: 0.1 });
-  skillFlash(c.scene, k.core, 2.5, ticks(44), feet, undefined, { attack: ticks(12), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
-};
+function zinGrace(k: ZinCurse): Step {
+  let recipe: ParticleRecipe | undefined;
+  return (_at, c) => {
+    if (entityGone(c.caster)) return;
+    const feet = entityPos(c.caster, 0.05, new Vector3());
+    effects.spawn('sprite', c.scene, feet, { texture: TEX.flare, colour: scaleRGB(k.core, 0.12), size: 2.4, seconds: ticks(40), fadeIn: 0.3, fadeTail: 0.5, flat: true });
+    recipe ??= risingEmbersFor(k.rain, 1.3);
+    effects.spawn('particles', c.scene, feet, { recipe, rate: 32, seconds: ticks(32), height: 0.1 });
+    skillFlash(c.scene, k.core, 2.5, ticks(44), feet, undefined, { attack: ticks(12), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
+  };
+}
 
 // ---- sum1 steps ------------------------------------------------------------------
 
@@ -1456,12 +1441,16 @@ function levelLight(scene: Scene, colour: RGB, extent: number, seconds: number, 
 }
 
 /** The casting circle's light (the empact rings are 2.9 tiles across) and motes lifting off it. */
-const summonCastGrace = (k: SummonCast): Step => (_at, c) => {
-  if (entityGone(c.caster)) return;
-  const feet = entityPos(c.caster, 0.05, new Vector3());
-  effects.spawn('particles', c.scene, feet, { recipe: risingEmbersFor(k.outer, 1.3), rate: 24, seconds: ticks(30), height: 0.1 });
-  skillFlash(c.scene, k.outer, 1.5, ticks(40), feet, undefined, { attack: ticks(8), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
-};
+function summonCastGrace(k: SummonCast): Step {
+  let recipe: ParticleRecipe | undefined;
+  return (_at, c) => {
+    if (entityGone(c.caster)) return;
+    const feet = entityPos(c.caster, 0.05, new Vector3());
+    recipe ??= risingEmbersFor(k.outer, 1.3);
+    effects.spawn('particles', c.scene, feet, { recipe, rate: 24, seconds: ticks(30), height: 0.1 });
+    skillFlash(c.scene, k.outer, 1.5, ticks(40), feet, undefined, { attack: ticks(8), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
+  };
+}
 
 const SAHAMUTT_TINT: RGB = [1, 0.45, 0.15];
 /** The bone fire with its grey pulled to orange at a little less luminance: the grey washed to pale peach under the tone curve. */
@@ -1615,11 +1604,12 @@ function neilKnivesGrace(c: SkillContext, point: Vector3): void {
   particles({ recipe: NEIL_SPARKS, count: 18 })(new Vector3(point.x, point.y + 0.4, point.z), c);
 }
 
+let neilEmbers: ParticleRecipe | undefined;
 /** The ground rings (tick 29, 50 ticks): their light, a red glow under them and embers rising off them. */
 function neilGroundGrace(c: SkillContext, point: Vector3, tier: number): void {
   const at = new Vector3(point.x, point.y + 0.05, point.z);
   effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: [0.22, 0.03, 0.05], size: 2.6 + 0.4 * tier, seconds: ticks(50), fadeIn: 0.1, fadeTail: 0.4, flat: true });
-  effects.spawn('particles', c.scene, at, { recipe: risingEmbersFor([1, 0.15, 0.2], 1.3), rate: 26, seconds: ticks(36), height: 0.1 });
+  effects.spawn('particles', c.scene, at, { recipe: (neilEmbers ??= risingEmbersFor([1, 0.15, 0.2], 1.3)), rate: 26, seconds: ticks(36), height: 0.1 });
   skillFlash(c.scene, NEIL_GROUND_TINT, 1.5 + 0.3 * tier, ticks(50), at, undefined, { attack: ticks(4), release: ticks(20), heightOffset: 0.6, floorGain: 0.5 });
 }
 
@@ -1791,13 +1781,13 @@ const pollutionOf = (graded: boolean): Step => (at, c) => {
   const point = at.clone();
   const odds = LAGUL_ODDS[tier];
   if (graded) pollutionGrace(c, point);
-  repeat(160, TICK, (_p, cc) => {
+  repeatTicks(160, () => {
     if (randInt(odds) !== 0) return;
-    pollutionSmoke(cc, new Vector3(point.x + cm(randInt(500) - 250), point.y, point.z + cm(randInt(500) - 250)), 3.5);
+    pollutionSmoke(c, new Vector3(point.x + cm(randInt(500) - 250), point.y, point.z + cm(randInt(500) - 250)), 3.5);
     const spot = new Vector3(point.x + cm(randInt(400) - 200), point.y, point.z + cm(randInt(400) - 200));
-    ring({ texture: TEX.cloud, colour: [0.6, 0.1, 1], scale: 2, grow: (2 + 0.03 * 60) / 2, seconds: ticks(60), spinFrom: randInt(360), alphaAt: p => 1.05 ** (-60 * p) * (0.8 + randInt(4) * 0.1) })(spot, cc);
-    pollutionDrop(cc, spot, [0.6, 0.1, 1]);
-  })(point, c);
+    ring({ texture: TEX.cloud, colour: [0.6, 0.1, 1], scale: 2, grow: (2 + 0.03 * 60) / 2, seconds: ticks(60), spinFrom: randInt(360), alphaAt: p => 1.05 ** (-60 * p) * (0.8 + randInt(4) * 0.1) })(spot, c);
+    pollutionDrop(c, spot, [0.6, 0.1, 1]);
+  });
 
   const seek = fixedPoint(new Vector3(point.x, point.y + cm(80), point.z));
   const lagulLight = bodyLight(point, [0, 0, 0.1]);
@@ -1859,6 +1849,20 @@ const pollutionOf = (graded: boolean): Step => (at, c) => {
   }
 };
 
+function curse(hand: CurseHand, base: Step, graded: Step): SkillVisual {
+  const impact = onCurseLanding(graded);
+  return {
+    cast: summonerHand(hand),
+    impact: onCurseLanding(base),
+    enhanced: hand.dark ? { impact } : { cast: summonerHand(hand, true), impact },
+  };
+}
+
+function zinSkill(hand: CurseHand, k: ZinCurse): SkillVisual {
+  const rings = zinCurse(k);
+  return curse(hand, rings, seq(rings, zinGrace(k)));
+}
+
 export const summonerSkills: Partial<Record<number, SkillVisual>> = {
   // 214 Drain Life: MODEL_ALICE_DRAIN_LIFE at AttackTime 15 - red glows, ghost streaks from behind the caster, a
   // siphon off every other target bone homing back (drainLife).
@@ -1870,47 +1874,20 @@ export const summonerSkills: Partial<Record<number, SkillVisual>> = {
   216: { cast: orbArm, impact: lightningOrb, enhanced: { cast: orbArmLit, impact: lightningOrbStep(true) } },
   // 217 Thorns (Damage Reflection): the SLEEP-clip hand in (0.8,0.5,0.2), then 14 ticks after the reply the
   // circle at the caster and the ALICE_BUFFSKILL rings on the target, or on the caster without one (aliceCurse).
-  217: {
-    cast: summonerHand(CURSE_HAND_THORNS),
-    impact: onCurseLanding(aliceCurse(ALICE_THORNS)),
-    enhanced: { cast: seq(summonerHand(CURSE_HAND_THORNS), curseHandLight(CURSE_HAND_THORNS)), impact: onCurseLanding(seq(aliceCurse(ALICE_THORNS, true), aliceGrace(ALICE_THORNS))) },
-  },
+  217: curse(CURSE_HAND_THORNS, aliceCurse(ALICE_THORNS), seq(aliceCurse(ALICE_THORNS, true), aliceGrace(ALICE_THORNS))),
   // 219 Sleep (454 Str): the violet hand FX while the clip plays; 14 ticks after the reply the violet
   // circle at the caster and the ALICE rings, flares and homing streaks on the target (aliceCurse).
-  219: {
-    cast: summonerHand(CURSE_HAND_SLEEP),
-    impact: onCurseLanding(aliceCurse(ALICE_SLEEP)),
-    enhanced: { cast: seq(summonerHand(CURSE_HAND_SLEEP), curseHandLight(CURSE_HAND_SLEEP)), impact: onCurseLanding(seq(aliceCurse(ALICE_SLEEP), aliceGrace(ALICE_SLEEP))) },
-  },
+  219: curse(CURSE_HAND_SLEEP, aliceCurse(ALICE_SLEEP), seq(aliceCurse(ALICE_SLEEP), aliceGrace(ALICE_SLEEP))),
   // 220 Blind (OpenMU's 461 / 463): Sleep's construction drawn entirely subtractive - black smoke at the
   // hand, a black disc spreading under the caster, a black imploding vortex on the target.
-  220: {
-    cast: summonerHand(CURSE_HAND_BLIND),
-    impact: onCurseLanding(aliceCurse(ALICE_BLIND)),
-    enhanced: { impact: onCurseLanding(seq(aliceCurse(ALICE_BLIND), aliceGrace(ALICE_BLIND))) },
-  },
+  220: curse(CURSE_HAND_BLIND, aliceCurse(ALICE_BLIND), seq(aliceCurse(ALICE_BLIND), aliceGrace(ALICE_BLIND))),
   // 218 Berserker (469 / 470 / 472): the hand in (1,0.1,0.2), then 14 ticks after the reply the circle and the
   // rings on the caster in a violet glow, and the wav again (aliceCurse).
-  218: {
-    cast: summonerHand(CURSE_HAND_BERSERKER),
-    impact: onCurseLanding(seq(aliceCurse(ALICE_BERSERKER), berserkerWav)),
-    enhanced: {
-      cast: seq(summonerHand(CURSE_HAND_BERSERKER), curseHandLight(CURSE_HAND_BERSERKER)),
-      impact: onCurseLanding(seq(aliceCurse(ALICE_BERSERKER, true), aliceGrace(ALICE_BERSERKER), berserkerWav)),
-    },
-  },
+  218: curse(CURSE_HAND_BERSERKER, seq(aliceCurse(ALICE_BERSERKER), berserkerWav), seq(aliceCurse(ALICE_BERSERKER, true), aliceGrace(ALICE_BERSERKER), berserkerWav)),
   // 221 Weakness (459 Str) / 222 Enervation (Innovation, 460 Str): the hand FX, then 14 ticks later at the
   // caster's feet the ZIN circles and ripples, the three Suhwanzin circles and the glitter rain, and the sound.
-  221: {
-    cast: summonerHand(CURSE_HAND_WEAKNESS),
-    impact: onCurseLanding(zinCurse(ZIN_WEAKNESS)),
-    enhanced: { cast: seq(summonerHand(CURSE_HAND_WEAKNESS), curseHandLight(CURSE_HAND_WEAKNESS)), impact: onCurseLanding(seq(zinCurse(ZIN_WEAKNESS), zinGrace(ZIN_WEAKNESS))) },
-  },
-  222: {
-    cast: summonerHand(CURSE_HAND_ENERVATION),
-    impact: onCurseLanding(zinCurse(ZIN_ENERVATION)),
-    enhanced: { cast: seq(summonerHand(CURSE_HAND_ENERVATION), curseHandLight(CURSE_HAND_ENERVATION)), impact: onCurseLanding(seq(zinCurse(ZIN_ENERVATION), zinGrace(ZIN_ENERVATION))) },
-  },
+  221: zinSkill(CURSE_HAND_WEAKNESS, ZIN_WEAKNESS),
+  222: zinSkill(CURSE_HAND_ENERVATION, ZIN_ENERVATION),
   // 223 Explosion: the casting circle at the caster, then the Sahamutt runs from beside the caster to the
   // point, burning, and blasts it for 32 ticks (summonCast, sahamutt). The graded tiers also scorch the ground.
   223: {

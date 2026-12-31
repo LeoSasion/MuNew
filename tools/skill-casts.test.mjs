@@ -13,16 +13,19 @@ class Vector3 {
 }
 
 const effects = {}, lighting = {};
-let now, reads;
+let now, reads, interpolations, bones;
 const pending = [];
 const matrix = { multiply: () => matrix };
 const fixture = {
   Matrix: { RotationX: () => matrix, RotationY: () => matrix, RotationZ: () => matrix },
   Quaternion: { FromRotationMatrix: () => ({ toEulerAngles: Vector3.Zero }) },
   delay: (seconds, fn) => pending.push({ seconds, fn }),
-  playCombat() {},
+  playCombat() {}, playSfx() {}, stopCombat() {}, playLandingSound() {},
+  novaStageOf: e => e, storeRef: () => ({}),
+  bonePos: (caster, bone, out) => { bones++; return out.set(caster.x, bone, caster.z); },
+  lerp: (a, b, t) => { interpolations++; return a + (b - a) * t; },
   entityGone: caster => !!caster.gone,
-  Vector3, effects, lighting, PlayerAction: { PLAYER_ATTACK_STRIKE: 1 }, TEX: { spark3: 'spark3' }, MODEL: {}, RGBS: { white: [1, 1, 1] },
+  Vector3, effects, lighting, PlayerAction: { PLAYER_ATTACK_STRIKE: 1, PLAYER_SKILL_SLEEP: 3, PLAYER_SKILL_SLEEP_FENRIR: 5 }, TEX: { spark3: 'spark3' }, MODEL: {}, RGBS: { white: [1, 1, 1] },
   fxNow: () => { reads++; return now; },
   entityYaw: caster => caster.yaw,
   entityPos: (caster, height, out) => out.set(caster.x, height, caster.z),
@@ -44,7 +47,9 @@ async function load(name, extra = '') {
     delete globalThis.castFixture;
   }
 }
-await load('shared');
+const { repeatTicks, repeat } = await load('shared');
+const { summonerSkills } = await load('summoner');
+const { iceStormGraded, novaBurst } = await load('wizard', 'export { iceStormGraded, novaBurst };');
 const { darkLordSkills } = await load('darkLord');
 const { spearCone, spearFlares } = await load('knight', 'export { spearCone, spearFlares };');
 const { hydra } = await load('misc', 'export { hydra };');
@@ -143,4 +148,119 @@ test('Force Wave captures the packet skill, waits for the strike and keeps its g
   now = 0.16;
   assert.equal(followers[1](new Vector3()).z, -1.2);
   pending.length = 0;
+});
+
+test('anchored timers share a callback, while positional repeats keep their own snapshots', () => {
+  const times = [], action = () => times.push(now);
+  pending.length = now = 0;
+  repeatTicks(0, action);
+  repeatTicks(4, action);
+  assert.deepEqual(times, [0]);
+  assert.deepEqual(pending.map(p => p.seconds), [.04, .08, .12]);
+  for (const event of pending.splice(0)) {
+    assert.equal(event.fn, action);
+    now = event.seconds;
+    event.fn();
+  }
+  assert.deepEqual(times, [0, .04, .08, .12]);
+  const at = new Vector3(4), snapshots = [];
+  repeat(3, .04, point => { snapshots.push(point.x); point.x++; })(at, {});
+  at.x = 7;
+  for (const event of pending.splice(0)) event.fn();
+  assert.deepEqual(snapshots, [4, 4, 4]);
+});
+
+test('ice shards interpolate once per sample for all eight consumers without sharing mutable output', t => {
+  t.mock.method(Math, 'random', () => .5);
+  const sources = [];
+  effects.spawn = (_, scene, at, opts) => { if (opts.follow) sources.push(opts.follow); };
+  lighting.skillSpot = () => {};
+  pending.length = now = 0;
+  iceStormGraded(new Vector3(), { caster: { yaw: 0 }, scene: {} });
+  assert.equal(sources.length, 80);
+  now = .02;
+  interpolations = 0;
+  for (let i = 0; i < sources.length; i += 8) {
+    const expected = sources[i](new Vector3());
+    const origin = 6 + (i / 8) * .25;
+    assert.equal(expected.y, (origin + Math.fround(origin - .45)) / 2);
+    for (const follow of sources.slice(i + 1, i + 8)) {
+      const out = new Vector3();
+      assert.equal(follow(out), out);
+      assert.deepEqual(out, expected);
+      out.x += 100;
+    }
+  }
+  assert.equal(interpolations, 30);
+  now = .04;
+  assert.equal(sources[0](new Vector3()).y, Math.fround(5.55));
+  assert.equal(interpolations, 33);
+  pending.length = 0;
+});
+
+test('full Nova keeps all four waves and the slower ring with shared light and size curves', t => {
+  t.mock.method(Math, 'random', () => .5);
+  const heads = [];
+  effects.spawn = (type, scene, at, opts) => { if (type === 'sprite') heads.push(opts); };
+  pending.length = now = 0;
+  novaBurst(new Vector3(), { caster: { x: 1, z: 2, netId: 12, transform: {} } });
+  const start = pending.shift();
+  assert.equal(start.seconds, 14 * .04);
+  now = start.seconds;
+  start.fn();
+  assert.deepEqual(pending.map(p => p.seconds), [.16, .32, .48]);
+  for (const event of pending.splice(0)) { now = start.seconds + event.seconds; event.fn(); }
+  assert.equal(heads.length, 180);
+  assert.equal(new Set(heads.map(o => o.sizeAt)).size, 1);
+  assert.equal(new Set(heads.map(o => o.intensity)).size, 1);
+  assert.equal(heads[0].sizeAt(.5), 6);
+  assert.equal(heads[0].intensity(.5), 1);
+  now += .2;
+  assert.ok(heads[108].follow(new Vector3()).z < heads[109].follow(new Vector3()).z);
+});
+
+test('summoner hand cards share a moving anchor and release the light when the clip exits', () => {
+  const caster = { x: 1, z: 2, playerAnimation: { action: 3 } };
+  const cards = [], lights = [];
+  let stops = 0;
+  effects.spawn = (type, scene, at, opts) => cards.push(opts);
+  lighting.flash = (scene, recipe, opts) => { lights.push(opts); return { stop() { stops++; } }; };
+  bones = 0;
+  summonerSkills[221].enhanced.cast(new Vector3(), { caster });
+  assert.equal(cards.length, 7);
+  assert.equal(bones, 1);
+  assert.deepEqual(lights[0].position, { x: 1, y: 37, z: 2 });
+  caster.x = 6;
+  const point = {};
+  lights[0].follow(point);
+  assert.equal(point.x, 6);
+  assert.equal(stops, 0);
+  caster.playerAnimation.action = 6;
+  assert.ok(cards.every(c => c.until()));
+  lights[0].follow(point);
+  assert.equal(stops, 1);
+  caster.playerAnimation.action = 5;
+  summonerSkills[220].cast(new Vector3(), { caster });
+  assert.equal(lights.length, 1);
+  assert.ok(cards.slice(7, 11).every(c => c.blend === 'subtract'));
+});
+
+test('Weakness rain reuses its scales without mixing origins between simultaneous casts', t => {
+  t.mock.method(Math, 'random', () => .6);
+  const drops = [];
+  effects.spawn = (type, scene, point, opts) => { if (type === 'sprite') drops.push([point.x, opts]); };
+  pending.length = 0;
+  for (const x of [2, 17]) {
+    const caster = { x, z: 1 };
+    summonerSkills[221].impact(new Vector3(), { caster });
+    const landing = pending.pop();
+    assert.equal(landing.seconds, 14 * .04);
+    landing.fn();
+    caster.x = 99;
+  }
+  assert.equal(pending.length, 2 * (23 + 39));
+  assert.equal(new Set(pending.map(p => p.fn)).size, 4);
+  for (const event of pending.splice(0)) event.fn();
+  assert.equal(new Set(drops.map(p => p[1])).size, 3);
+  for (const x of [2.5, 17.5]) assert.equal(drops.filter(p => p[0] === x).length, 24 * 2 + 40);
 });
