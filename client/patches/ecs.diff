@@ -957,17 +957,37 @@ index 1597fc38..0eb075b2 100644
        }
      },
 diff --git a/src/ecs/systems/itemGlowSystem.ts b/src/ecs/systems/itemGlowSystem.ts
-index 738aeb5d..cc4e4bf7 100644
+index 738aeb5d..8103fea9 100644
 --- a/src/ecs/systems/itemGlowSystem.ts
 +++ b/src/ecs/systems/itemGlowSystem.ts
-@@ -25,5 +25,5 @@ import { bonePos, entityGone, entityPos, entityYaw, followEntity, tmpA } from '.
+@@ -10,4 +10,5 @@ import {
+   itemEffectSignature,
+ } from '../../common/itemEffectMode';
++import { gearSparkleRange, showGearSparkle } from '../../common/gearSparkles';
+ import type { PlayerObject } from '../../common/playerObject';
+ import { shownGear, type Gear } from '../../common/chaosCastleUnit';
+@@ -25,5 +26,5 @@ import { bonePos, entityGone, entityPos, entityYaw, followEntity, tmpA } from '.
  import type { Vector3 } from '../../libs/babylon/exports';
  import { requestGlowProbe } from '../../scenes/sceneLook';
 -import { EventBus } from '../../libs/eventBus';
 +import { onWorldEvent } from '../worldEvents';
  import { itemSelfLight, lightItem, type ItemLampKind } from '../../lighting/items';
  import type { LightSource } from '../../lighting/lightSource';
-@@ -272,5 +272,5 @@ export const ItemGlowSystem: ISystemFactory = world => {
+@@ -168,4 +169,5 @@ function stampPlayer(player: PlayerObject, app: Gear): void {
+
+ export const ItemGlowSystem: ISystemFactory = world => {
++  const glintRange = gearSparkleRange();
+   const players = world.with('charAppearance', 'modelObject', 'transform');
+   const drops = world.with('droppedItem', 'modelObject', 'transform');
+@@ -240,5 +242,6 @@ export const ItemGlowSystem: ISystemFactory = world => {
+   /** Keeps exactly one live sparkle while wanted (a map reset ends the old one). */
+   function keepSparkle(e: Entity, state: Tracked, kind: ItemSparkleKind): void {
+-    if (state.sparkleWanted) {
++    if (state.sparkleWanted && (!glintRange || kind === 'drop' ||
++        showGearSparkle(glintRange, world.playerEntity, e, !!state.sparkle?.alive))) {
+       if (!state.sparkle?.alive) state.sparkle = spawnSparkle(e, kind);
+     } else if (state.sparkle) {
+@@ -272,5 +275,5 @@ export const ItemGlowSystem: ISystemFactory = world => {
    // crackle vanishing across a gate was never this - see itemCrackle.ts's
    // `disposeCrackleMaterial`, which is the actual cause and the actual fix.
 -  EventBus.on('warpCompleted', ({ map }) => {
