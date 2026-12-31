@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { applyHeadOffset } from '../client/src/ecs/systems/headPose.ts';
 import { maskUpload } from '../client/src/weather/maskUpload.ts';
 import { HoverBounds } from '../client/src/ecs/systems/hoverBounds.ts';
@@ -145,5 +147,39 @@ test('hover rechecks on bad ray data and preserves hits on both sides of the cam
   const origin = { x: 0, y: 1, z: 0 };
   for (const [x, skip] of [[1,false], [0,false], [-1,true], [NaN,false]]) {
     assert.equal(bounds.skip(e, { origin, direction: { x, y: 0, z: 0 } }, 100), skip);
+  }
+});
+
+// Keep the offline suite independent of a Babylon install.
+const mask = readFileSync(new URL('../client/src/scenes/maskOcclusion.ts', import.meta.url), 'utf8');
+const { lightOnly, separated } = Function('Constants', stripTypeScriptTypes(
+  mask.replace(/^import .*$/gm, '').replace(/^export /gm, '')
+) + '\nreturn { lightOnly, separated };')({
+  ALPHA_ADD: 1, ALPHA_ONEONE: 6, ALPHA_SCREENMODE: 10, ALPHA_SUBTRACT: 3,
+});
+
+test('mask rejects only unlit additive cards without depth or prepass', () => {
+  const additive = { alphaMode: 1, disableDepthWrite: true, needAlphaBlendingForMesh: () => true };
+  for (const alphaMode of [1, 6, 10, 3]) {
+    assert.equal(lightOnly({ material: { ...additive, alphaMode } }), true);
+  }
+  for (const changed of [
+    { alphaMode: 2 }, { disableDepthWrite: false }, { forceDepthWrite: true },
+    { needDepthPrePass: true }, { needAlphaBlendingForMesh: () => false },
+  ]) assert.equal(lightOnly({ material: { ...additive, ...changed } }), false);
+  assert.equal(lightOnly({ material: null }), false);
+});
+
+test('experimental skin mask keeps unknown or overlapping poses and allows projection slack', () => {
+  const rect = { minX: 0, minY: 0, maxX: 0.2, maxY: 0.4 };
+  const part = { minX: 0.21, maxX: 1, minY: -1, maxY: 0.3 };
+  assert.equal(separated(part, rect, 0.01), false);
+  assert.equal(separated(rect, part, 0.01), false);
+  for (const patch of [{ minX: 0.22 }, { minY: 0.6, maxY: 1 }, { minY: -2, maxY: -1 }]) {
+    assert.equal(separated({ ...part, ...patch }, rect, 0.01), true);
+    assert.equal(separated(rect, { ...part, ...patch }, 0.01), true);
+  }
+  for (const minX of [NaN, 1, Infinity, 2, -Infinity]) {
+    assert.equal(separated({ ...part, minX, maxY: -0.5 }, rect, 0.01), false);
   }
 });
