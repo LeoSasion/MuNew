@@ -29,6 +29,18 @@ class TerrainTests(unittest.TestCase):
     def index(self, world):
         return json.loads((self.dest / (world.name + '.json')).read_bytes())
 
+    def test_terrain_and_local_bake_agree_on_restored_grass(self):
+        from tests.test_grass import card
+        from grass import grass_ramp
+        raw = self.root / 'Data/World1/TileGrass02.OZT'
+        raw.parent.mkdir(parents=True)
+        raw.write_bytes(card([[(1, 2, 3, 255)]]))
+        terrain.pack_terrain(self.root)
+        self.assertTrue(grass_ramp(self.a))
+        self.assertEqual(self.index(self.a)['grass'][0], grass_ramp(self.a))
+        terrain.pack_terrain(self.root, exclude={'Data/World1/TileGrass02.OZT'})
+        self.assertNotIn('grass', self.index(self.a))
+
     def test_usage_preserves_sizes_duplicate_names_and_mixed_resolutions(self):
         usage = dict(slots=['A', 'A', 'B', 'C', 'D'], cells=[2] * 16)
         sizes = dict(A=128, B=256, C=256, D=128)

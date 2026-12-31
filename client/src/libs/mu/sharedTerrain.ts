@@ -130,7 +130,7 @@ export function sharedTerrainImage(path: string, requested: ReadonlySet<string>)
 }
 
 export async function getGrassRamp(world: number) {
-  if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') ||
+  if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') || options.get('originalGrass') === '1' ||
       gameVersion.id !== 'season6' || gameVersion.data.assets !== './game-assets/') return;
   if (!enabled()) return localGrass(world);
   const grass = (await indexes.get('World' + world, downloadIndex))?.grass;

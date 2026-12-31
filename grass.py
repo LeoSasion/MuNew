@@ -52,6 +52,26 @@ def _rows(raw):
             for r in range(ROWS)]
 
 
+# Missing converted cards at the pinned revision. Only these slots may
+# borrow their unconverted S6 files. Never resurrect a removed public original.
+SUPPLEMENTS = {
+    f'World{world}/TileGrass0{slot}.OZT'
+    for slots, worlds in [
+        ('23', (1,)), ('13', (25, 57, 65)), ('12', (31, 38, 69, 81, 82)),
+        ('1', (32, 42, 64, 67)), ('123', (35, 58, 59, 63, 66, 70, 71, 72, 73, 78, 79, 80)),
+    ]
+    for world in worlds for slot in slots
+}
+
+
+def independent_card(folder, exclude):
+    for slot in range(1, SLOTS + 1):
+        path = f'{folder.name}/TileGrass0{slot}.OZT'
+        if 'game-assets/' + path in exclude or (path in SUPPLEMENTS and 'Data/' + path in exclude):
+            return True
+    return False
+
+
 def grass_ramp(folder: Path) -> Optional[str]:
     """Return base64 RGBA, '' for no cards, or None to keep the original loader."""
     data = bytearray(ROWS * SLOTS * 4)
@@ -65,7 +85,17 @@ def grass_ramp(folder: Path) -> Optional[str]:
             try:
                 info = card.lstat()
             except FileNotFoundError:
-                continue
+                rel = f'{folder.name}/{card.name}'
+                if rel not in SUPPLEMENTS or folder.parent.parts[-2:] != ('public', 'game-assets'):
+                    continue
+                source = folder.parents[2] / 'Data'
+                if source.is_symlink() or (source / folder.name).is_symlink():
+                    return None
+                card = source / rel
+                try:
+                    info = card.lstat()
+                except FileNotFoundError:
+                    continue
             if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
                 return None
             rows = _rows(card.read_bytes())
@@ -87,7 +117,7 @@ def grass_table(root: Path, *, exclude=frozenset()):
     for folder in sorted(root.glob('World*')):
         if not re.fullmatch(r'World[1-9][0-9]{0,3}', folder.name):
             continue
-        if any(f'game-assets/{folder.name}/TileGrass0{i+1}.OZT' in exclude for i in range(SLOTS)):
+        if independent_card(folder, exclude):
             continue
         ramp = grass_ramp(folder)
         if ramp is None:
@@ -110,7 +140,11 @@ def bake_grass(root, template, output, *, exclude=frozenset()):
     source = template.read_text(encoding='utf8')
     if source.count(marker) != 1:
         raise ValueError('Missing local grass table marker')
-    table = json.dumps(grass_table(root, exclude=exclude), separators=(',', ':'))
+    # Keep one copy per reduced column, including when many maps use the same art.
+    palette, worlds = {}, {}
+    for key, slots in grass_table(root, exclude=exclude).items():
+        worlds[key] = [palette.setdefault(rgb, len(palette)) if rgb else -1 for rgb in slots]
+    table = json.dumps(dict(palette=list(palette), worlds=worlds), separators=(',', ':'))
     # Bound unconditional startup cost even in heavily customised data trees.
     if len(table) > 16 * 1024:
         table = '{}'

@@ -63,6 +63,12 @@ bake_grass(root, Path('client/src/libs/mu/localGrass.ts'), root / 'generated.ts'
   assert.deepEqual(calls, []);
 });
 
+test('originalGrass bypasses baked and shared columns without loading catalogs', async t => {
+  const { getGrassRamp, calls } = await setup(t, '?sharedTerrain=1&originalGrass=1');
+  assert.equal(await getGrassRamp(1), undefined);
+  assert.deepEqual(calls, []);
+});
+
 async function setup(t, search = '?sharedTerrain=1') {
   const index = {
     files: {
