@@ -6,8 +6,9 @@ all inputs held together. The renderer may load a subset or need other copies
 for different sampling or colour spaces. Excludes driver overhead and padding.
 """
 import argparse
-from collections import Counter, defaultdict
-import hashlib
+from collections import Counter
+from heapq import nlargest
+import stat
 from io import BytesIO
 import json
 from pathlib import Path
@@ -33,104 +34,70 @@ def footprint(width, height):
     return dict(result, rgba8MipChain=rgba, block4x4MipChain=blocks)
 
 
-def _models(root):
-    for file in sorted(root.iterdir()):
-        if file.is_symlink():
-            raise ValueError(f'Refusing a symlink: {file}')
-        if file.is_dir():
-            yield from _models(file)
-        elif file.suffix.lower() == '.glb':
-            if not file.is_file():
-                raise ValueError(f'Not a regular file: {file}')
-            yield file
-
-
-def _embedded(file, skipped):
-    # One record per images[] entry. Never open URIs or resolve sidecars.
-    with file.open('rb') as src:
-        doc, blob = asset_refs._document(src, True)
-        views = doc.get('bufferViews', [])
-        budget = asset_refs.MAX_MODEL
-        for image in doc.get('images', []):
-            if 'uri' in image:
-                skipped['dataURI' if image['uri'][:5].lower() == 'data:' else 'externalURI'] += 1
-                continue
-            i = image.get('bufferView')
-            if not isinstance(views, list) or type(i) is not int or not 0 <= i < len(views):
-                raise ValueError('Invalid image bufferView')
-            view = views[i]
-            if not isinstance(view, dict) or type(view.get('buffer')) is not int:
-                raise ValueError('Invalid image buffer')
-            if not blob or view['buffer'] != 0:
-                skipped['nonEmbeddedBuffer'] += 1
-                continue
-            offset, length = view.get('byteOffset', 0), view.get('byteLength')
-            if (type(offset) is not int or type(length) is not int or length <= 0
-                    or not 0 <= offset <= blob[1] - length):
-                raise ValueError('Invalid image bounds')
-            budget -= length
-            if budget < 0:
-                raise ValueError('Excessive overlapping image data')
-            src.seek(blob[0] + offset)
-            data = src.read(length)
-            if len(data) != length:
-                raise ValueError('Truncated image')
-            yield data
-
-
-def _total(rows):
+def _total(rows, count=lambda row: 1):
     keys = ['encoded', *footprint(1, 1)]
     result = dict.fromkeys(keys, 0)
     result['images'] = 0
     for row in rows:
-        result['images'] += 1
+        n = count(row)
+        result['images'] += n
         for name in keys:
-            result[name] += row[name]
+            result[name] += row[name] * n
     return result
+
+
+def _measure(data):
+    try:
+        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP']) as image:
+            width, height = image.size
+            return dict(format=image.format, encoded=len(data), **footprint(width, height),
+                        models=[], count=0)
+    except (OSError, ValueError, Image.DecompressionBombError, KeyError):
+        return None
 
 
 def audit(directory, top=5):
     if not Image:
         raise ValueError('Install Pillow to read image dimensions')
-    root = asset_refs._checked(Path(directory).absolute())
+    root = Path(directory).absolute()
     skipped, formats = Counter(), Counter()
-    payloads, owners, models = {}, defaultdict(list), []
-    entries, within = [], []
-    for file in _models(root):
-        name = file.relative_to(root).as_posix()
-        unique = {}
+    payloads, models = {}, []
+    for name, file, info in asset_refs.files(root):
+        if file.suffix.lower() != '.glb':
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'Not a regular file: {file}')
+        unique = []
         try:
-            for data in _embedded(file, skipped):
-                digest = hashlib.sha256(data).hexdigest()
-                if digest not in payloads:
-                    try:
-                        with Image.open(BytesIO(data), formats=['PNG', 'JPEG', 'WEBP']) as image:
-                            width, height = image.size
-                            payloads[digest] = dict(format=image.format, width=width, height=height,
-                                                    encoded=len(data), **footprint(width, height))
-                    except (OSError, ValueError, Image.DecompressionBombError, KeyError):
+            with file.open('rb') as src:
+                for digest, data in asset_refs.image_hashes(src, True, skipped=skipped):
+                    if digest not in payloads:
+                        payloads[digest] = _measure(data)
+                    row = payloads[digest]
+                    if row is None:
                         skipped['unsupportedOrInvalidImage'] += 1
                         continue
-                row = payloads[digest]
-                unique[digest] = row
-                entries.append(row)
-                formats[row['format']] += 1
+                    if not row['models'] or row['models'][-1] != name:
+                        row['models'].append(name)
+                        unique.append(row)
+                    row['count'] += 1
+                    formats[row['format']] += 1
         except (ValueError, RecursionError) as exc:
             raise ValueError(f'{file}: {exc}') from exc
-        for digest in unique:
-            owners[digest].append(name)
-        within.extend(unique.values())
-        models.append(dict(model=name, **_total(unique.values())))
+        models.append(dict(model=name, **_total(unique)))
     if not models:
         raise ValueError(f'No GLBs in {root}')
-    shared = [dict(sha256=key, models=names, duplicateMipBytes=(len(names) - 1) * payloads[key]['rgba8MipChain'])
-              for key, names in owners.items() if len(names) > 1]
+    valid = [row for row in payloads.values() if row]
+    shared = [dict(sha256=key, models=row['models'],
+                   duplicateMipBytes=(len(row['models']) - 1) * row['rgba8MipChain'])
+              for key, row in payloads.items() if row and len(row['models']) > 1]
     return dict(units='bytes', models=len(models), formats=dict(formats), skipped=dict(skipped),
-                perImage=_total(entries), distinctPerModel=_total(within),
-                distinctOverall=_total(payloads.values()), duplicates=len(entries) - len(payloads),
+                perImage=_total(valid, lambda row: row['count']),
+                distinctPerModel=_total(valid, lambda row: len(row['models'])),
+                distinctOverall=_total(valid), duplicates=sum(formats.values()) - len(valid),
                 sharedImages=len(shared),
-                largestModels=sorted(models, key=lambda row: -row['rgba8MipChain'])[:top],
-                mostSharedBytes=sorted(shared, key=lambda row: -row['duplicateMipBytes'])[:top])
+                largestModels=nlargest(top, models, key=lambda row: row['rgba8MipChain']),
+                mostSharedBytes=nlargest(top, shared, key=lambda row: row['duplicateMipBytes']))
 
 
 def main():

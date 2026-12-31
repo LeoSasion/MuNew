@@ -13,17 +13,6 @@ from urllib.parse import quote
 import asset_refs
 
 
-def _path(client, name, extensions):
-    root, *parts = name.split('/')
-    if (root not in ('game-assets', 'Data') or not parts or
-            any(p in ('', '.', '..') for p in parts) or
-            any(c in name for c in ('\\', ':', '\0')) or
-            posixpath.splitext(name)[1].lower() not in extensions):
-        raise ValueError(f'Invalid asset path or file type: {name}')
-    base = client / 'public' if root == 'game-assets' else client
-    return asset_refs._checked(base / name)
-
-
 def _rewrite(src, out, model, source, dest):
     binary = model.lower().endswith('.glb')
     doc, _ = asset_refs._document(src, binary)
@@ -61,15 +50,15 @@ def _version(path):
     info = asset_refs._checked(path).stat()
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f'Expected a regular file: {path}')
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return asset_refs.version(info)
 
 
 def fork(client, model, source, dest):
     """Copy source to a new file and retarget every matching image in model."""
     client = Path(client)
-    owner = _path(client, model, asset_refs.MODEL)
-    texture = _path(client, source, asset_refs.TEXTURE)
-    target = _path(client, dest, asset_refs.TEXTURE)
+    owner = asset_refs.source_path(client, model, asset_refs.MODEL)
+    texture = asset_refs.source_path(client, source, asset_refs.TEXTURE)
+    target = asset_refs.source_path(client, dest, asset_refs.TEXTURE)
     if len({p.split('/')[0] for p in (model, source, dest)}) != 1:
         raise ValueError('All paths must be in the same asset tree')
     if texture.suffix.lower() != target.suffix.lower():

@@ -5,28 +5,24 @@ import json
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 
 import asset_refs
 from art import publish
+from asset_refs import _checked as regular
 
 ROOT = Path(__file__).resolve().parent
 RULES = ROOT / 'asset-rules.json'
 STATE = '.git/munew-assets.json'
 PENDING = '.git/munew-assets.pending'
-EXTENSIONS = asset_refs.MODEL + asset_refs.TEXTURE + ('.bin', '.map')
+EXTENSIONS = asset_refs.REFERENCED + ('.bin', '.map')
 HD = ('upscaled-512', 'upscaled-1024')
 HD_TABLES = {f'packs/{pack}/pack.json' for pack in HD}
 PLAYER = 'game-assets/Player/player.glb'
 
 
-def regular(path):
-    if path.is_symlink():
-        raise ValueError(f'Refusing a symlink: {path}')
-    return path
-
-
-def inventory(client):
+def inventory(client, *, indexed=None):
     result, linked = {}, {}
 
     def record(path, name, info):
@@ -38,31 +34,28 @@ def inventory(client):
                 raise ValueError(f'Hard-linked sources {other} and {name}. Make separate copies first.')
         digest = hashlib.sha256()
         with path.open('rb') as stream:
+            if indexed is not None and name.lower().endswith(asset_refs.MODEL):
+                try:
+                    indexed[name] = asset_refs.links(name, stream)
+                except (ValueError, OSError, struct.error, RecursionError) as exc:
+                    raise ValueError(f'Cannot scan {name}: {exc}') from exc
+                stream.seek(0)
             for block in iter(lambda: stream.read(1 << 20), b''):
                 digest.update(block)
+        if indexed is not None and name in indexed and asset_refs.version(info) != asset_refs.version(path.lstat()):
+            raise ValueError(f'Model changed during scan: {name}')
         result[name] = digest.hexdigest()
 
-    def visit(folder, prefix):
-        extensions = asset_refs.TEXTURE if prefix.startswith(('packs/', 'items')) else EXTENSIONS
-        for path in sorted(folder.iterdir()):
-            name = prefix + '/' + path.name
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                raise ValueError(f'Refusing a symlink: {path}')
-            if stat.S_ISDIR(info.st_mode):
-                visit(path, name)
-            elif path.name.lower().endswith(extensions) or name in HD_TABLES:
-                record(path, name, info)
-
-    public = regular(client / 'public')
-    regular(public / 'packs')
+    public = client / 'public'
     index = regular(public / 'packs/index.json')
     if index.exists():
         record(index, 'packs/index.json', index.lstat())
     for name in ('game-assets', 'Data', 'items', *(f'packs/{pack}' for pack in HD)):
-        folder = regular((client if name == 'Data' else public) / name)
-        if folder.exists():
-            visit(folder, name)
+        folder = (client if name == 'Data' else public) / name
+        extensions = asset_refs.TEXTURE if name.startswith(('packs/', 'items')) else EXTENSIONS
+        for key, path, info in asset_refs.files(folder, name + '/'):
+            if path.name.lower().endswith(extensions) or key in HD_TABLES:
+                record(path, key, info)
     return result
 
 
@@ -133,12 +126,12 @@ def inspect(client, allow=(), deleted=(), *, overlay=None):
     client = regular(Path(client))
     if not client.is_dir():
         raise ValueError(f'Missing checkout {client}. Run prepare.py first.')
-    regular(client / '.git')
     regular(client / PENDING)
     rules, old = read_rules(), previous(client)
-    prior, files = old.get('files', {}), inventory(client)
+    prior, indexed = old.get('files', {}), {}
+    files = inventory(client, indexed=indexed)
     known = set(prior) | set(deleted)
-    refs = asset_refs.scan(client, known | files.keys(), overlay=overlay)
+    refs = asset_refs.scan(client, known | files.keys(), overlay=overlay, indexed=indexed)
     hd_references(client, files, refs)
     for key, targets in rules['references'].items():
         for target in set(targets):
