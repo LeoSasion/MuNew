@@ -4,6 +4,7 @@ This is a transport transform. Never parse a vertex or key as a Python float.
 Unrecognized layouts stay literal, including alignment and JSON spelling.
 """
 import gzip
+from itertools import chain
 import json
 import re
 import struct
@@ -100,24 +101,39 @@ def data_ranges(doc, base, length):
             yield base + start, size, width
 
 
-def inspect(raw):
-    if not 28 <= len(raw) <= MAX_MODEL:
+def binary_offset(raw):
+    """Only the two-chunk GLB layout can be repacked without moving unknown data."""
+    if len(raw) < 28:
         return
     magic, version, size, n, kind = struct.unpack_from('<4sIII4s', raw)
     base = 28 + n
-    if (magic != b'glTF' or version != 2 or size != len(raw) or kind != b'JSON'
-            or n % 4 or base > size):
-        return
-    length, kind = struct.unpack_from('<I4s', raw, base - 8)
-    if kind != b'BIN\0' or length + base != size:
-        return
+    if (magic == b'glTF' and version == 2 and size == len(raw) and kind == b'JSON'
+            and n % 4 == 0 and base <= size
+            and struct.unpack_from('<I4s', raw, base - 8) == (size - base, b'BIN\0')):
+        return base
+
+
+def document(raw):
+    base = binary_offset(raw)
     try:
-        meta = raw[20:20+n]
-        doc = json.loads(meta)
+        if base:
+            return json.loads(raw[20:base-8]), base
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return
+
+
+def inspect(raw, parsed=None):
+    if len(raw) > MAX_MODEL:
+        return
+    parsed = parsed or document(raw)
+    if not parsed:
+        return
+    doc, base = parsed
+    try:
         if len(doc.get('skins', [])) + len(doc.get('animations', [])) > MAX_BINDINGS:
             return
-        selected = list(binding_ranges(doc, meta))
-        selected.extend(data_ranges(doc, base, length))
+        selected = list(binding_ranges(doc, raw[20:base-8]))
+        selected.extend(data_ranges(doc, base, len(raw) - base))
         if not selected or len(selected) > MAX_SPANS:
             return
         spans = []
@@ -146,18 +162,19 @@ def word_planes(data, width):
     return b''.join(words[i::width//4].tobytes() for i in range(width//4))
 
 
-def dictionary(rows):
-    """Zero introduces a new record. Repeats count back from the latest one."""
-    records = {}
-    indices = []
+def dictionary(rows, relative=True):
+    """Relative ids reserve zero for insertion. Legacy gear uses absolute ids."""
+    records, indices = {}, []
     for row in rows:
         before = len(records)
-        indices.append(before - records.setdefault(row, before))
+        index = records.setdefault(row, before)
+        indices.append(before - index if relative else index)
     if len(records) == len(indices) or len(records) > 65535:
         return
-    ids = (bytes(indices) if len(records) <= 255
-           else planes(struct.pack(f'<{len(indices)}H', *indices), 2))
-    return records, ids
+    if len(records) <= (255 if relative else 256):
+        return records, bytes(indices)
+    ids = struct.pack(f'<{len(indices)}H', *indices)
+    return records, planes(ids, 2) if relative else ids
 
 
 def table(data, width, *, alternatives=False):
@@ -173,15 +190,17 @@ def table(data, width, *, alternatives=False):
         if width > 4 and width % 4 == 0:
             yield (width, count, unique, 4), ids + word_planes(rows, width)
 
-    def cost(pair):
-        return len(gzip.compress(pair[1], compresslevel=3, mtime=0))
+    # Score each layout once, retaining only the current winner. Break
+    # ties in generation order so identical builds keep their content URLs.
+    def scored(pair):
+        return len(gzip.compress(pair[1], compresslevel=3, mtime=0)), pair
 
-    options = list(choices(data))
+    options = choices(data)
     indexed = dictionary(data[at:at+width] for at in range(0, len(data), width))
     if indexed:
         records, ids = indexed
-        options.extend(choices(b''.join(records), len(records), ids))
-    original = min(options, key=cost)
+        options = chain(options, choices(b''.join(records), len(records), ids))
+    cost, original = min(map(scored, options), key=lambda score: score[0])
     if not alternatives:
         return original
 
@@ -195,10 +214,10 @@ def table(data, width, *, alternatives=False):
             data = b''.join(coords)
             tail = word_planes(b''.join(row[12:] for row in records), width - 12)
             layout = width, count, len(records)
-            best = min(original,
-                       ((*layout, 4, len(coords)), head + word_planes(data, 12) + tail),
-                       ((*layout, 1, len(coords)), head + planes(data, 12) + tail),
-                       key=cost)
+            _, best = min((cost, original),
+                          scored(((*layout, 4, len(coords)), head + word_planes(data, 12) + tail)),
+                          scored(((*layout, 1, len(coords)), head + planes(data, 12) + tail)),
+                          key=lambda score: score[0])
             return original, best
     return original, original
 
@@ -275,6 +294,7 @@ def prediction_ranges(raw):
 
 
 def _groups(raw, spans):
+    raw = memoryview(raw)
     groups = {}
     for at, size, kind in spans:
         if isinstance(kind, int):
@@ -285,6 +305,7 @@ def _groups(raw, spans):
 
 def _assemble(raw, parts, groups, tables):
     """Serialize both trials and replays with the same range and binding order."""
+    raw = memoryview(raw)
     bindings, ranges, literals = {}, [], bytearray()
     pos = 0
     for at, size, kind in parts:

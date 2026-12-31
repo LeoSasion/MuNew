@@ -35,6 +35,12 @@ class GearTests(unittest.TestCase):
         for slot in gear.SLOTS:
             (self.player / (slot + 'Class01.glb')).write_bytes(model(slot, self.texture))
 
+    def test_unchanged_rows_only_try_literal_and_split_header_once(self):
+        pieces = [(0, 0, b'x' * 40), (1, 32, self.texture)]
+        original = {'a': (40 + len(self.texture), 'hash', pieces)}
+        for relative in (False, True):
+            self.assertEqual(len(list(gear.candidates(original, relative))), 1)
+
     def test_view_gaps_preserved_and_bad_inputs_skipped(self):
         raw = model('Armor', self.texture)
         self.assertEqual(b''.join(p[2] for p in gear.sections(raw)), raw)
