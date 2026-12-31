@@ -1,3 +1,4 @@
+import { rigClips } from './rigClips';
 import {
   Animation, AnimationGroup, Quaternion, SceneLoader, Vector3,
   type AssetContainer, type Node, type Scene,
@@ -81,5 +82,5 @@ export function attachRig(template: AssetContainer, root: Node, scene: Scene) {
   if (!rig) return;
   const byName = new Map(root.getDescendants().map(n => [n.name, n]));
   const nodes = rig.header.targets.map(([name]) => byName.get(name)!);
-  return rig.header.clips.map((_, i) => new RigAction(scene, rig, i, nodes));
+  return rigClips(rig.header.clips.length, i => new RigAction(scene, rig, i, nodes));
 }

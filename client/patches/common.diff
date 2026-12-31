@@ -1356,18 +1356,19 @@ index 351fae0b..50474ac2 100644
 +  });
 +}
 diff --git a/src/common/modelObject.ts b/src/common/modelObject.ts
-index 067254db..70fa83fb 100644
+index 067254db..0b9172cd 100644
 --- a/src/common/modelObject.ts
 +++ b/src/common/modelObject.ts
-@@ -46,4 +46,7 @@ import { BlendState } from './objects/enum';
+@@ -46,4 +46,8 @@ import { BlendState } from './objects/enum';
  // the monster classes that extend this one (B14, see `storeRef.ts`).
  import { storeRef } from './storeRef';
 +import { extendByPosedLocalBounds, extendBySkinnedBounds, vertexDataKey } from './skinnedBounds';
 +export { extendByPosedLocalBounds } from './skinnedBounds';
++import { bindClips, loadedClips } from './rigClips';
 +import { cacheStaticPose } from './staticPose';
  import { settleStillAnimations } from './staticClips';
  import { requestGlowProbe } from '../scenes/sceneLook';
-@@ -74,169 +77,9 @@ type Int = number;
+@@ -74,169 +78,9 @@ type Int = number;
  const EmptyBone = Matrix.Identity();
  const EmptyMatrix = Matrix.Identity();
 -const tmpMatrix = Matrix.Identity();
@@ -1537,14 +1538,70 @@ index 067254db..70fa83fb 100644
 -
  /** Frames over which a freshly loaded skinned mesh's culling box is grown. */
  const SKINNED_BOUNDS_FRAMES = 60;
-@@ -379,5 +222,5 @@ export type BodyShine = {
+@@ -379,5 +223,5 @@ export type BodyShine = {
  };
 
 -function disposeGltf(gltf: {
 +export function disposeGltf(gltf: {
    mesh: AbstractMesh;
    skeleton?: Skeleton | null;
-@@ -1227,9 +1070,11 @@ export class ModelObject {
+@@ -386,5 +230,5 @@ function disposeGltf(gltf: {
+   gltf.mesh.dispose(false, false);
+   gltf.skeleton?.dispose();
+-  gltf.animationGroups.forEach(group => {
++  loadedClips(gltf.animationGroups).forEach(group => {
+     group.dispose();
+   });
+@@ -522,4 +366,6 @@ export class ModelObject {
+   /** Babylon speedRatio that advances `AnimationSpeed` keys per 25 Hz tick for an action. */
+   speedRatioFor(actionIndex: number): number {
++    // A caller can ask for timing before playing a sidecar action.
++    if (!this._bakedKeyDt.has(actionIndex)) void this.gltf?.animationGroups[actionIndex];
+     const keyDt = this._bakedKeyDt.get(actionIndex) ?? 1 / 24;
+     return this.AnimationSpeed * PLAY_SPEED_TO_RATIO * 24 * keyDt;
+@@ -737,5 +583,5 @@ export class ModelObject {
+       if (!this._partPoseActive) return;
+       this._partPoseActive = false;
+-      for (const group of groups) {
++      for (const group of loadedClips(groups)) {
+         if (group.isStarted) group.stop(true);
+       }
+@@ -749,5 +595,5 @@ export class ModelObject {
+
+     this._partPoseActive = true;
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (group.isStarted) group.stop(true);
+     }
+@@ -995,5 +841,5 @@ export class ModelObject {
+     }
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (!group.isStarted) continue;
+       if (paused) group.pause();
+@@ -1077,5 +923,5 @@ export class ModelObject {
+
+     if (oldGltf && oldGltf !== gltf) {
+-      oldGltf.mesh.dispose();
++      disposeGltf(oldGltf);
+     }
+
+@@ -1103,5 +949,5 @@ export class ModelObject {
+           // driving its own bone nodes, which nothing reads any more - one
+           // Animatable per bone per armour piece, on every character.
+-          for (const group of gltf.animationGroups) {
++          for (const group of loadedClips(gltf.animationGroups)) {
+             if (group.isStarted) group.stop(true);
+           }
+@@ -1113,5 +959,5 @@ export class ModelObject {
+     this._lastRealFrame.clear();
+     this._keyFrameStep.clear();
+-    gltf.animationGroups.forEach((group, index) => {
++    bindClips(gltf.animationGroups, (group, index) => {
+       const anim = group.targetedAnimations[0]?.animation;
+       const keys = anim?.getKeys();
+@@ -1227,9 +1073,11 @@ export class ModelObject {
 
      this.setStaticCaster(true);
 -
@@ -1560,6 +1617,31 @@ index 067254db..70fa83fb 100644
 +      });
      }
    }
+@@ -1257,5 +1105,5 @@ export class ModelObject {
+     if (!groups) return;
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (!group.isStarted) continue;
+
+@@ -1285,5 +1133,5 @@ export class ModelObject {
+     if (!groups?.length) return;
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (group.isStarted) group.stop(true);
+     }
+@@ -1929,9 +1777,5 @@ export class ModelObject {
+
+     if (this.gltf) {
+-      this.gltf.mesh.dispose(false, false);
+-      this.gltf.skeleton?.dispose();
+-      this.gltf.animationGroups.forEach(group => {
+-        group.dispose();
+-      });
++      disposeGltf(this.gltf);
+       this.gltf = null;
+     }
 diff --git a/src/common/objectShadow.ts b/src/common/objectShadow.ts
 index 4bf9fd44..0a558a2b 100644
 --- a/src/common/objectShadow.ts
