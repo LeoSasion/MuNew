@@ -259,3 +259,24 @@ test('heading leaves the near queue and its distance order alone', t => {
   assert.deepEqual(pump(124, 128), ['near west', 'near east']);
   assert.equal(regions.blocking, true);
 });
+
+test('busy slots defer sorting until dispatch and honour movement while blocked', () => {
+  const { regions, pump } = setup();
+  for (let i = 0; i < 8; i++) regions.add(i, 0, 1);
+  regions.add('near', 0, 1);
+  regions.add('east', 2, 1);
+  regions.add('background', 3, 1);
+  regions.add('second', 3, 1);
+  assert.deepEqual(pump(0), [0, 1, 2, 3, 4, 5, 6, 7]);
+  const sort = Array.prototype.sort;
+  let calls = 0;
+  try {
+    Array.prototype.sort = function (cmp) { calls++; return sort.call(this, cmp); };
+    for (let x = 1; x <= 60; x++) pump(x);
+  } finally {
+    Array.prototype.sort = sort;
+  }
+  assert.equal(calls, 0);
+  regions.finish(0);
+  assert.deepEqual(pump(60), ['east']);
+});

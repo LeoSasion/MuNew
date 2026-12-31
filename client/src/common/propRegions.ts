@@ -30,6 +30,7 @@ export class PropRegions<T> {
   private near = 0;
   private readonly queue: Entry<T>[] = [];
   private readonly warm: Entry<T>[] = [];
+  private ordered?: Entry<T>[];
   private dirty = false;
   private rerank = false;
   private x = NaN;
@@ -111,6 +112,7 @@ export class PropRegions<T> {
     this.rerank = false;
     this.near = 0;
     this.pass++;
+    this.ordered = undefined;
     this.queue.length = this.warm.length = 0;
     const inner = (ring + MARGIN) ** 2;
     const outer = (ring + MARGIN + this.side) ** 2;
@@ -144,12 +146,16 @@ export class PropRegions<T> {
         this.warm.push(job);
       }
     }
-    // Stable ties keep the original type order.
-    this.queue.sort((a, b) => a.distance - b.distance);
-    this.warm.sort((a, b) => a.distance - b.distance);
+  }
+
+  // During a warp all eight slots can stay busy across many movement
+  // updates. Only order the queue that is about to yield work.
+  private order(list: Entry<T>[]) {
+    this.ordered = list;
+    list.sort((a, b) => a.distance - b.distance);
     // Promote only the best prediction. Keep the other warm slot for
     // the closest remaining model in case the player turns.
-    if (this.expires !== Infinity && this.warm.length > 1) {
+    if (list === this.warm && this.expires !== Infinity) {
       let best = 0;
       for (let i = 1; i < this.warm.length; i++)
         if (this.warm[i].projected < this.warm[best].projected) best = i;
@@ -175,6 +181,7 @@ export class PropRegions<T> {
     const list = foreground ? this.queue : this.warm;
     const limit = foreground ? NEAR_LIMIT : WARM_LIMIT;
     while (list.length && this.running + (foreground ? 0 : this.priming.size) < limit) {
+      if (list !== this.ordered && list.length > 1) this.order(list);
       const job = list.shift()!;
       // Anchor speculative reads to this job, never to its type alone. A
       // warp or a promotion can supersede them before the promise settles.
