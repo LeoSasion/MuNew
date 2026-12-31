@@ -13,14 +13,13 @@ import type { SummonBody } from '../../effects/summon';
 import { Vector3, type Scene } from '../../libs/babylon/exports';
 import { lighting } from '../../lighting';
 import type { LightRecipe, LightSource } from '../../lighting/lightSource';
-import { effectLight } from '../../lighting/recipes';
 import { playCombat, playLandingSound, SKILL_SOUNDS } from '../../sound/combat';
 import { tierIndex } from '../lightingQuality';
 import { PlayerAction } from '../objects/enum';
 import { storeRef } from '../storeRef';
 import {
   seq, after, ticks, scorch, burn, CAST_HEIGHT, ring, cm, repeat, TICK, perTick, randInt, rad, humTurn, deg,
-  forwardOf, muForward, lightFollow, ENHANCED_TIER, IMPACT_HEIGHT, weaponsOf, particles, type SkillVisual,
+  forwardOf, muForward, lightFollow, skillFlash, ENHANCED_TIER, IMPACT_HEIGHT, weaponsOf, particles, type SkillVisual,
   type Step, type SkillContext,
 } from './shared';
 
@@ -328,7 +327,7 @@ const zinCurse = (k: ZinCurse): Step => (_at, c) => {
   // SHINY+6 particle: LT 30, Scale 0.5 + 0/0.1/0.2 shrinking 0.02 a tick, falling 1.3 cm and turning 5 deg a tick, drawn as shiny05 and again as flare01.
   repeat(24, TICK, (_p, cc) => {
     const p = drop();
-    const scale = 0.5 + Math.floor(Math.random() * 3) * 0.1;
+    const scale = 0.5 + randInt(3) * 0.1;
     for (const texture of [TEX.shiny5, TEX.flare]) {
       effects.spawn('sprite', cc.scene, p, { texture, colour: k.rain, size: (64 * scale) / 100, scaleRate: -perTick(64 * 0.02), rise: -perTick(1.3), spin: degPerTick(5), seconds: ticks(30), fadeTail: 0 });
     }
@@ -336,28 +335,13 @@ const zinCurse = (k: ZinCurse): Step => (_at, c) => {
   // PIN_LIGHT particle: LT 30, Scale 1.0 + 0..0.4 shrinking 0.02 a tick, falling 10 cm a tick.
   repeat(40, TICK, (_p, cc) => {
     if (Math.random() < 0.5) return;
-    const scale = 1 + Math.floor(Math.random() * 5) * 0.1;
+    const scale = 1 + randInt(5) * 0.1;
     effects.spawn('sprite', cc.scene, drop(), { texture: TEX.pinLights, colour: k.rain, size: (16 * scale) / 100, stretch: 8, scaleRate: -perTick(16 * 0.02), rise: -perTick(10), seconds: ticks(30), fadeTail: 0 });
   })(feet, c);
 };
 
 // Enhanced and Ultra: the same curses with a light that follows their art, ground contact and a
 // little secondary motion. Classic draws none of this.
-
-/** An `effectLight` at `at`, riding `follow` when given. */
-function curseLight(scene: Scene, colour: RGB, extent: number, seconds: number, at: Vector3, follow?: PointSource, extra?: Partial<LightRecipe>): LightSource {
-  const position = { x: at.x, y: at.y, z: at.z };
-  const scratch = at.clone();
-  const ride = follow
-    ? (out: { x: number; y: number; z: number }): void => {
-        follow(scratch);
-        out.x = scratch.x;
-        out.y = scratch.y;
-        out.z = scratch.z;
-      }
-    : undefined;
-  return lighting.flash(scene, effectLight(colour, extent, seconds, extra), { position, follow: ride });
-}
 
 /** The hand light: the pins' tint, as long as the hand FX run (Blind's hand is dark and has none). */
 const curseHandLight = (h: CurseHand): Step => (_at, c) => {
@@ -372,7 +356,7 @@ const curseHandLight = (h: CurseHand): Step => (_at, c) => {
     if (light && (entityGone(caster) || !inClip())) light.stop();
     return hand(out);
   };
-  light = curseLight(c.scene, h.pin, 0.6, CURSE_HAND_MAX, hand(new Vector3()), ride, { attack: 0.1, release: 0.25, floorGain: 0.15, flicker: { min: 0.8, max: 1, steps: 3 } });
+  light = skillFlash(c.scene, h.pin, 0.6, CURSE_HAND_MAX, hand(new Vector3()), ride, { attack: 0.1, release: 0.25, floorGain: 0.15, flicker: { min: 0.8, max: 1, steps: 3 } });
 };
 
 const curseDust = new Map<string, ParticleRecipe>();
@@ -409,8 +393,8 @@ const aliceGrace = (k: AliceCurse): Step => (_at, c) => {
   else effects.spawn('particles', c.scene, at, { recipe: curseDustFor(k.dark ? [0.6, 0.6, 0.6] : k.flare, k.dark), rate: 26, seconds: ticks(26), follow: centre, until: gone, height: 0.4 });
   if (k.dark) return;
   // The caster's Magic_Ground2 (3 tiles, 20 ticks), unless the rings stand on the caster too, and the vortex's flare pair (3.2 tiles, about 30 ticks).
-  if (target !== c.caster) curseLight(c.scene, k.flare, 1.5, ticks(20), feet, undefined, { attack: ticks(4), release: ticks(8), heightOffset: 0.4, floorGain: 0.35 });
-  curseLight(c.scene, k.grace?.light ?? k.flare, 1.6, ticks(30), centre(new Vector3()), centre, { attack: ticks(6), release: ticks(12), floorGain: 0.4 });
+  if (target !== c.caster) skillFlash(c.scene, k.flare, 1.5, ticks(20), feet, undefined, { attack: ticks(4), release: ticks(8), heightOffset: 0.4, floorGain: 0.35 });
+  skillFlash(c.scene, k.grace?.light ?? k.flare, 1.6, ticks(30), centre(new Vector3()), centre, { attack: ticks(6), release: ticks(12), floorGain: 0.4 });
 };
 
 const risingEmbers = new Map<string, ParticleRecipe>();
@@ -435,7 +419,7 @@ const zinGrace = (k: ZinCurse): Step => (_at, c) => {
   const feet = entityPos(c.caster, 0.05, new Vector3());
   effects.spawn('sprite', c.scene, feet, { texture: TEX.flare, colour: scaleRGB(k.core, 0.12), size: 2.4, seconds: ticks(40), fadeIn: 0.3, fadeTail: 0.5, flat: true });
   effects.spawn('particles', c.scene, feet, { recipe: risingEmbersFor(k.rain, 1.3), rate: 32, seconds: ticks(32), height: 0.1 });
-  curseLight(c.scene, k.core, 2.5, ticks(44), feet, undefined, { attack: ticks(12), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
+  skillFlash(c.scene, k.core, 2.5, ticks(44), feet, undefined, { attack: ticks(12), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
 };
 
 // ---- sum1 steps ------------------------------------------------------------------
@@ -1196,7 +1180,7 @@ function sum1Light(scene: Scene, colour: RGB, extent: number, seconds: number, f
     if (light && alive && !alive()) light.stop();
     return follow(out);
   };
-  light = curseLight(scene, colour, extent, seconds, follow(new Vector3()), ride, extra);
+  light = skillFlash(scene, colour, extent, seconds, follow(new Vector3()), ride, extra);
   return light;
 }
 
@@ -1468,7 +1452,7 @@ function levelLight(scene: Scene, colour: RGB, extent: number, seconds: number, 
     out.b = b * k;
     return out;
   };
-  return curseLight(scene, colour, extent, seconds, at, follow, { ...extra, color });
+  return skillFlash(scene, colour, extent, seconds, at, follow, { ...extra, color });
 }
 
 /** The casting circle's light (the empact rings are 2.9 tiles across) and motes lifting off it. */
@@ -1476,7 +1460,7 @@ const summonCastGrace = (k: SummonCast): Step => (_at, c) => {
   if (entityGone(c.caster)) return;
   const feet = entityPos(c.caster, 0.05, new Vector3());
   effects.spawn('particles', c.scene, feet, { recipe: risingEmbersFor(k.outer, 1.3), rate: 24, seconds: ticks(30), height: 0.1 });
-  curseLight(c.scene, k.outer, 1.5, ticks(40), feet, undefined, { attack: ticks(8), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
+  skillFlash(c.scene, k.outer, 1.5, ticks(40), feet, undefined, { attack: ticks(8), release: ticks(20), heightOffset: 0.5, floorGain: 0.35 });
 };
 
 const SAHAMUTT_TINT: RGB = [1, 0.45, 0.15];
@@ -1536,7 +1520,7 @@ function sahamuttBlastGrace(c: SkillContext, at: Vector3, tier: number): void {
   const extent = 1.2 + 0.3 * tier;
   effects.spawn('sprite', c.scene, p, { texture: TEX.flare, colour: scaleRGB(SAHAMUTT_TINT, 0.25), size: 2 + 0.6 * tier, seconds: ticks(40), fadeIn: 0.1, fadeTail: 0.5, flat: true });
   effects.spawn('particles', c.scene, p, { recipe: SAHAMUTT_SOOT, rate: 10 + 4 * tier, seconds: ticks(32), height: 0.6 });
-  curseLight(c.scene, [1, 0.55, 0.2], extent, ticks(40), p, undefined, { attack: ticks(2), release: ticks(10), heightOffset: 0.8, flicker: { min: 0.75, max: 1.1, steps: 4 } });
+  skillFlash(c.scene, [1, 0.55, 0.2], extent, ticks(40), p, undefined, { attack: ticks(2), release: ticks(10), heightOffset: 0.8, flicker: { min: 0.75, max: 1.1, steps: 4 } });
 }
 
 /**
@@ -1636,7 +1620,7 @@ function neilGroundGrace(c: SkillContext, point: Vector3, tier: number): void {
   const at = new Vector3(point.x, point.y + 0.05, point.z);
   effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: [0.22, 0.03, 0.05], size: 2.6 + 0.4 * tier, seconds: ticks(50), fadeIn: 0.1, fadeTail: 0.4, flat: true });
   effects.spawn('particles', c.scene, at, { recipe: risingEmbersFor([1, 0.15, 0.2], 1.3), rate: 26, seconds: ticks(36), height: 0.1 });
-  curseLight(c.scene, NEIL_GROUND_TINT, 1.5 + 0.3 * tier, ticks(50), at, undefined, { attack: ticks(4), release: ticks(20), heightOffset: 0.6, floorGain: 0.5 });
+  skillFlash(c.scene, NEIL_GROUND_TINT, 1.5 + 0.3 * tier, ticks(50), at, undefined, { attack: ticks(4), release: ticks(20), heightOffset: 0.6, floorGain: 0.5 });
 }
 
 /** The nine bones Neil's red flare01 sprites sit on; 51 and 59 are also the blade blur's ends (ZzzObject.cpp:1719-1750). */
@@ -1783,7 +1767,7 @@ function pollutionGrace(c: SkillContext, point: Vector3): void {
   const at = new Vector3(point.x, point.y + 0.05, point.z);
   effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: scaleRGB(POLLUTION_TINT, 0.12), size: 5, seconds: ticks(160), fadeIn: 0.1, fadeTail: 0.2, flat: true });
   effects.spawn('particles', c.scene, at, { recipe: POLLUTION_MOTES, rate: 20, seconds: ticks(150), height: 0.1 });
-  curseLight(c.scene, POLLUTION_TINT, 2.5, ticks(160), at, undefined, { attack: ticks(15), release: ticks(30), heightOffset: 0.8, floorGain: 0.25, flicker: { min: 0.8, max: 1.05, steps: 4 } });
+  skillFlash(c.scene, POLLUTION_TINT, 2.5, ticks(160), at, undefined, { attack: ticks(15), release: ticks(30), heightOffset: 0.8, floorGain: 0.25, flicker: { min: 0.8, max: 1.05, steps: 4 } });
 }
 
 /**

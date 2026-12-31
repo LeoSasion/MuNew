@@ -20,7 +20,7 @@ import {
   after, atCaster, offset, sprite, particles, CAST_HEIGHT, flash, spiralRibbons, flashDrop, spiritBurst,
   addCritical, fireHit, shockRing, summonCircle, FIVE_SPREAD, multiShotVolley, slash, explosion, flying, perTick,
   arcHit, scatter, streamerFan, venomHit, holyCircle, TICK, ring, forTier, ARROW_SPEED, wizardCast, bolt, bomb,
-  weaponsOf, type SkillVisual, type Step, type SkillContext,
+  weaponsOf, lightOn, type SkillVisual, type Step, type SkillContext,
 } from './skillVisuals/shared';
 import { summonerSkills } from './skillVisuals/summoner';
 import { setBuffVisual, wizardSkills } from './skillVisuals/wizard';
@@ -375,24 +375,23 @@ export const SKILL_VISUALS: Partial<Record<number, SkillVisual>> = {
  */
 function shoot(scene: Scene, from: Vector3, skill: number, opts: ProjectileOptions): void {
   const model = opts.model?.model;
-  const head = from.clone();
-  const light = model
-    ? lighting.arrow(scene, skill, model, out => {
-        out.x = head.x;
-        out.y = head.y;
-        out.z = head.z;
-      })
-    : null;
-
+  const head = model ? from.clone() : null;
+  const light = model && head ? lighting.arrow(scene, skill, model, lightOn(head)) : null;
+  // Unlit projectiles already own their arrival/loss handlers. Skip the
+  // extra callbacks and the per-tick position copy when no light reads it.
+  if (!light || !head) {
+    effects.spawn('projectile', scene, from, opts);
+    return;
+  }
   effects.spawn('projectile', scene, from, {
     ...opts,
     trace: p => head.copyFrom(p),
     onArrive: at => {
-      light?.stop();
+      light.stop();
       opts.onArrive?.(at);
     },
     onLost: () => {
-      light?.stop();
+      light.stop();
       opts.onLost?.();
     },
   });
@@ -411,15 +410,12 @@ function fanArrows(at: Vector3, c: SkillContext, n: number, m: string, colour: R
   const base = Math.atan2(dx, dz);
   const own = SKILL_VISUALS[c.skill];
   const impact = (own && forTier(own).impact) ?? steelHit;
+  const model = { model: m, colour, scale };
+  const onArrive = (hit: Vector3) => impact(hit, c);
   for (let i = 0; i < n; i++) {
     const a = base + (typeof spread === 'number' ? (i - (n - 1) / 2) * spread : spread[i] ?? 0);
     const to = new Vector3(from.x + Math.sin(a) * dist, at.y + IMPACT_HEIGHT * 0.5, from.z + Math.cos(a) * dist);
-    shoot(c.scene, from, c.base, {
-      to,
-      speed: ARROW_SPEED,
-      model: { model: m, colour, scale },
-      onArrive: hit => impact(hit, c),
-    });
+    shoot(c.scene, from, c.base, { to, speed: ARROW_SPEED, model, onArrive });
   }
 }
 

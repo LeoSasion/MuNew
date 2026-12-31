@@ -16,6 +16,9 @@ import type { ShroudOptions } from '../../effects/shroud';
 import type { SpiritSwarmOptions } from '../../effects/spiritSwarm';
 import type { SpriteOptions } from '../../effects/sprite';
 import { Vector3, type Scene } from '../../libs/babylon/exports';
+import { lighting } from '../../lighting';
+import type { LightRecipe, LightSource } from '../../lighting/lightSource';
+import { effectLight } from '../../lighting/recipes';
 import { weather } from '../../weather';
 import { heldWeapons } from '../chaosCastleUnit';
 import { tierIndex } from '../lightingQuality';
@@ -318,7 +321,7 @@ export const bodyFire = (tickCount: number, perTick: number): Step =>
     if (bones <= 1) return;
 
     for (let i = 0; i < perTick; i++) {
-      const bone = Math.floor(Math.random() * (bones - 1));
+      const bone = randInt(bones - 1);
       effects.spawn('sprite', c.scene, bonePos(c.caster, bone, new Vector3()), {
         texture: TEX.fire,
         colour: RGBS.fire,
@@ -544,16 +547,29 @@ export function humTurn(a: number, to: number, d: number): number {
   return Math.abs(diff) <= d ? a + diff : a + Math.sign(diff) * d;
 }
 
-/** A point source as the lighting layer's follow callback. */
-export const lightFollow = (src: PointSource): ((out: { x: number; y: number; z: number }) => void) => {
-  const p = new Vector3();
-  return out => {
-    src(p);
-    out.x = p.x;
-    out.y = p.y;
-    out.z = p.z;
-  };
+type LightPoint = { x: number; y: number; z: number };
+
+/** Read a moving point each frame. An optional source updates the same scratch vector in place. */
+export const lightOn = (p: Vector3, update?: PointSource) => (out: LightPoint): void => {
+  update?.(p);
+  out.x = p.x;
+  out.y = p.y;
+  out.z = p.z;
 };
+
+export const lightFollow = (src: PointSource) => lightOn(new Vector3(), src);
+
+/** Summons and curses start at the cast position. Only moving lights need a scratch vector. */
+export function skillFlash(
+  scene: Scene, colour: RGB, extent: number, seconds: number, at: Vector3,
+  follow?: PointSource, extra?: Partial<LightRecipe>
+): LightSource {
+  const { x, y, z } = at;
+  return lighting.flash(scene, effectLight(colour, extent, seconds, extra), {
+    position: { x, y, z },
+    follow: follow ? lightOn(at.clone(), follow) : undefined,
+  });
+}
 
 /**
  * `step` once the caster's `action` reaches clip key `key` (`IsAttackImpactFrame`, or Rageful Blow's
@@ -590,16 +606,19 @@ export function magicScrew(param: number, rate: number, ms: number, out: Vector3
   const a = (i + 55555) * 0.048 * rate;
   const b = i * 0.0613 * rate;
   const c = (i + 11111) * 0.1113 * rate;
-  const x = Math.sin(a) * Math.cos(b);
-  const y = Math.sin(a) * Math.sin(b);
+  const sa = Math.sin(a);
+  const x = sa * Math.cos(b);
+  const y = sa * Math.sin(b);
   const z = Math.cos(a);
-  return out.set(Math.cos(c) * y - Math.sin(c) * z, x, Math.sin(c) * y + Math.cos(c) * z);
+  const sc = Math.sin(c);
+  const cc = Math.cos(c);
+  return out.set(cc * y - sc * z, x, sc * y + cc * z);
 }
 
 // Enhanced and Ultra: each runs the Classic step above untouched and adds to it.
 
 /** A skill light's anchor held on one point, copied when the light is made. */
-export const lightAt = (p: Vector3): ((out: { x: number; y: number; z: number }) => void) => {
+export const lightAt = (p: Vector3): ((out: LightPoint) => void) => {
   const { x, y, z } = p;
   return out => {
     out.x = x;

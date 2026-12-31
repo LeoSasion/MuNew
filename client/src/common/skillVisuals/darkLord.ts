@@ -925,7 +925,7 @@ function groundStone(at: Vector3, c: SkillContext, hd = false): void {
   const second = Math.random() < 0.5;
   model({
     model: second ? MODEL.groundStone2 : MODEL.groundStone,
-    scale: (second ? 1 : 1.2) + Math.floor(Math.random() * 30) / 100,
+    scale: (second ? 1 : 1.2) + randInt(30) / 100,
     yaw: Math.random() * Math.PI * 2,
     seconds: ticks(40),
     holdLast: true,
@@ -964,12 +964,12 @@ const quakeCracks = (b: Vector3, hd = false): Step => (_at, c) => {
   const ang = [0, 0, 0, 0, 0];
   let count = 0;
   for (let j = 0; j < 4; j++) {
-    const step = cm(85 + Math.floor(Math.random() * 15));
-    if (j >= 3) count = Math.floor(Math.random() * 32768);
+    const step = cm(85 + randInt(15));
+    if (j >= 3) count = randInt(32768);
     for (let i = 0; i < 5; i++) {
-      const turn = 50 + Math.floor(Math.random() * 30);
+      const turn = 50 + randInt(30);
       ang[i] += count % 2 === 0 ? turn : -turn;
-      const heading = ang[i] + i * (62 + Math.floor(Math.random() * 10));
+      const heading = ang[i] + i * (62 + randInt(10));
       const p = muRotated(pos[i], heading, step);
       p.y = groundAt(p.x, p.z, b.y) + cm(3);
       pos[i] = p;
@@ -1006,14 +1006,14 @@ const quakeBurstOf = (hd: boolean): Step => (_at, c) => {
   model({ model: MODEL.earthQuake2, scale: 1.5, seconds: ticks(20), life: quakeGlow(20), scrollU: QUAKE_SCROLL, follow: sinking(b, 20, 5) })(b, c);
   quakeChips(b, 11, 5, 10, hd)(b, c);
   // EarthQuake01 while LifeTime > 15 and a multiple of 3 (ZzzEffect.cpp:7109-7112).
-  for (let lt = 33; lt > 15; lt -= 3) delay(ticks(35 - lt), () => earthQuake((Math.floor(Math.random() * 8) - 4) * 0.1));
-  const sub = Math.floor(Math.random() * 100);
+  for (let lt = 33; lt > 15; lt -= 3) delay(ticks(35 - lt), () => earthQuake((randInt(8) - 4) * 0.1));
+  const sub = randInt(100);
   for (let i = 0; i < 5; i++) {
-    const p = muRotated(b, sub + i * 72, cm(100 + Math.floor(Math.random() * 150)));
+    const p = muRotated(b, sub + i * 72, cm(100 + randInt(150)));
     if (!openGround(p.x, p.z)) continue;
     p.y = groundAt(p.x, p.z, b.y) + cm(3);
-    const scale = (40 + Math.floor(Math.random() * 50)) / 100;
-    const yaw = muYaw(45 + Math.floor(Math.random() * 30) - 15);
+    const scale = (40 + randInt(50)) / 100;
+    const yaw = muYaw(45 + randInt(30) - 15);
     model({ model: MODEL.earthQuake4, scale, yaw, seconds: ticks(35), life: quakeFade(35), follow: sinking(p, 35, 10) })(p, c);
     model({ model: MODEL.earthQuake5, scale, yaw, seconds: ticks(40), life: quakeGlow(40), scrollU: QUAKE_SCROLL, follow: sinking(p, 40, 15) })(p, c);
     quakeChips(p, 11, 25, 15, hd)(p, c);
@@ -1034,7 +1034,7 @@ const earthshakeOf = (hd: boolean): Step => (at, c) => {
         lit = true;
       }
       // Horse keys 8-9.5 jolt the camera every frame (GOBoid.cpp:762).
-      earthQuake((Math.floor(Math.random() * 3) - 3) * 0.7);
+      earthQuake((randInt(3) - 3) * 0.7);
     })(at, c);
   }
   after(ticks(QUAKE_BURST), quakeBurstOf(hd))(at, c);
@@ -1146,8 +1146,8 @@ const teleportHand = teleportHandOf(false);
  */
 function blueStreak(at: Vector3, c: SkillContext, hd = false): void {
   const p = muRotated(at, Math.random() * 360, cm(Math.random() * 200));
-  const wait = Math.floor(Math.random() * 50);
-  const d0 = 35 + Math.floor(Math.random() * 20);
+  const wait = randInt(50);
+  const d0 = 35 + randInt(20);
   delay(ticks(wait), () => {
     const t0 = fxNow();
     const top = p.y + 6;
@@ -1234,7 +1234,7 @@ const sparkChargeOf = (hd: boolean): Step => (_at, c) => {
       if (hd && j === 0 && i % 2 === 0) particles({ recipe: SPIKE_CHIPS, count: 2 })(h, c);
       effects.spawn('sprite', c.scene, h, {
         texture: TEX.shiny2,
-        size: cm(32) * (8 + Math.floor(Math.random() * 8)) * 0.2,
+        size: cm(32) * (8 + randInt(8)) * 0.2,
         aspect: 2,
         seconds: TICK,
         rotation: Math.random() * Math.PI * 2,
@@ -1331,7 +1331,7 @@ const sparkBoltOf = (hd: boolean): Step => (_at, c) => {
   for (let n = 0; n < FORCE_TAILS; n++) main.push(axis(n));
   effects.spawn('path', c.scene, s, { ...base, points: main, width: cm(250), seconds: ticks(20), life: forceLife(20) });
   for (const sign of [1, 1, -1, -1]) {
-    const wait = sign > 0 ? 2 + Math.floor(Math.random() * 3) : 0;
+    const wait = sign > 0 ? 2 + randInt(3) : 0;
     const points: Vector3[] = [];
     for (let n = 0; n < FORCE_TAILS; n++) {
       const r = cm(80 - 2.5 * n) * sign;
@@ -1550,7 +1550,7 @@ function critFlares(scene: Scene, e: Entity, hand: CritHand): void {
  */
 export function critPulse(scene: Scene, e: Entity): void {
   if (!e.charAppearance || e.buffs?.has(CLOAKING) || entityGone(e)) return;
-  const card = Math.floor(Math.random() * 20) === 0;
+  const card = randInt(20) === 0;
   // PKKey is the weapon type, and it stays set once a bow was seen (right hand first).
   let bow = false;
   const hd = tierIndex() >= ENHANCED_TIER;
@@ -1768,7 +1768,7 @@ const chaoticStars: Step = (_at, c) => {
       if (k !== tick) {
         tick = k;
         const n = (c.caster.modelObject?.gltf?.skeleton?.bones.length ?? 0) - 1;
-        bone = n > 0 ? Math.floor(Math.random() * n) : 0;
+        bone = n > 0 ? randInt(n) : 0;
       }
       bonePos(c.caster, bone, out, CAST_HEIGHT);
       const f = forwardOf(entityYaw(c.caster));
@@ -1851,18 +1851,18 @@ const DESAIR_DROPS = [2, 12, 22, 32, 42] as const;
 
 /** MODEL_FEATHER sub2/3 (ZzzEffect.cpp:4692-4730, :8350-8395): dark, +-40 cm off the bird, any angle, 100 ticks, alpha, light and size x0.97 a tick. */
 function chaoticFeather(c: SkillContext, at: Vector3): void {
-  const jitter = (): number => cm((Math.floor(Math.random() * 20) - 10) * 4);
-  const angle = (): number => Math.floor(Math.random() * 360);
+  const jitter = (): number => cm((randInt(20) - 10) * 4);
+  const angle = (): number => randInt(360);
   model({
     model: MODEL.feather,
     blend: 'subtract',
     colour: RGBS.white,
-    scale: 1.4 * (1 + (Math.floor(Math.random() * 20) - 10) * 0.03),
+    scale: 1.4 * (1 + (randInt(20) - 10) * 0.03),
     grow: Math.pow(0.97, 100),
-    alpha: 0.6 + Math.floor(Math.random() * 10) * 0.02,
+    alpha: 0.6 + randInt(10) * 0.02,
     seconds: ticks(100),
     life: p => Math.pow(0.97, 200 * p),
-    spin: (Math.floor(Math.random() * 10) - 5) * 25 * DEG,
+    spin: (randInt(10) - 5) * 25 * DEG,
     ...muAngle(angle(), angle(), angle()),
   })(new Vector3(at.x + jitter(), at.y + jitter(), at.z + jitter()), c);
 }
@@ -1876,14 +1876,14 @@ function chaoticFeather(c: SkillContext, at: Vector3): void {
 function chaoticGhost(c: SkillContext, feet: Vector3, yaw: number, hd = false): void {
   const life = Math.random() < 0.5 ? 67 : 75;
   const moves = life + 1;
-  const v = cm(40 + Math.floor(Math.random() * 20));
-  const width = cm(20 + Math.floor(Math.random() * 200) + 1);
-  const carrier = Math.floor(Math.random() * 3) < 2;
+  const v = cm(40 + randInt(20));
+  const width = cm(20 + randInt(200) + 1);
+  const carrier = randInt(3) < 2;
   const xs = new Float32Array(moves + 1);
   const zs = new Float32Array(moves + 1);
-  xs[0] = feet.x + cm(-119 + Math.floor(Math.random() * 240));
+  xs[0] = feet.x + cm(-119 + randInt(240));
   zs[0] = feet.z;
-  const y = feet.y + cm(49 + Math.floor(Math.random() * 60));
+  const y = feet.y + cm(49 + randInt(60));
   let a = yaw;
   for (let k = 0; k < moves; k++) {
     xs[k + 1] = xs[k] + Math.sin(a) * v;
@@ -1931,12 +1931,12 @@ const chaoticGhosts = chaoticGhostsOf(false);
  * `LifeTime -= 4` is not ported.
  */
 function cludPuff(c: SkillContext, at: Vector3): void {
-  const life = 24 + Math.floor(Math.random() * 16);
-  const turn = Math.floor(Math.random() * 360) * DEG;
-  const side = (Math.floor(Math.random() * 60) - 30) * 0.1 * 3;
+  const life = 24 + randInt(16);
+  const turn = randInt(360) * DEG;
+  const side = (randInt(60) - 30) * 0.1 * 3;
   const vx = cm(-Math.sin(turn) * side);
   const vz = cm(Math.cos(turn) * side);
-  let g = 6 + Math.floor(Math.random() * 16);
+  let g = 6 + randInt(16);
   const xs = new Float32Array(life + 1);
   const ys = new Float32Array(life + 1);
   const zs = new Float32Array(life + 1);
@@ -1962,7 +1962,7 @@ function cludPuff(c: SkillContext, at: Vector3): void {
     const u = f - k;
     return out.set(xs[k] + (xs[k + 1] - xs[k]) * u, ys[k] + (ys[k + 1] - ys[k]) * u, zs[k] + (zs[k + 1] - zs[k]) * u);
   };
-  const size = cm(64 * (4 + Math.floor(Math.random() * 4)) * 0.1 * 1.5);
+  const size = cm(64 * (4 + randInt(4)) * 0.1 * 1.5);
   // glColor clamps the coverage at 1, so it only fades over the last 16 ticks.
   effects.spawn('sprite', c.scene, at, { texture: TEX.clud, blend: 'subtract', cover: 1, size, seconds: ticks(life), fadeTail: Math.min(1, (16 * 1.02) / life), follow });
 }
