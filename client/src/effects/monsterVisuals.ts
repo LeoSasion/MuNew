@@ -322,10 +322,8 @@ const deathBeamKnightWings = (): Emitter[] => {
   const out: Emitter[] = [];
   const lick = (entry: number, scale: number, every = 1) =>
     out.push(bone(every, FLAME_LICK, VEC_LIST[entry], { scale }));
-  WING_LEFT.forEach((entry, i) => lick(entry, i >= 11 ? 0.5 : 1));
-  WING_RIGHT.forEach((entry, i) => lick(entry, i >= 11 ? 0.5 : 1));
-  for (const entry of ARM_LEG_LEFT) lick(entry, 0.6);
-  for (const entry of ARM_LEG_RIGHT) lick(entry, 0.6);
+  for (const wing of [WING_LEFT, WING_RIGHT]) wing.forEach((entry, i) => lick(entry, i >= 11 ? 0.5 : 1));
+  for (const limb of [ARM_LEG_LEFT, ARM_LEG_RIGHT]) for (const entry of limb) lick(entry, 0.6);
   lick(30, 1.3, 2);
   lick(1, 0.5, 2);
   return out;
@@ -558,6 +556,7 @@ export function monsterVisualCount(): number {
 
 const tmp = new Vector3();
 const tmpLocal = new Vector3();
+const origin = [0, 0, 0] as const;
 
 const scatter = (v: number) => (Math.random() * 2 - 1) * v;
 
@@ -573,28 +572,39 @@ function boneSource(e: Entity, at: number): PointSource {
   return out => bonePos(e, at, out);
 }
 
-type Frame = {
-  readonly action: A | undefined;
-  readonly frame: number;
-  readonly prevFrame: number;
-  readonly alive: boolean;
-};
+// Only active emitters need a tick. Resolve recipe variants once per immutable
+// row; a map switch can still choose the Devias sheet at emission time.
+type Step = Exclude<Emitter, { kind: 'bolts' | 'halo' | 'mark' }>;
+const schedules = new WeakMap<MonsterVisual, { steps: Step[]; animated: boolean }>();
 
-function open(gate: Gate | undefined, f: Frame): boolean {
-  if (!gate) return true;
-  if (gate.alive && !f.alive) return false;
-  if (
-    gate.action &&
-    (f.action === undefined || !gate.action.includes(f.action))
-  )
-    return false;
-  if (
-    gate.frames &&
-    !gate.frames.some(([a, b]) => inWindow(f.prevFrame, f.frame, a, b))
-  ) {
-    return false;
+function schedule(row: MonsterVisual) {
+  const existing = schedules.get(row);
+  if (existing) return existing;
+  const steps: Step[] = [];
+  let animated = false;
+  for (const em of row) {
+    if (em.kind === 'mark' || em.kind === 'halo' || em.kind === 'bolts') continue;
+    if ('gate' in em && em.gate?.frames) animated = true;
+    if (em.kind === 'body') steps.push({
+      ...em, recipe: variant(em.recipe, em.colour),
+      devias: em.devias && variant(em.devias, em.colour),
+    });
+    else if (em.kind === 'bone' || em.kind === 'bones') steps.push({
+      ...em, recipe: variant(em.recipe, em.colour, em.kind === 'bone' ? em.scale : undefined),
+    });
+    else steps.push(em);
   }
-  return true;
+  const result = { steps, animated };
+  schedules.set(row, result);
+  return result;
+}
+
+function open(gate: Gate, alive: boolean, action: A | undefined, prev: number, frame: number): boolean {
+  if (gate.alive && !alive) return false;
+  if (gate.action && (action === undefined || !gate.action.includes(action))) return false;
+  if (!gate.frames) return true;
+  for (const [a, b] of gate.frames) if (inWindow(prev, frame, a, b)) return true;
+  return false;
 }
 
 function boneCount(e: Entity): number {
@@ -603,41 +613,20 @@ function boneCount(e: Entity): number {
 }
 
 /** One tick of one emitter, the 1/every roll already won. */
-function emit(scene: Scene, e: Entity, em: Emitter, f: Frame): void {
+function emit(scene: Scene, e: Entity, em: Step): void {
   switch (em.kind) {
     case 'body': {
-      if (!open(em.gate, f)) return;
-      const recipe = variant(
-        em.devias && currentMap === ENUM_WORLD.WD_2DEVIAS
-          ? em.devias
-          : em.recipe,
-        em.colour
-      );
+      const recipe = em.devias && currentMap === ENUM_WORLD.WD_2DEVIAS ? em.devias : em.recipe;
       for (let i = 0; i < (em.count ?? 1); i++) {
         emitBurst(scene, recipe, boxed(e, em.box, tmp), 1);
       }
       return;
     }
-    case 'bone': {
-      if (!open(em.gate, f)) return;
-      const local = em.local ?? [0, 0, 0];
-      tmpLocal.set(local[0] / TILE_CM, local[1] / TILE_CM, local[2] / TILE_CM);
-      boneLocalPos(e, em.bone, tmpLocal, tmp);
-      emitBurst(scene, variant(em.recipe, em.colour, em.scale), tmp, 1);
-      return;
-    }
     case 'bones': {
-      if (!open(em.gate, f)) return;
       const n = boneCount(e);
       if (n <= 0) return;
-      const recipe = variant(em.recipe, em.colour);
       for (let i = 0; i < em.count; i++) {
-        emitBurst(
-          scene,
-          recipe,
-          bonePos(e, Math.floor(Math.random() * n), tmp),
-          1
-        );
+        emitBurst(scene, em.recipe, bonePos(e, Math.floor(Math.random() * n), tmp), 1);
       }
       return;
     }
@@ -675,11 +664,15 @@ function emit(scene: Scene, e: Entity, em: Emitter, f: Frame): void {
       }
       return;
     }
+    case 'bone':
     case 'sparks': {
-      if (!open(em.gate, f)) return;
-      const local = em.local ?? [0, 0, 0];
+      const local = em.local ?? origin;
       tmpLocal.set(local[0] / TILE_CM, local[1] / TILE_CM, local[2] / TILE_CM);
       boneLocalPos(e, em.bone, tmpLocal, tmp);
+      if (em.kind === 'bone') {
+        emitBurst(scene, em.recipe, tmp, 1);
+        return;
+      }
       for (let i = 0; i < em.tries; i++) {
         if (Math.random() >= 1 / em.every) continue;
         const pitch =
@@ -715,9 +708,6 @@ function emit(scene: Scene, e: Entity, em: Emitter, f: Frame): void {
       }
       return;
     }
-    case 'bolts':
-      // Spawned once at start; nothing per tick.
-      return;
   }
 }
 
@@ -736,7 +726,8 @@ export function visualMonster(
 
   let bank = 0;
   let ticks = 0;
-  let prevFrame = -1;
+  let frame = -1;
+  const { steps, animated } = schedule(row);
   let stopped = false;
   const children: EffectHandle[] = [];
 
@@ -797,6 +788,7 @@ export function visualMonster(
   return live.push({
     update(dt) {
       if (entityGone(e)) return false;
+      if (!steps.length) return true;
 
       bank += dt;
       let due = 0;
@@ -810,36 +802,18 @@ export function visualMonster(
       // Off screen it costs nothing, and the bank has already been paid.
       if (!model.Ready || model.OutOfView) return true;
 
-      const frame = model.actionFrame();
-      const f: Frame = {
-        // An NPC has no `monsterAnimation`; its idle is the model's action 0.
-        action: e.monsterAnimation?.action ?? (model.CurrentAction as A),
-        frame,
-        prevFrame,
-        alive: !e.dying,
-      };
-      prevFrame = frame;
-
+      const prev = frame;
+      if (animated) frame = model.actionFrame();
+      // An NPC has no monsterAnimation; its idle is the model's action 0.
+      const action = e.monsterAnimation?.action ?? (model.CurrentAction as A);
+      const alive = !e.dying;
       for (let t = 0; t < due; t++) {
         ticks++;
-        for (const em of row) {
-          if (em.kind === 'appear') {
-            if (ticks <= em.ticks) emit(scene, e, em, f);
-            continue;
-          }
-          // A mark is not re-made on a tick: it was started with the body.
-          if (em.kind === 'mark') continue;
-          // A halo is, but on every one of them rather than a roll.
-          if (em.kind === 'halo') {
-            emit(scene, e, em, f);
-            continue;
-          }
-          if (em.kind === 'bolts' || em.kind === 'blood') {
-            if (em.kind === 'blood' && Math.random() < 1 / em.every)
-              emit(scene, e, em, f);
-            continue;
-          }
-          if (Math.random() < 1 / em.every) emit(scene, e, em, f);
+        for (const em of steps) {
+          // Roll before gating, including every=1. Preserve the random sequence.
+          if (em.kind === 'appear' ? ticks > em.ticks : Math.random() >= 1 / em.every) continue;
+          if ('gate' in em && em.gate && !open(em.gate, alive, action, prev, frame)) continue;
+          emit(scene, e, em);
         }
       }
       return true;
