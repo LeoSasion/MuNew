@@ -57,16 +57,14 @@ function usable(url: string, prefs: Preferences) {
 }
 
 type Original = { url: string; gzip: boolean; compressed?: boolean };
-type AssetJob = {
-  url: string;
-  bytes: number;
-  // An optimized request may replace many files, even across map groups.
-  // If it fails each original is needed again.
-  hash?: string;
+// A URL only needs deduplication tables once a second row references it.
+type SharedJob = {
   originals: Map<string, Original>;
   groups: Set<string>;
   catalogs: Set<string>;
 };
+type AssetJob = { url: string; bytes: number; hash?: string } &
+  ({ original: Original; group?: string; catalog?: string } | SharedJob);
 
 // HD groups already own their aliases; a shared model's originals are
 // tracked in models. Neither needs three empty collections per request.
@@ -123,14 +121,31 @@ export function downloadPlan(
   const catalogs = new Map<string, Variant>();
   const costs = new Map<string, number>();
   const table = index.variants ?? [];
-  const seen = new Set<string>();
+  const estimated = estimate ? new Set<string>() : undefined;
   let total = 0, listBytes = 0;
 
-  function add(url: string, bytes: number): AssetJob {
-    const existing = jobs.get(url);
-    if (existing && 'originals' in existing) return existing;
-    const job: AssetJob = { url, bytes, originals: new Map(), groups: new Set(), catalogs: new Set() };
-    jobs.set(url, job);
+  function first(url: string) {
+    if ((estimated ?? jobs).has(url)) return false;
+    estimated?.add(url);
+    return true;
+  }
+
+  function add(url: string, bytes: number, original: Original, group?: string, catalog?: string): AssetJob {
+    let job = jobs.get(url);
+    if (!job || 'urls' in job || 'modelPart' in job) {
+      const single = { url, bytes, original, group, catalog };
+      jobs.set(url, single);
+      return single;
+    }
+    if ('original' in job) {
+      job = { url, bytes: job.bytes, hash: job.hash, originals: new Map([[job.original.url, job.original]]),
+        groups: new Set(job.group === undefined ? [] : [job.group]),
+        catalogs: new Set(job.catalog ? [job.catalog] : []) };
+      jobs.set(url, job);
+    }
+    job.originals.set(original.url, original);
+    if (group !== undefined) job.groups.add(group);
+    if (catalog) job.catalogs.add(catalog);
     return job;
   }
 
@@ -182,9 +197,8 @@ export function downloadPlan(
           members.set(catalog, manifest[1]);
           for (const [path, size] of parts) {
             members.set(path, size);
-            if (seen.has(path)) continue;
+            if (!first(path)) continue;
             total += size;
-            seen.add(path);
             if (!estimate) jobs.set(path, { url: path, bytes: size, modelPart: true });
           }
           if (!estimate) models.set(url, { url, gzip, compressed: !!packed || legacyCompressed(url),
@@ -206,16 +220,11 @@ export function downloadPlan(
           if (catalog || variant[2] == null) [path, cost] = variant;
         }
         members.set(path, cost);
-        if (!seen.has(path)) {
-          seen.add(path);
-          total += cost;
-        }
+        if (first(path)) total += cost;
         if (estimate) continue;
-        const job = add(path, cost);
+        const job = add(path, cost, { url, gzip, compressed: !!packed || (!!group.updates && legacyCompressed(url)) },
+          group.id, catalog);
         if (variant && path === variant[0]) job.hash = variant[3];
-        job.groups.add(group.id);
-        if (catalog) job.catalogs.add(catalog);
-        job.originals.set(url, { url, gzip, compressed: !!packed || (!!group.updates && legacyCompressed(url)) });
       }
     }
     let cost = (group.iconList?.[1] ?? 0) + updateBytes;
@@ -237,9 +246,7 @@ export function downloadPlan(
     const gzip = prefs.gzip && legacyCompressed(url);
     const path = gzip ? url + '.gz' : url;
     if (jobs.has(path)) continue;
-    const job = add(path, 0);
-    job.originals.set(url, { url, gzip });
-    added.push(job);
+    added.push(add(path, 0, { url, gzip }));
   }
   if (added.length && Number.isSafeInteger(extraBytes) && extraBytes > 0) {
     const average = Math.floor(extraBytes / added.length);

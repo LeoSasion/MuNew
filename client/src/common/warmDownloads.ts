@@ -136,16 +136,17 @@ export async function warmDownloads(
   // now-deferred file. Keep verified hits, retire stale entries without
   // downloading the replacement until it is actually requested.
   if (plan.deferred.size && !signal.aborted) {
-    const paths = new Set<string>();
+    let paths = plan.deferred;
     const base = globalThis.document?.baseURI;
     if (base && cache.keys) {
+      paths = new Set<string>();
       const names = new Map<string, string>();
       for (const path of plan.deferred) names.set(new URL(path, base).href, path);
       for (const key of await cache.keys()) {
         const path = names.get(key.url.replace(/\.gz$/, ''));
         if (path) paths.add(path);
       }
-    } else for (const path of plan.deferred) paths.add(path);
+    }
     await workers(paths.values(), async path => {
       if (!revisions.has(path)) return;
       await discardStale(path, revisions, cache, signal);
@@ -195,10 +196,10 @@ export async function warmDownloads(
 
   // Check previous builds before dispatching shared chunks. A dependency
   // remains necessary while even one uncached GLB on any map needs it.
-  const already = new Map<string, string>();
-  const needed = new Map<string, Set<string>>();
+  // A saved original has a cache path. A reconstructed model needs no
+  // original, but must still skip every dependency of the current recipe.
+  const already = new Map<string, string | undefined>();
   const catalogs = new Map<string, string[]>();
-  const reused = new Set<string>();
   await workers(plan.models.values(), async model => {
     const path = model.gzip ? model.url + '.gz' : model.url;
     if (await currentAsset(path, revisions, cache, signal).catch(() => false)) {
@@ -216,18 +217,21 @@ export async function warmDownloads(
       if (!await store(url, bytes, hash)) missing.add(url);
       else if (urls && hash && !signal.aborted) {
         const hits = await reuseModels(cache, url, hash, urls, oldCatalogs.get(url), signal).catch(() => []);
-        for (const path of hits) reused.add(path);
+        for (const path of hits) already.set(path, undefined);
       }
       oldCatalogs.delete(url);
     }
     if (!signal.aborted) credit(bytes);
   });
+  // A chunk can serve several maps. After their indexes settle we only
+  // need two facts, even if thousands of models reference the same image.
+  const useChunk = 1, useOriginal = 2;
+  const needed = new Map<string, number>();
   for (const model of plan.models.values()) {
-    if (already.has(model.url) || reused.has(model.url)) continue;
+    if (already.has(model.url)) continue;
+    const mode = missing.has(model.catalog) ? useOriginal : useChunk;
     for (const part of model.parts) {
-      let users = needed.get(part);
-      if (!users) needed.set(part, users = new Set());
-      users.add(model.catalog);
+      needed.set(part, (needed.get(part) ?? 0) | mode);
     }
   }
 
@@ -253,8 +257,6 @@ export async function warmDownloads(
     return true;
   }
 
-  const unavailable = new Set<string>();
-  const pending = new Set<string>();
   await workers(plan.jobs.values(), async job => {
     if ('urls' in job) {
       if (await warmHD(job, cache, signal)) credit(job.bytes);
@@ -262,43 +264,41 @@ export async function warmDownloads(
       return;
     }
     if ('modelPart' in job) {
-      const users = needed.get(job.url);
-      let usable = false, fallback = false;
-      if (users) for (const url of users) {
-        if (missing.has(url)) fallback = true;
-        else usable = true;
-      }
-      if (users && (!usable || !await store(job.url, job.bytes))) unavailable.add(job.url);
-      if (unavailable.has(job.url) || fallback) pending.add(job.url);
-      else if (!signal.aborted) credit(job.bytes);
+      const mode = needed.get(job.url) ?? 0;
+      if ((mode & useChunk) && !await store(job.url, job.bytes)) needed.set(job.url, useOriginal);
+      else if (!(mode & useOriginal) && !signal.aborted) credit(job.bytes);
       return;
     }
+    const single = 'original' in job;
     let available = true;
-    for (const url of job.catalogs) if (missing.has(url)) { available = false; break; }
+    if (single) available = !job.catalog || !missing.has(job.catalog);
+    else for (const url of job.catalogs) if (missing.has(url)) { available = false; break; }
     if (available) available = await store(job.url, job.bytes, job.hash);
     let ok = true;
-    for (const original of job.originals.values()) {
+    if (single) ok = await finish(job.original, available, job.url);
+    else for (const original of job.originals.values()) {
       if (!await finish(original, available, job.url)) ok = false;
     }
     if (signal.aborted) return;
     if (ok) credit(job.bytes);
     else {
       failed.add(job.url);
-      for (const group of job.groups) incomplete.add(group);
+      if (single) {
+        if (job.group !== undefined) incomplete.add(job.group);
+      } else for (const group of job.groups) incomplete.add(group);
     }
   });
 
   await workers(plan.models.values(), async model => {
-    const missingPart = model.parts.find(path => unavailable.has(path));
-    const previous = already.get(model.url);
-    const available = !!previous || reused.has(model.url) || (!missing.has(model.catalog) && !missingPart);
-    if (!await finish(model, available, previous) && !signal.aborted) {
+    const missingPart = model.parts.find(path => needed.get(path) === useOriginal);
+    const available = already.has(model.url) || (!missing.has(model.catalog) && !missingPart);
+    if (!await finish(model, available, already.get(model.url)) && !signal.aborted) {
       incomplete.add(model.group);
       failed.add(missingPart ?? model.parts[0]);
     }
   });
-  for (const path of pending) {
-    if (!signal.aborted && !failed.has(path)) credit(plan.jobs.get(path)!.bytes);
+  for (const [path, mode] of needed) {
+    if ((mode & useOriginal) && !signal.aborted && !failed.has(path)) credit(plan.jobs.get(path)!.bytes);
   }
   return { failed, incomplete };
 }

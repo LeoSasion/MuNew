@@ -106,6 +106,41 @@ test('same revision bytes share a list, including detached icons and empty files
   assert.equal(calls.length, 4);
 });
 
+test('a later range uses its own digest after a plain file and a gzip sidecar', async t => {
+  const { group, warm, stored, calls } = fixture(t);
+  const first = Buffer.from('first');
+  const old = Buffer.alloc(3 * BLOCK, 3);
+  const edited = Buffer.from(old);
+  edited[BLOCK + 7]++;
+  stored.set(other + '.gz', gzipSync(first));
+  stored.set(tile, old);
+  const result = await warm([group([[other, first, gzipSync(first)], [tile, edited]])]);
+  assert.equal(result.failed.size, 0);
+  assert.deepEqual(calls.slice(1), [[tile, `bytes=${BLOCK}-${2 * BLOCK - 1}`]]);
+  assert.deepEqual(stored.get(tile), edited);
+});
+
+test('only shared jobs allocate alias tables and report all owners of a failed request', async t => {
+  const row = id => ({ id, dirs: [['./', [['missing', 15, 7]]]] });
+  const groups = [row('one'), row('two'), row('three'), { id: 'ok', dirs: [['./', [['solo', 4]]]] }];
+  const make = estimate => downloadPlan({}, groups, { gzip: true }, () => false, { estimate });
+  const plan = make(false);
+  assert.equal(plan.total, 11);
+  assert.deepEqual(plan.costs, make(true).costs);
+  assert.ok(!Object.values(plan.jobs.get('./solo')).some(x => x instanceof Set || x instanceof Map));
+  const calls = [], progress = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    return url === './solo' ? new Response('solo') : new Response(null, { status: 404 });
+  });
+  const cache = { match: async () => undefined, put: async () => {} };
+  const run = await warmDownloads(plan, cache, new AbortController().signal, 3, n => progress.push(n));
+  assert.deepEqual(calls.sort(), ['./missing', './missing.gz', './solo']);
+  assert.deepEqual(run.incomplete, new Set(['one', 'two', 'three']));
+  assert.deepEqual(run.failed, new Set(['./missing.gz']));
+  assert.deepEqual(progress, [4]);
+});
+
 test('fetches only merged changed ranges, including a short last block, over HTTP', async t => {
   const http = globalThis.fetch;
   const { group, warm, stored, read, calls, net } = fixture(t);
