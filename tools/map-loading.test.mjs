@@ -51,7 +51,7 @@ async function setup(t, shared = false) {
     skills: system, combat: system, quests: system, sound: system,
     disposeGrassField: noop, disposePropBatches: noop, disposeEffectLights: noop,
     disposeEffectParticles: noop, resetTerrainMask: noop, setShadowWorld: noop,
-    evictWorldMinimaps: noop, prefetchWorldMinimap: noop, evictContainers: noop,
+    evictWorldMinimaps: noop, prefetchWorldMinimap: noop, evictContainers: noop, trimActorModels: noop,
     sharedModelsEnabled: shared, warmModelCatalog: noop, gameVersion: { data: { assets: './game-assets/' } },
     primeMapBody: async (world, type) => [world, type],
     applyMapObjectFixups: noop, propBatchingActive: () => true,
