@@ -14,7 +14,7 @@ const panels = [
   ['Pant', 'lower2_15m', 'mantle'],
 ];
 const files = panels.flatMap(([, , name]) =>
-  (name === 'mantle' ? [''] : ['', '-emit', '-normal', '-mr']).map(s => name + s + '.webp'));
+  (name === 'mantle' ? ['', '-emit'] : ['', '-emit', '-normal', '-mr']).map(s => name + s + '.webp'));
 
 test('the six Dark Soul panels ship a complete WebP set', () => {
   assert.deepEqual(readdirSync(maps).filter(f => f.endsWith('.webp')).sort(), [...files].sort());
@@ -24,6 +24,21 @@ test('the six Dark Soul panels ship a complete WebP set', () => {
     assert.equal(data.readUInt32LE(4) + 8, data.length, file);
     assert.match(data.toString('ascii', 8, 16), /^WEBPVP8[ LX]$/, file);
     assert.ok(data.length >= 30, file);
+  }
+});
+
+test('emission stays lossless and the mantle uses a quarter-size map', () => {
+  const sizes = {
+    armor: [384, 384], helm: [192, 192], gloves: [192, 192], boots: [160, 320],
+    pants: [256, 256], mantle: [112, 112],
+  };
+  for (const [name, expected] of Object.entries(sizes)) {
+    const data = readFileSync(new URL(name + '-emit.webp', maps));
+    assert.equal(data.toString('ascii', 12, 16), 'VP8L', name);
+    assert.equal(data[20], 0x2f, name);
+    // VP8L packs width - 1 and height - 1 into two 14-bit fields.
+    const dims = data.readUInt32LE(21);
+    assert.deepEqual([1 + (dims & 0x3fff), 1 + ((dims >>> 14) & 0x3fff)], expected, name);
   }
 });
 
@@ -100,12 +115,8 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.equal(darkSoulDetail(surface, 0), null);
     assert.equal(get(name + '-normal.webp'), undefined);
     assert.equal(get(name + '-mr.webp'), undefined);
-    if (name === 'mantle') {
-      assert.equal(darkSoulDetail(surface, 1), null);
-      continue;
-    }
-
     const emit = get(name + '-emit.webp');
+    assert.equal(emit.gammaSpace, false);
     emit.ready = true;
     assert.equal(darkSoulMask(clone), emit);
     assert.equal(darkSoulMask(other), emit);
@@ -119,10 +130,17 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.equal(darkSoulMask(clone), null);
     assert.equal(darkSoulMask(other), emit);
 
+    if (name === 'mantle') {
+      assert.equal(darkSoulDetail(surface, 1), null);
+      assert.equal(get('mantle-normal.webp'), undefined);
+      assert.equal(get('mantle-mr.webp'), undefined);
+      continue;
+    }
+
     const pending = darkSoulDetail(surface, 1);
     assert.ok(!pending?.normal && !pending?.metallicRoughness);
     const normal = get(name + '-normal.webp'), mr = get(name + '-mr.webp');
-    for (const map of [normal, mr, emit]) assert.equal(map.gammaSpace, false);
+    for (const map of [normal, mr]) assert.equal(map.gammaSpace, false);
     normal.ready = mr.ready = true;
     const ready = darkSoulDetail(other.metadata.darkSoulLava, .5);
     assert.equal(ready.normal, normal);

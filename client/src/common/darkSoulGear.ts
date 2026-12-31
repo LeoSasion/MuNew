@@ -34,6 +34,8 @@ const panels = new Map<string, Panel>([
   ['lower2_15m', {
     model: 'Player/PantMale23.glb',
     color: new URL('./munew-dark-soul/mantle.webp', import.meta.url).href,
+    // Low-resolution accents on the dragon embroidery. Cloth has no relief maps.
+    emit: new URL('./munew-dark-soul/mantle-emit.webp', import.meta.url).href,
   }],
   ['gloves_15m', {
     model: 'Player/GloveMale23.glb',
