@@ -26,9 +26,9 @@ bun run dev
 
 ### 离线试穿黑炎套装
 
-A5 在 [feat/black-flame-a5](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a5) 分支。若按上文首次下载，请给 `git clone` 加上 `--branch feat/black-flame-a5`。也可以直接下载 [A5 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a5.zip)。切换版本后重新执行 `python3 prepare.py`。保留的 [A4 基线](https://github.com/LeoSasion/MuNew/tree/33d21d050f6b02b3a76b396fbe84a8bd814dcc79) 可用于对照。
+A6 在 [feat/black-flame-a6](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a6) 分支。若按上文首次下载，请给 `git clone` 加上 `--branch feat/black-flame-a6`。也可以直接下载 [A6 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a6.zip)。切换版本后重新执行 `python3 prepare.py`。[A5 的胸甲](https://github.com/LeoSasion/MuNew/tree/4d075ff8fccd98137ce174922686dfe362b0cf2a) 和 [A4 的肩甲](https://github.com/LeoSasion/MuNew/tree/33d21d050f6b02b3a76b396fbe84a8bd814dcc79) 可用于对照。
 
-在 Season 6 开发服务器上用魔导师试穿全套。并排打开[黑炎 A5 +0](http://localhost:5173/offline?darkSoul=0)、[仅关法线](http://localhost:5173/offline?darkSoul=0&lavaNormal=0) 和[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0)。在暗处转动视角，检查胸口和肩根的亮芯、肋侧的细裂、白发两侧的背甲，以及披风龙纹的微光。再看[黑炎 +13](http://localhost:5173/offline?darkSoul=13) 叠加强化效果后的表现。`darkSoul` 接受 0 到 15 的整数。这些对比参数仅供开发环境使用。
+在 Season 6 开发服务器上用魔导师试穿全套。并排打开[黑炎 A6 +0](http://localhost:5173/offline?darkSoul=0)、[仅关法线](http://localhost:5173/offline?darkSoul=0&lavaNormal=0) 和[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0)。在暗处转动视角，检查胸口的亮芯、从肩根向肩尖收细的裂隙、白发两侧的背甲，以及披风龙纹的微光。再看[黑炎 +13](http://localhost:5173/offline?darkSoul=13) 叠加强化效果后的表现。`darkSoul` 接受 0 到 15 的整数。这些对比参数仅供开发环境使用。
 
 在 **O → 画面** 下，物品特效选「两者」或「增强」可看到熔岩发光。选「经典」或关闭特效时保留新底色。材质选「角色」或「增强」且细节大于零时，沿用 PBR 通道加载法线和金属度／粗糙度图。经典材质跳过这两类图。法线表现裂口和金边的起伏，沿用已有绘制流程。光晕沿用场景的发光层。
 
@@ -41,9 +41,9 @@ A5 在 [feat/black-flame-a5](https://github.com/LeoSasion/MuNew/tree/feat/black-
 | `-normal.webp` | 从纹理高度估算的切线空间法线 | 1/2 |
 | `-mr.webp` | G 粗糙度、B 金属度，R 为白色 | 1/4 |
 
-所有贴图采用 `invertY=false`，仅底色使用 sRGB。披风使用底色和一张 112 × 112 的发光图。全套 22 张 WebP 共 990,388 字节。按 RGBA8 含 mip 估算，全部加载约 11.83 MiB，其中法线约 1.72 MiB。相较 A4，传输文件合计增加约 47.4 KiB，贴图显存估算增加约 65.3 KiB。同一场景内共用一套，实际显存取决于设备和引擎。
+所有贴图采用 `invertY=false`，仅底色使用 sRGB。披风使用底色和一张 112 × 112 的发光图。全套 22 张 WebP 共 980,118 字节。按 RGBA8 含 mip 估算，全部加载约 11.83 MiB，其中法线约 1.72 MiB。相较 A5，贴图文件合计减少约 10 KiB，尺寸和数量保持不变。同一场景内共用一套，实际显存取决于设备和引擎。
 
-裂口的边缘余光烘在发光图里。着色器用同一张图的绿色通道调整脉动，亮芯变化小，橙色边缘变化大。沿用原有采样器和发光层。没有强化光晕时，披风会额外参与发光层绘制。已有强化光晕时仍以强化颜色为准，甲面保留裂口自发光。
+A6 在胸甲底色、发光、法线和金属度／粗糙度四张贴图里烘焙了从胸口到双肩的过渡。胸口使用 A5，肩甲外侧使用 A4，其他部位沿用 A5。裂口的边缘余光烘在发光图里。着色器用同一张图的绿色通道调整脉动，亮芯变化小，橙色边缘变化大。沿用原有采样器和发光层。没有强化光晕时，披风会额外参与发光层绘制。已有强化光晕时仍以强化颜色为准，甲面保留裂口自发光。
 
 ## 当前进度与使用指南
 
