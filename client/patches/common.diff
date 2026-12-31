@@ -4249,3 +4249,135 @@ index b30009f7..42f2142f 100644
 +    expect(pf.generateString()).toBe('1'.repeat(30));
 +  }
 +});
+diff --git a/configuration_hex.md b/configuration_hex.md
+index 946dc062..b20eeac6 100644
+--- a/configuration_hex.md
++++ b/configuration_hex.md
+@@ -83,4 +83,5 @@ Bit `n` counts from the first flag byte: byte `n / 8`, bit `n % 8`, lowest bit f
+ | 51 | 6.3 | `whisperBeep` |
+ | 52 | 6.4 | `wsadMovement` |
++| 53 | 6.5 | `fineLighting` |
+
+ ## Value settings
+diff --git a/src/common/configFingerprint.ts b/src/common/configFingerprint.ts
+index 97b2bbc8..7a462c58 100644
+--- a/src/common/configFingerprint.ts
++++ b/src/common/configFingerprint.ts
+@@ -13,5 +13,5 @@ import { texturePacks } from './texturePacks';
+  * how to read it back.
+  *
+- * The field order is taken from `GameOptions` itself, sorted, so it can
++ * The base fields are sorted and extensions take spare bits, so the table can
+  * never drift from the options that exist - and `configFingerprint.test.ts`
+  * fails if the table in the document stops matching, because a decoder
+@@ -32,7 +32,11 @@ export function flagFields(): string[] {
+   const all = options();
+
+-  return Object.keys(all)
+-    .filter(k => typeof all[k] === 'boolean')
++  // Keep version 1's 53 bits in place. Use the next spare bit in byte 6
++  // so an older capture still decodes identically with fine lighting off.
++  const fields = Object.keys(all)
++    .filter(k => k !== 'fineLighting' && typeof all[k] === 'boolean')
+     .sort();
++  fields.push('fineLighting');
++  return fields;
+ }
+
+diff --git a/src/common/effectParticles.test.ts b/src/common/effectParticles.test.ts
+index 43a28ba5..0a1963ba 100644
+--- a/src/common/effectParticles.test.ts
++++ b/src/common/effectParticles.test.ts
+@@ -80,5 +80,5 @@ vi.mock('../effects/core', () => ({
+   EFFECT_RENDERING_GROUP: 1,
+   keepDepthForEffects: () => {},
+-  spriteLevel: (_scene: unknown, color: unknown) => color,
++  spriteGain: () => 1,
+   darkCardGain: () => 1,
+ }));
+diff --git a/src/common/gameOptions.ts b/src/common/gameOptions.ts
+index 958c8da3..d47c5818 100644
+--- a/src/common/gameOptions.ts
++++ b/src/common/gameOptions.ts
+@@ -78,4 +78,6 @@ export type GameOptions = {
+   /** 0 Classic (blob shadows) / 1 Enhanced (CSM + SSAO + haze) / 2 Ultra. */
+   lightingQuality: number;
++  /** Extra shadow filtering and AO samples on Enhanced and Ultra. */
++  fineLighting: boolean;
+   /**
+    * 0 Classic (flat Standard materials) / 1 PBR on every lit mesh with
+@@ -517,4 +519,5 @@ const DEFAULTS: GameOptions = {
+   dynamicLights: true,
+   lightingQuality: 1,
++  fineLighting: false,
+   materialQuality: 1,
+   materialDetail: 6,
+@@ -674,4 +677,5 @@ function load(): GameOptions {
+       ...DEFAULTS,
+       ...(parsed as Partial<GameOptions>),
++      fineLighting: parsed.fineLighting === true,
+     };
+
+@@ -703,4 +707,26 @@ function load(): GameOptions {
+ export const GameOptions: GameOptions = makeAutoObservable(load());
+
++/** Validate a saved preset against the same bounds as the individual controls. */
++export function validOptionValue(key: keyof GameOptions, value: unknown): boolean {
++  const range = RANGES[key];
++  return range
++    ? typeof value === 'number' && Number.isInteger(value) &&
++        value >= range[0] && value <= range[1]
++    : typeof value === typeof DEFAULTS[key];
++}
++
++function publishOptions(): void {
++  LocalStorage.save(OPTIONS_KEY, JSON.stringify(GameOptions));
++  for (const listener of listeners) listener(GameOptions);
++}
++
++/** A single transition for MobX, the renderer and the persisted options. */
++export function setGameOptions(values: Partial<GameOptions>): void {
++  const keys = Object.keys(values) as (keyof GameOptions)[];
++  if (!keys.some(key => GameOptions[key] !== values[key])) return;
++  runInAction(() => { Object.assign(GameOptions, values); });
++  publishOptions();
++}
++
+ export function setGameOption<K extends keyof GameOptions>(
+   key: K,
+@@ -713,7 +739,5 @@ export function setGameOption<K extends keyof GameOptions>(
+   });
+
+-  LocalStorage.save(OPTIONS_KEY, JSON.stringify(GameOptions));
+-
+-  for (const listener of listeners) listener(GameOptions);
++  publishOptions();
+ }
+
+diff --git a/src/common/lightingQuality.ts b/src/common/lightingQuality.ts
+index db41d4b6..3c6c5602 100644
+--- a/src/common/lightingQuality.ts
++++ b/src/common/lightingQuality.ts
+@@ -26,4 +26,5 @@ export type LightingTier = {
+   readonly ssaoRatio: number;
+   readonly ssaoSamples: number;
++  readonly fineFiltering?: boolean;
+ };
+
+@@ -34,4 +35,9 @@ export const LIGHTING_TIERS: readonly (LightingTier | null)[] = [
+ ];
+
++// The CSM and SSAO owners compare the tier by identity on every tick.
++const FINE_TIERS: readonly (LightingTier | null)[] = LIGHTING_TIERS.map(tier =>
++  tier && { ...tier, fineFiltering: true, ssaoSamples: tier.ssaoSamples * 2 }
++);
++
+ export function tierIndex(): number {
+   return Math.max(
+@@ -42,5 +48,5 @@ export function tierIndex(): number {
+
+ export function lightingTier(): LightingTier | null {
+-  return LIGHTING_TIERS[tierIndex()];
++  return (GameOptions.fineLighting ? FINE_TIERS : LIGHTING_TIERS)[tierIndex()];
+ }
+
