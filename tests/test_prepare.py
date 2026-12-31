@@ -48,6 +48,27 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(), 'updated')
         self.assertEqual(self.target.stat().st_mtime_ns, saved)
 
+    def test_unchanged_overlay_hashes_each_target_once(self):
+        prepare.install(self.files, self.old, False)
+        old = json.loads(self.state.read_text())
+        with patch.object(prepare, 'digest', wraps=prepare.digest) as digest, \
+                patch.object(prepare.shutil, 'copyfile') as copy:
+            prepare.install(self.files, old, False)
+        self.assertEqual([c.args[0] for c in digest.call_args_list].count(self.target), 1)
+        copy.assert_not_called()
+
+    def test_local_change_during_asset_scan_is_preserved(self):
+        def scan(*args, **kwargs):
+            self.target.write_text('editor saved')
+            return {'rules': {'independent': [], 'ids': {}}, 'references': {}}, None, []
+        with patch.object(prepare.guard, 'inspect', side_effect=scan), \
+                patch.object(prepare, 'pack_art'), patch.object(prepare, 'pack_rig'), \
+                patch.object(prepare.guard, 'save'):
+            with self.assertRaisesRegex(SystemExit, 'Local change'):
+                prepare.install(self.files, self.old, True)
+        self.assertEqual(self.target.read_text(), 'editor saved')
+        self.assertFalse(self.state.exists())
+
     def test_staged_content_with_restored_worktree(self):
         self.target.write_text('local')
         prepare.git('add', 'main.ts')

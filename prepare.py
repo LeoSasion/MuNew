@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -150,19 +151,35 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
                 isolate_assets, allow_shared_change)
 
 
+def installed_digest(target):
+    if any((WORK / parent).is_symlink() for parent in target.relative_to(WORK).parents):
+        raise SystemExit(f"Unsafe path in {target}. Save it before re-running.")
+    try:
+        mode = target.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise SystemExit(f"Unsafe path in {target}. Save it before re-running.")
+    return digest(target)
+
+
 def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
             shared_core=None, isolate_assets=None, allow_shared_change=()):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
+    updates = {}
     for name in files:
         target = WORK / name
-        redirected = any((WORK / part).is_symlink() for part in Path(name).parents)
-        if name in staged or redirected or target.is_symlink() or (target.exists() and not target.is_file()):
-            raise SystemExit(f"Staged change or unsafe path in {target}. Save it before re-running.")
+        if name in staged:
+            raise SystemExit(f"Staged change in {target}. Save it before re-running.")
+        current = installed_digest(target)
+        if current == hashes[name]:
+            continue
+        updates[name] = current
         # A new overlay may replace an untouched upstream file on an upgrade.
         # Reject changes in either the working tree or the staging area.
-        changed = old and target.is_file() and digest(target) not in (previous.get(name), hashes[name])
+        changed = old and current is not None and current != previous.get(name)
         if changed and name not in previous:
             changed = (not git("ls-files", "--", name) or
                        bool(git("diff", "--name-only", "HEAD", "--", name)))
@@ -193,12 +210,16 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
         settings["keep_hd_files"] = sorted(k for k in keep if k.startswith("packs/") and
                                            (k in exclude or k in snapshot["rules"]["ids"].values() or
                                             any("#" not in o for o in snapshot["references"].get(k, []))))
+        # The asset scan can take minutes. Recheck only planned writes before
+        # publishing anything, so an editor save during the scan survives.
+        for name, before in updates.items():
+            if installed_digest(WORK / name) != before:
+                raise SystemExit(f"Local change in {WORK / name}. Save it before re-running.")
         publish(WORK / guard.PENDING, b"Preparing S6 assets")
-    for name, p in files.items():
+    for name in updates:
         target = WORK / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or digest(target) != hashes[name]:
-            shutil.copyfile(p, target)
+        shutil.copyfile(files[name], target)
     if assets:
         if guard.PLAYER in exclude:
             pack_rig(WORK, disabled=True)
