@@ -8,7 +8,7 @@ const { load, release, glow } = vi.hoisted(() => ({
   load: vi.fn(), release: vi.fn(), glow: vi.fn(),
 }));
 vi.mock('./modelLoader', () => ({ loadGLTF: load }));
-vi.mock('./modelObject', () => ({ ModelObject: class {}, disposeGltf: release }));
+vi.mock('./modelObject', () => ({ ModelObject: class { async init() {} }, disposeGltf: release }));
 vi.mock('../scenes/sceneLook', () => ({ requestGlowProbe: glow }));
 vi.mock('../store', () => ({ Store: { world: {} } }));
 vi.mock('./pets', () => ({
@@ -127,4 +127,17 @@ it('releases an imp removed during load and balances failed armour loads', async
   load.mockRejectedValueOnce(new Error('offline'));
   await expect(p.loadPartAsync('Player/', p.Gloves, 'b.glb')).rejects.toThrow('offline');
   expect(p.PartsPending).toBe(0);
+});
+
+it('tracks the actual auto-started rest clip even on a player rig reload', async () => {
+  const seen: number[] = [];
+  const player = Object.create(PlayerObject.prototype) as PlayerObject;
+  Object.assign(player, {
+    CurrentAction: 99,
+    load() { seen.push(player.CurrentAction); },
+    async updateBodyPartClassesAsync() {},
+  });
+  await player.init({} as never, {} as never);
+  expect(seen).toEqual([0]);
+  expect(player.Ready).toBe(true);
 });

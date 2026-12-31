@@ -1842,7 +1842,7 @@ index 75a9e512..a4f7b918 100644
  }
 
 diff --git a/src/common/playerObject.ts b/src/common/playerObject.ts
-index e66b1b94..b78734b2 100644
+index e66b1b94..7f39dd17 100644
 --- a/src/common/playerObject.ts
 +++ b/src/common/playerObject.ts
 @@ -5,9 +5,11 @@ import {
@@ -1883,7 +1883,25 @@ index e66b1b94..b78734b2 100644
 +
  export class PlayerObject extends ModelObject {
    /**
-@@ -291,6 +312,10 @@ export class PlayerObject extends ModelObject {
+@@ -92,6 +113,4 @@ export class PlayerObject extends ModelObject {
+     );
+
+-    this.CurrentAction = PlayerAction.PLAYER_SKILL_INFERNO;
+-
+     this.HelmMask = new ModelObject(scene, this.node);
+     this.Helm = new ModelObject(scene, this.node);
+@@ -202,5 +221,9 @@ export class PlayerObject extends ModelObject {
+     await super.init(world, entity);
+
+-    this.load(await loadGLTF('Player/player.glb', world));
++    const rig = await loadGLTF('Player/player.glb', world);
++    // loadGLTF starts clip zero on every fresh clone, including a reload.
++    // playAction must stop that clip on the first transition.
++    this.CurrentAction = 0;
++    this.load(rig);
+     this.Ready = false;
+     await this.updateBodyPartClassesAsync();
+@@ -291,6 +314,10 @@ export class PlayerObject extends ModelObject {
      const seq = ++this.Pet.loadSeq;
      const gltf = await loadGLTF(spec.model, Store.world!);
 -    if (seq !== this.Pet.loadSeq) return;
@@ -1895,7 +1913,7 @@ index e66b1b94..b78734b2 100644
 +    if (this.Pet.gltf !== gltf) return;
 
      for (const mesh of this.Pet.getMeshes(true)) {
-@@ -454,8 +479,23 @@ export class PlayerObject extends ModelObject {
+@@ -454,8 +481,23 @@ export class PlayerObject extends ModelObject {
      this.PartsPending++;
      try {
 -      const gltf = await loadGLTF(dir + modelPath, Store.world!);
