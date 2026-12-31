@@ -297,19 +297,49 @@ test('terrain retains the sixteen most recent directories, including hits', asyn
 
 test('partial terrain reads share one local decode without fetching the full pack', async t => {
   const { sharedTerrainImage: load, calls } = await setup(t);
-  let decodes = 0;
+  let decodes = 0, matches = 0;
   const Decoder = globalThis.DecompressionStream;
   globalThis.DecompressionStream = class extends Decoder {
     constructor(format) { super(format); decodes++; }
   };
   Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
-  globalThis.caches = { match: async url => url.endsWith('.bin') ? new Response(gzipSync(raw)) : undefined };
+  globalThis.caches = { match: async url => {
+    if (url.endsWith('.bin')) { matches++; return new Response(gzipSync(raw)); }
+  } };
   t.after(() => { globalThis.DecompressionStream = Decoder; delete navigator.serviceWorker; delete globalThis.caches; });
-  const first = load(path, new Set([path]));
-  const second = load(other, new Set([other]));
-  assert.ok(tile.equals(await first));
-  assert.ok(light.equals(await second));
+  const values = await Promise.all(Array.from({ length: 32 }, (_, i) => {
+    const name = i % 2 ? path : other;
+    return load(name, new Set([name]));
+  }));
+  values.forEach((value, i) => assert.ok((i % 2 ? tile : light).equals(value)));
+  assert.equal(new Set(values.map(bytes => bytes.buffer)).size, 32);
   assert.ok(tile.equals(await load(path, new Set([path]))));
   assert.equal(decodes, 1);
+  assert.equal(matches, 1);
   assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+});
+
+test('a missed or failed local probe can retry and never delays a full request', async t => {
+  const { sharedTerrainImage: load, calls } = await setup(t);
+  const waiting = Promise.withResolvers(), release = Promise.withResolvers();
+  let matches = 0;
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => {
+    if (!url.endsWith('.bin')) return;
+    if (++matches === 1) throw Error('cache unavailable');
+    if (matches === 2) return;
+    waiting.resolve();
+    return release.promise;
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  const partial = () => load(path, new Set([path]));
+  for (let i = 0; i < 2; i++) assert.deepEqual(await Promise.all([partial(), partial()]), [undefined, undefined]);
+  assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+  const saved = partial();
+  await waiting.promise;
+  assert.ok(light.equals(await load(other, files)));
+  release.resolve();
+  assert.ok(tile.equals(await saved));
+  assert.equal(matches, 3);
+  assert.equal(calls.length, 2);
 });
