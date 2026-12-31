@@ -1,10 +1,11 @@
 diff --git a/src/i18n/bulgarian.ts b/src/i18n/bulgarian.ts
-index b84ec0d7..f9866e4f 100644
+index b84ec0d7..3fe2b4c3 100644
 --- a/src/i18n/bulgarian.ts
 +++ b/src/i18n/bulgarian.ts
-@@ -191,4 +191,14 @@ export const bulgarianLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const bulgarianLayer: LanguageLayer = {
      'options.lightingQuality': 'Осветление',
      'options.materialQuality': 'Материали',
++    'loading.mapStalled': 'Картата не е готова. Проверете връзката си или рестартирайте играта.',
 +    'renderer.testing': 'Проверка на графичната производителност…',
 +    'options.renderer': 'Рендер при следващ старт',
 +    'options.rendererActive': 'Активен · {renderer}',
@@ -18,12 +19,13 @@ index b84ec0d7..f9866e4f 100644
      'options.renderScale': 'Мащаб на рендиране',
      'options.upscale': 'Мащабиране',
 diff --git a/src/i18n/chinese.ts b/src/i18n/chinese.ts
-index 1c2818be..045b0006 100644
+index 1c2818be..7e1fb806 100644
 --- a/src/i18n/chinese.ts
 +++ b/src/i18n/chinese.ts
-@@ -192,4 +192,14 @@ export const chineseLayer: LanguageLayer = {
+@@ -192,4 +192,15 @@ export const chineseLayer: LanguageLayer = {
      'options.lightingQuality': '光照',
      'options.materialQuality': '材质',
++    'loading.mapStalled': '地图尚未就绪。请检查网络连接，或重启游戏。',
 +    'renderer.testing': '正在测试图形性能…',
 +    'options.renderer': '下次启动的渲染方式',
 +    'options.rendererActive': '当前使用 · {renderer}',
@@ -57,12 +59,13 @@ index 59cf7587..57c678cf 100644
        const missing = KEYS.filter(key => layer.strings[key] === undefined);
        expect(missing).toEqual([]);
 diff --git a/src/i18n/french.ts b/src/i18n/french.ts
-index 8c3c54e1..26bbcb5a 100644
+index 8c3c54e1..8a4fc43a 100644
 --- a/src/i18n/french.ts
 +++ b/src/i18n/french.ts
-@@ -191,4 +191,14 @@ export const frenchLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const frenchLayer: LanguageLayer = {
      'options.lightingQuality': 'Éclairage',
      'options.materialQuality': 'Matériaux',
++    'loading.mapStalled': 'La carte n’est pas prête. Vérifiez votre connexion ou redémarrez le jeu.',
 +    'renderer.testing': 'Test des performances graphiques…',
 +    'options.renderer': 'Moteur au prochain lancement',
 +    'options.rendererActive': 'Actif · {renderer}',
@@ -76,12 +79,13 @@ index 8c3c54e1..26bbcb5a 100644
      'options.renderScale': 'Échelle de rendu',
      'options.upscale': "Mise à l'échelle",
 diff --git a/src/i18n/german.ts b/src/i18n/german.ts
-index 6ccc5537..c3c9d63e 100644
+index 6ccc5537..d7ac5b13 100644
 --- a/src/i18n/german.ts
 +++ b/src/i18n/german.ts
-@@ -191,4 +191,14 @@ export const germanLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const germanLayer: LanguageLayer = {
      'options.lightingQuality': 'Beleuchtung',
      'options.materialQuality': 'Materialien',
++    'loading.mapStalled': 'Karte noch nicht bereit. Überprüfe deine Verbindung oder starte das Spiel neu.',
 +    'renderer.testing': 'Grafikleistung wird getestet…',
 +    'options.renderer': 'Renderer beim nächsten Start',
 +    'options.rendererActive': 'Aktiv · {renderer}',
@@ -280,12 +284,13 @@ index b6decd22..42efddc3 100644
    }
  }
 diff --git a/src/i18n/italian.ts b/src/i18n/italian.ts
-index f4cd7cb9..ae9e6682 100644
+index f4cd7cb9..093d0b25 100644
 --- a/src/i18n/italian.ts
 +++ b/src/i18n/italian.ts
-@@ -191,4 +191,14 @@ export const italianLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const italianLayer: LanguageLayer = {
      'options.lightingQuality': 'Illuminazione',
      'options.materialQuality': 'Materiali',
++    'loading.mapStalled': 'La mappa non è pronta. Controlla la connessione o riavvia il gioco.',
 +    'renderer.testing': 'Test delle prestazioni grafiche…',
 +    'options.renderer': 'Motore al prossimo avvio',
 +    'options.rendererActive': 'In uso · {renderer}',
@@ -312,12 +317,13 @@ index defcf016..7a1b438a 100644
 
    it('is wired into the layer', () => {
 diff --git a/src/i18n/japanese.ts b/src/i18n/japanese.ts
-index 811cb01e..1f44b5b1 100644
+index 811cb01e..9607568e 100644
 --- a/src/i18n/japanese.ts
 +++ b/src/i18n/japanese.ts
-@@ -194,4 +194,14 @@ export const japaneseLayer: LanguageLayer = {
+@@ -194,4 +194,15 @@ export const japaneseLayer: LanguageLayer = {
      'options.lightingQuality': 'ライティング',
      'options.materialQuality': 'マテリアル',
++    'loading.mapStalled': 'マップの準備ができていません。接続を確認するか、ゲームを再起動してください。',
 +    'renderer.testing': '描画性能を測定中…',
 +    'options.renderer': '次回起動時の描画方式',
 +    'options.rendererActive': '使用中 · {renderer}',
@@ -331,12 +337,13 @@ index 811cb01e..1f44b5b1 100644
      'options.renderScale': 'レンダリング解像度',
      'options.upscale': 'アップスケール',
 diff --git a/src/i18n/korean.ts b/src/i18n/korean.ts
-index 49e96eb3..900bcb97 100644
+index 49e96eb3..634b8dae 100644
 --- a/src/i18n/korean.ts
 +++ b/src/i18n/korean.ts
-@@ -193,4 +193,14 @@ export const koreanLayer: LanguageLayer = {
+@@ -193,4 +193,15 @@ export const koreanLayer: LanguageLayer = {
      'options.lightingQuality': '조명',
      'options.materialQuality': '재질',
++    'loading.mapStalled': '아직 지도가 준비되지 않았습니다. 연결을 확인하거나 게임을 다시 시작하세요.',
 +    'renderer.testing': '그래픽 성능 측정 중…',
 +    'options.renderer': '다음 실행 시 렌더러',
 +    'options.rendererActive': '사용 중 · {renderer}',
@@ -454,12 +461,13 @@ index 848c49d4..a55aac4d 100644
 +    () => import('./vietnamese').then(m => m.vietnameseLayer)),
  ];
 diff --git a/src/i18n/polish.ts b/src/i18n/polish.ts
-index e1d44be9..dc8971c7 100644
+index e1d44be9..e2f75b79 100644
 --- a/src/i18n/polish.ts
 +++ b/src/i18n/polish.ts
-@@ -304,4 +304,14 @@ export const polishLayer: LanguageLayer = {
+@@ -304,4 +304,15 @@ export const polishLayer: LanguageLayer = {
      'options.lightingQuality': 'Oświetlenie',
      'options.materialQuality': 'Materiały',
++    'loading.mapStalled': 'Mapa nie jest gotowa. Sprawdź połączenie lub uruchom grę ponownie.',
 +    'renderer.testing': 'Testowanie wydajności grafiki…',
 +    'options.renderer': 'Renderer po uruchomieniu',
 +    'options.rendererActive': 'Aktywny · {renderer}',
@@ -473,12 +481,13 @@ index e1d44be9..dc8971c7 100644
      'options.renderScale': 'Skala renderowania',
      'options.upscale': 'Skalowanie',
 diff --git a/src/i18n/portuguese.ts b/src/i18n/portuguese.ts
-index 9a6d85a8..87219537 100644
+index 9a6d85a8..8f3d7de0 100644
 --- a/src/i18n/portuguese.ts
 +++ b/src/i18n/portuguese.ts
-@@ -201,4 +201,14 @@ export const portugueseLayer: LanguageLayer = {
+@@ -201,4 +201,15 @@ export const portugueseLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminação',
      'options.materialQuality': 'Materiais',
++    'loading.mapStalled': 'O mapa ainda não está pronto. Verifique a conexão ou reinicie o jogo.',
 +    'renderer.testing': 'Testando o desempenho gráfico…',
 +    'options.renderer': 'Renderizador na próxima abertura',
 +    'options.rendererActive': 'Em uso · {renderer}',
@@ -492,12 +501,13 @@ index 9a6d85a8..87219537 100644
      'options.renderScale': 'Escala de renderização',
      'options.upscale': 'Escalonamento',
 diff --git a/src/i18n/recipes.ts b/src/i18n/recipes.ts
-index e9c161f2..90a4f53d 100644
+index e9c161f2..8dbf9b1f 100644
 --- a/src/i18n/recipes.ts
 +++ b/src/i18n/recipes.ts
-@@ -340,4 +340,14 @@ export const EN_TEXT = {
+@@ -340,4 +340,15 @@ export const EN_TEXT = {
    'options.lightingQuality': 'Lighting',
    'options.materialQuality': 'Materials',
++  'loading.mapStalled': 'Map not ready. Check your connection or restart the game.',
 +  'renderer.testing': 'Testing graphics performance…',
 +  'options.renderer': 'Renderer on next launch',
 +  'options.rendererActive': 'Active · {renderer}',
@@ -511,12 +521,13 @@ index e9c161f2..90a4f53d 100644
    'options.renderScale': 'Render scale',
    'options.upscale': 'Upscaling',
 diff --git a/src/i18n/romanian.ts b/src/i18n/romanian.ts
-index 0bf10f3e..f91558ad 100644
+index 0bf10f3e..116e7e18 100644
 --- a/src/i18n/romanian.ts
 +++ b/src/i18n/romanian.ts
-@@ -191,4 +191,14 @@ export const romanianLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const romanianLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminare',
      'options.materialQuality': 'Materiale',
++    'loading.mapStalled': 'Harta nu este gata. Verifică conexiunea sau repornește jocul.',
 +    'renderer.testing': 'Se testează performanța grafică…',
 +    'options.renderer': 'Motor grafic la următoarea pornire',
 +    'options.rendererActive': 'Activ · {renderer}',
@@ -530,12 +541,13 @@ index 0bf10f3e..f91558ad 100644
      'options.renderScale': 'Scalare randare',
      'options.upscale': 'Scalare imagine',
 diff --git a/src/i18n/russian.ts b/src/i18n/russian.ts
-index 2ffc17b2..2605fbd0 100644
+index 2ffc17b2..ee146547 100644
 --- a/src/i18n/russian.ts
 +++ b/src/i18n/russian.ts
-@@ -191,4 +191,14 @@ export const russianLayer: LanguageLayer = {
+@@ -191,4 +191,15 @@ export const russianLayer: LanguageLayer = {
      'options.lightingQuality': 'Освещение',
      'options.materialQuality': 'Материалы',
++    'loading.mapStalled': 'Карта ещё не готова. Проверьте соединение или перезапустите игру.',
 +    'renderer.testing': 'Проверка производительности графики…',
 +    'options.renderer': 'Рендерер при следующем запуске',
 +    'options.rendererActive': 'Сейчас · {renderer}',
@@ -580,12 +592,13 @@ index 4bc56e7c..7f2a90cc 100644
 
      expect(translateServerText('You got killed by Ann')).toContain('Ann');
 diff --git a/src/i18n/spanish.ts b/src/i18n/spanish.ts
-index 2eceaa80..ddb612a4 100644
+index 2eceaa80..526ebb18 100644
 --- a/src/i18n/spanish.ts
 +++ b/src/i18n/spanish.ts
-@@ -203,4 +203,14 @@ export const spanishLayer: LanguageLayer = {
+@@ -203,4 +203,15 @@ export const spanishLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminación',
      'options.materialQuality': 'Materiales',
++    'loading.mapStalled': 'El mapa aún no está listo. Comprueba la conexión o reinicia el juego.',
 +    'renderer.testing': 'Midiendo el rendimiento gráfico…',
 +    'options.renderer': 'Motor gráfico al volver a iniciar',
 +    'options.rendererActive': 'En uso · {renderer}',
@@ -599,12 +612,13 @@ index 2eceaa80..ddb612a4 100644
      'options.renderScale': 'Escala de renderizado',
      'options.upscale': 'Escalado',
 diff --git a/src/i18n/thai.ts b/src/i18n/thai.ts
-index 8afb1bd9..8de5d532 100644
+index 8afb1bd9..a6d7fe9b 100644
 --- a/src/i18n/thai.ts
 +++ b/src/i18n/thai.ts
-@@ -193,4 +193,14 @@ export const thaiLayer: LanguageLayer = {
+@@ -193,4 +193,15 @@ export const thaiLayer: LanguageLayer = {
      'options.lightingQuality': 'แสง',
      'options.materialQuality': 'วัสดุ',
++    'loading.mapStalled': 'แผนที่ยังไม่พร้อม โปรดตรวจสอบการเชื่อมต่อหรือเริ่มเกมใหม่',
 +    'renderer.testing': 'กำลังทดสอบประสิทธิภาพกราฟิก…',
 +    'options.renderer': 'ระบบแสดงผลเมื่อเปิดเกมครั้งถัดไป',
 +    'options.rendererActive': 'ใช้อยู่ · {renderer}',
@@ -618,12 +632,13 @@ index 8afb1bd9..8de5d532 100644
      'options.renderScale': 'สเกลการเรนเดอร์',
      'options.upscale': 'การขยายภาพ',
 diff --git a/src/i18n/vietnamese.ts b/src/i18n/vietnamese.ts
-index 99fab329..ce7a90b2 100644
+index 99fab329..52193d5d 100644
 --- a/src/i18n/vietnamese.ts
 +++ b/src/i18n/vietnamese.ts
-@@ -304,4 +304,14 @@ export const vietnameseLayer: LanguageLayer = {
+@@ -304,4 +304,15 @@ export const vietnameseLayer: LanguageLayer = {
      'options.lightingQuality': 'Ánh sáng',
      'options.materialQuality': 'Chất liệu',
++    'loading.mapStalled': 'Bản đồ chưa sẵn sàng. Hãy kiểm tra kết nối hoặc khởi động lại trò chơi.',
 +    'renderer.testing': 'Đang kiểm tra hiệu năng đồ họa…',
 +    'options.renderer': 'Bộ kết xuất khi mở lại trò chơi',
 +    'options.rendererActive': 'Đang dùng · {renderer}',
@@ -1153,3 +1168,30 @@ index 8a203cf9..995cba4a 100644
 +  if (Store.uiState !== UIState.World || Store.optionsEnabled) return null;
 
    return (
+diff --git a/src/ui/components/loadingScreen/index.tsx b/src/ui/components/loadingScreen/index.tsx
+index eb170116..4f9a7920 100644
+--- a/src/ui/components/loadingScreen/index.tsx
++++ b/src/ui/components/loadingScreen/index.tsx
+@@ -1,4 +1,5 @@
+ import './style.less';
+ import { observer } from 'mobx-react-lite';
++import { t } from '../../../i18n';
+ import { Store, UIState } from '../../../store';
+ import { LoadingArt, useSheetSizes } from './art';
+@@ -33,4 +34,16 @@ export const LoadingScreen = observer(() => {
+         </>
+       )}
++      {Store.sceneLoading && Store.warpStalled && (
++        <div style={{ position: 'absolute', bottom: '18%', width: '100%', textAlign: 'center' }}>
++          <div role="status" style={{ color: 'white', textShadow: '0 1px 4px black' }}>
++            {t('loading.mapStalled')}
++          </div>
++          <button type="button" style={{ marginTop: 8, padding: '8px 16px' }} onClick={() => {
++            if (window.confirm(t('options.confirmReload'))) window.location.reload();
++          }}>
++            {t('options.rendererReload')}
++          </button>
++        </div>
++      )}
+     </div>
+   );

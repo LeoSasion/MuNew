@@ -61,6 +61,7 @@ let warpSerial = 0;
  * the delays before each further attempt.
  */
 const WARP_RETRY_DELAYS_MS = [400, 1200, 3000] as const;
+const WARP_TIMEOUT_MS = 30_000;
 
 /**
  * The map whose terrain and entities are actually in the scene - the map the
@@ -80,8 +81,8 @@ const superseded = Symbol('superseded');
 let preparing: { controller: AbortController; release(): void } | undefined;
 let draining = false;
 
-function cancelPreparation() {
-  preparing?.controller.abort();
+function cancelPreparation(reason?: DOMException) {
+  preparing?.controller.abort(reason);
   if (!draining) preparing?.release();
 }
 
@@ -108,6 +109,12 @@ async function prepareForWarp(
         draining = false;
         if (preparing?.controller.signal.aborted) preparing.release();
       });
+      if (controller.signal.reason?.name === 'TimeoutError') throw controller.signal.reason;
+    } else if (controller.signal.aborted) {
+      // A previous download was still draining, so cancellation could not
+      // release the queue immediately. Never install a late resolved result.
+      disposePreparedTerrain(result);
+      controller.signal.throwIfAborted();
     }
     return result;
   } finally {
@@ -289,12 +296,8 @@ function unloadMap(world: World, oldMap: ENUM_WORLD, newMap: ENUM_WORLD) {
 }
 
 /**
- * A warp whose terrain cannot be loaded (a missing world folder, a corrupt
- * file, the dev server answering HTML) leaves the client on the map it was
- * on, out of the loading screen, with the failure logged - not on a loading
- * screen forever with a half-torn scene behind it. That is where it waits,
- * never where it stops: the destination is retried on a short backoff so the
- * client ends up where the server has already put the character.
+ * Keep input covered during backoff. The old terrain can survive a failed
+ * preparation but the server may have already moved the character.
  */
 function failWarp(
   world: World,
@@ -309,17 +312,17 @@ function failWarp(
   const failedSerial = warpSerial;
   world.mapIndex = oldMap;
   setShadowWorld(oldMap);
-  Store.setSceneLoading(false);
-  EventBus.emit('warpFailed', { map, error });
-
   const delay = WARP_RETRY_DELAYS_MS[attempt];
+  Store.setSceneLoading(true);
+  if (delay === undefined) Store.setWarpStalled(true);
+  EventBus.emit('warpFailed', { map, error });
   if (delay === undefined) return;
 
   setTimeout(() => {
     // A warp of its own since, or the map arrived some other way: that one
     // owns the scene now.
     if (warpSerial !== failedSerial || world.scene.isDisposed ||
-        world.mapIndex !== oldMap || (sceneMap === map && !needsTerrain)) return;
+        world.mapIndex !== oldMap || (sceneMap === map && !needsTerrain && world.terrain)) return;
     loadMapIntoScene(world, map, pos, attempt + 1);
   }, delay);
 }
@@ -357,6 +360,7 @@ export function loadMapIntoScene(
 ): Promise<void> {
   const serial = ++warpSerial;
   cancelPreparation();
+  if (!attempt) Store.setWarpStalled(false);
 
   // Here, not in `runLoad`: the load is queued behind a microtask, while the
   // packet the warp came from is dispatched in a loop that drains the whole
@@ -367,6 +371,18 @@ export function loadMapIntoScene(
   // running ahead is what this field is for.
   world.mapIndex = map;
 
+  // Only preparation is private and safe to abandon. If a previous task is
+  // still draining, or installation is already mutating the live scene,
+  // offer a restart without starting a second writer. A late success can
+  // still finish the current warp.
+  const deadline = setTimeout(() => {
+    if (serial !== warpSerial || world.scene.isDisposed) return;
+    Store.setWarpStalled(true);
+    if (preparing && !preparing.controller.signal.aborted) {
+      cancelPreparation(new DOMException('Terrain preparation timed out', 'TimeoutError'));
+    }
+  }, WARP_TIMEOUT_MS);
+
   loadQueue = loadQueue
     .then(() => runLoad(world, map, pos, serial, attempt))
     // Unexpected failures (a map entry's `create`, object creation) used to
@@ -375,7 +391,8 @@ export function loadMapIntoScene(
     .catch(error => {
       if (serial === warpSerial && !world.scene.isDisposed)
         failWarp(world, map, sceneMap, error, pos, attempt);
-    });
+    })
+    .finally(() => clearTimeout(deadline));
   return loadQueue;
 }
 
@@ -396,7 +413,7 @@ async function runLoad(
   // clones for the objects it is about to create.
   setShadowWorld(map);
 
-  if (oldMap !== map || needsTerrain) {
+  if (oldMap !== map || needsTerrain || !world.terrain) {
     // Download and parse first, while the old map is still whole: every
     // failure that can be recovered from happens here.
     if (sharedModelsEnabled && gameVersion.data.assets === './game-assets/') {
@@ -462,8 +479,7 @@ async function runLoad(
     try {
       built = await getTerrainData(world, map, prepared);
     } catch (error) {
-      // The old map is already gone; the client is at least out of the
-      // loading screen and can be warped again.
+      // The old map is gone. A retry must rebuild the terrain.
       if (serial === warpSerial && !world.scene.isDisposed) failWarp(world, map, oldMap, error, pos, attempt);
       return;
     }
@@ -570,5 +586,6 @@ async function runLoad(
   }
 
   completedSerial = serial;
+  Store.setWarpStalled(false);
   EventBus.emit('warpCompleted', { map });
 }

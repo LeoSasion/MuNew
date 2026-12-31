@@ -25,7 +25,13 @@ async function setup(t, shared = false) {
   const dependencies = {
     ENUM_WORLD: { WD_55LOGINSCENE: 55, WD_10ICARUS: 10 },
     UIState: { World: 'world' }, isStaged: () => controls.staged, sceneHeld: () => controls.held,
-    Store: { get uiState() { return controls.uiState; }, syncPlayerAppearance: noop, setSceneLoading: noop, get isLoading() { return controls.loading; } },
+    Store: {
+      get uiState() { return controls.uiState; },
+      syncPlayerAppearance: noop,
+      setSceneLoading(value) { controls.loading = value; },
+      setWarpStalled(value) { controls.stalled = value; },
+      get isLoading() { return controls.loading; },
+    },
     EventBus: { emit(event, { map }) {
       notices.push([event, map]);
       if (event === 'warpFailed') controls.onFailure();
@@ -195,13 +201,12 @@ test('a stale failure cannot move the hero, clear loading or retry over the next
 test('a retry after failed setup rebuilds the same map, a newer request supersedes the timer', async t => {
   const { controls, warp, notices, builds } = await setup(t);
   t.mock.method(console, 'error', () => {});
-  const timers = [];
-  t.mock.method(globalThis, 'setTimeout', fn => timers.push(fn));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   controls.create = async () => { throw Error('missing scene'); };
   await warp(1);
-  assert.equal(timers.length, 1);
+  assert.deepEqual(notices, [['warpFailed', 1]]);
   controls.create = async () => {};
-  timers.shift()();
+  t.mock.timers.tick(400);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(builds, [1, 1]);
   assert.deepEqual(notices, [['warpFailed', 1], ['warpCompleted', 1]]);
@@ -211,7 +216,7 @@ test('a retry after failed setup rebuilds the same map, a newer request supersed
   await warp(2);
   await back;
   controls.prepare = async () => {};
-  timers.shift()();
+  t.mock.timers.tick(400);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(builds, [1, 1]);
   assert.equal(notices.length, 4);
@@ -270,4 +275,108 @@ test('only a staged, committed same-map relocation can skip its loading cover', 
   await warp(2);
   assert.equal(can(), false);
   assert.equal(canWarpInPlace(world, 2), false);
+});
+
+test('a hung terrain read times out under cover and a late result cannot replace the retry', async t => {
+  const { world, warp, controls, builds, notices, released } = await setup(t);
+  await warp(0);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  const gate = Promise.withResolvers();
+  let signal;
+  controls.prepare = async (_, s) => { signal = s; await gate.promise; };
+  const first = warp(1, { x: 13, y: 22 });
+  await flush();
+  t.mock.timers.tick(29_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(signal.reason?.name, 'TimeoutError');
+  await first;
+  assert.equal(controls.loading, true);
+  assert.equal(world.terrain.mesh.map, 0);
+  assert.deepEqual(notices, [['warpCompleted', 0], ['warpFailed', 1]]);
+  controls.prepare = async () => {};
+  t.mock.timers.tick(400);
+  await flush();
+  assert.equal(controls.stalled, false);
+  assert.equal(world.mapIndex, 1);
+  assert.equal(world.terrain.mesh.map, 1);
+  assert.deepEqual(world.playerEntity.transform.pos, { x: 13, y: 2, z: 22 });
+  gate.resolve();
+  await flush();
+  assert.deepEqual(builds, [0, 1]);
+  assert.deepEqual(released, [1]);
+  assert.deepEqual(notices, [['warpCompleted', 0], ['warpFailed', 1], ['warpCompleted', 1]]);
+});
+
+test('exhausted retries keep interaction covered and offer a restart until a fresh warp', async t => {
+  const { warp, controls, notices } = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  controls.prepare = async () => { throw Error('unreachable'); };
+  await warp(2);
+  for (const ms of [400, 1200, 3000]) {
+    assert.equal(controls.loading, true);
+    t.mock.timers.tick(ms);
+    await flush();
+  }
+  assert.deepEqual(notices, Array(4).fill(['warpFailed', 2]));
+  assert.equal(controls.stalled, true);
+  assert.equal(controls.loading, true);
+  controls.prepare = async () => {};
+  await warp(3);
+  t.mock.timers.tick(60_000);
+  assert.equal(controls.stalled, false);
+  assert.equal(notices.length, 5);
+  assert.deepEqual(notices.at(-1), ['warpCompleted', 3]);
+});
+
+test('a slow scene setup stays serialized and only the last request can report ready', async t => {
+  const { warp, controls, notices } = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = Promise.withResolvers();
+  controls.create = async map => { if (map === 1) await gate.promise; };
+  const first = warp(1);
+  await flush();
+  t.mock.timers.tick(30_000);
+  assert.equal(controls.stalled, true);
+  assert.equal(controls.loading, true);
+  const second = warp(2);
+  await flush();
+  assert.deepEqual(notices, []);
+  assert.equal(controls.stalled, false);
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(notices, [['warpCompleted', 2]]);
+});
+
+test('an initial map id without terrain must still build before ready', async t => {
+  const { warp, world, builds, notices } = await setup(t);
+  await warp(world.mapIndex);
+  assert.deepEqual(builds, [55]);
+  assert.equal(world.terrain.mesh.map, 55);
+  assert.deepEqual(notices, [['warpCompleted', 55]]);
+});
+
+test('a second timeout during cleanup never installs a late resolved preparation', async t => {
+  const { warp, controls, builds, notices, released } = await setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  const a = Promise.withResolvers(), b = Promise.withResolvers();
+  controls.prepare = map => map === 1 ? a.promise : b.promise;
+  const old = warp(1);
+  await flush();
+  const next = warp(2);
+  await old;
+  await flush();
+  t.mock.timers.tick(30_000);
+  assert.equal(controls.stalled, true);
+  b.resolve();
+  await next;
+  assert.deepEqual(notices, [['warpFailed', 2]]);
+  assert.deepEqual(builds, []);
+  a.resolve();
+  await flush();
+  assert.deepEqual(released, [2, 1]);
 });

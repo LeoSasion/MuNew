@@ -92,6 +92,9 @@ export function terrainPrefetch(read: Read) {
       // Return only pending reads. Settled buffers may already be detached.
       // A cancelled consumer checks its signal before parsing or decoding.
       const handBack = () => {
+        // Only another destination benefits from reusing a cancelled read.
+        // A timed-out attempt must let its retry start a fresh download.
+        if (signal.reason?.name === 'TimeoutError') return;
         if (!entry.settled && !entries.has(url)) entries.set(url, entry);
       };
       const done = () => signal.removeEventListener('abort', handBack);

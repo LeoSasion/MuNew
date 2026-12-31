@@ -629,17 +629,37 @@ index e766eab8..fd539f86 100644
  );
  
 diff --git a/src/store.ts b/src/store.ts
-index ac65cd9a..43c97276 100644
+index ac65cd9a..d515d263 100644
 --- a/src/store.ts
 +++ b/src/store.ts
-@@ -1430,5 +1430,5 @@ export const Store = new (class _Store {
+@@ -1021,4 +1021,5 @@ export const Store = new (class _Store {
+
+   sceneLoading = false;
++  warpStalled = false;
+
+   loadingProgress = 0;
+@@ -1137,4 +1138,5 @@ export const Store = new (class _Store {
+       sessionStatsEnabled: observable,
+       sceneLoading: observable,
++      warpStalled: observable,
+       loadingProgress: observable,
+       spritesLoading: observable,
+@@ -1430,9 +1432,13 @@ export const Store = new (class _Store {
        this.accountFor = token;
        this.username = account.username;
 -      this.password = account.password;
 +      this.password = '';
        this.rememberLogin = account.remember;
      });
-@@ -1466,5 +1466,4 @@ export const Store = new (class _Store {
+   }
+
++  setWarpStalled(stalled: boolean): void {
++    if (stalled !== this.warpStalled) runInAction(() => { this.warpStalled = stalled; });
++  }
++
+   setSceneLoading(loading: boolean): void {
+     if (this.sceneLoading === loading) return;
+@@ -1466,5 +1472,4 @@ export const Store = new (class _Store {
      ServerAccounts.record(ServerConfig.activeId, {
        username: this.username,
 -      password: this.password,
