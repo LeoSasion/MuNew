@@ -101,29 +101,32 @@ export async function warmDownloads(
   const incomplete = new Set<string>();
 
   async function workers<T>(queue: IterableIterator<T>, work: (item: T) => Promise<void>) {
+    // Stop dispatch on any rejection, including null/undefined. Let writes
+    // already in flight settle before the next phase or cache clearing.
+    let stopped = signal.aborted;
+    const running: Promise<void>[] = [];
     async function run() {
-      for (const item of queue) {
-        if (signal.aborted) return;
-        await work(item);
+      try {
+        while (!stopped && !signal.aborted) {
+          const next = queue.next();
+          if (next.done) break;
+          await work(next.value);
+        }
+      } finally {
+        stopped = true;
       }
     }
-    await Promise.all(Array.from({ length: concurrency }, run));
+    while (!stopped && running.length < concurrency) running.push(run());
+    for (const result of await Promise.allSettled(running)) {
+      if (result.status === 'rejected' && !signal.aborted) throw result.reason;
+    }
   }
 
-  // Fetch and authenticate the selected indexes before any payloads. Drain
-  // concurrent cache writes even when another index fails or we are cancelled.
   const revisions: Revisions = new Map();
-  let indexError: unknown;
   await workers(plan.updates.entries(), async ([url, { slot, groups }]) => {
-    if (indexError) return;
-    try {
-      await readUpdates(url, slot, groups, revisions, cache, signal);
-      if (!signal.aborted) credit(groups[0].updates![1]);
-    } catch (error) {
-      indexError = error;
-    }
+    await readUpdates(url, slot, groups, revisions, cache, signal);
+    if (!signal.aborted) credit(groups[0].updates![1]);
   });
-  if (indexError && !signal.aborted) throw indexError;
 
   if (plan.hdIndex && !signal.aborted) {
     const { slot, data } = plan.hdIndex;
@@ -136,22 +139,32 @@ export async function warmDownloads(
   // now-deferred file. Keep verified hits, retire stale entries without
   // downloading the replacement until it is actually requested.
   if (plan.deferred.size && !signal.aborted) {
-    let paths = plan.deferred;
     const base = globalThis.document?.baseURI;
     if (base && cache.keys) {
-      paths = new Set<string>();
-      const names = new Map<string, string>();
-      for (const path of plan.deferred) names.set(new URL(path, base).href, path);
-      for (const key of await cache.keys()) {
-        const path = names.get(key.url.replace(/\.gz$/, ''));
-        if (path) paths.add(path);
+      const keys = await cache.keys();
+      if (keys.length && !signal.aborted) {
+        const names = new Map<string, string>();
+        for (const path of plan.deferred) {
+          if (revisions.has(path)) names.set(new URL(path, base).href, path);
+        }
+        const paths = new Set<string>();
+        for (const { url } of keys) {
+          const exact = names.get(url);
+          if (exact) paths.add(exact);
+          else if (url.endsWith('.gz')) {
+            const original = names.get(url.slice(0, -3));
+            if (original) paths.add(original + '.gz');
+          }
+        }
+        await workers(paths.values(), path => discardStale(path, revisions, cache, signal));
       }
+    } else {
+      await workers(plan.deferred.values(), async path => {
+        if (!revisions.has(path)) return;
+        await discardStale(path, revisions, cache, signal);
+        await discardStale(path + '.gz', revisions, cache, signal);
+      });
     }
-    await workers(paths.values(), async path => {
-      if (!revisions.has(path)) return;
-      await discardStale(path, revisions, cache, signal);
-      await discardStale(path + '.gz', revisions, cache, signal);
-    });
   }
 
   const oldCatalogs = new Map<string, Catalog>();

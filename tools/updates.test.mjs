@@ -334,3 +334,47 @@ test('successive builds replace one local group index without accumulating stale
     assert.equal(stored.get(tile)[0], i);
   }
 });
+
+test('a falsy index rejection drains in-flight writes and stops the payload queue', async () => {
+  const groups = [0,1,2].map(i => ({id:'g'+i,kind:'map',updates:[String(i).repeat(64),16],
+    dirs:[['./', [['payload'+i, 1]]]]}));
+  const plan = downloadPlan({}, groups, {}, () => false);
+  const seen = [];
+  let settled = false, rejected = false;
+  const cache = { async match(path) {
+    seen.push(path);
+    if (path.endsWith('g0')) throw null;
+    await new Promise(resolve => setTimeout(resolve, 15));
+    settled = true;
+    throw undefined;
+  }};
+  try { await warmDownloads(plan, cache, new AbortController().signal, 2, () => {}); }
+  catch { rejected = true; }
+  assert.ok(rejected && settled);
+  assert.equal(seen.length, 2);
+});
+
+test('deferred cleanup probes only present cache variants, including encoded names', async t => {
+  const {group, read} = fixture(t);
+  const plain = './game-assets/Item/old sword.glb';
+  const gz = './game-assets/Item/mask.glb';
+  const groups = [group([[plain, Buffer.from('a')],[gz,Buffer.from('b'),gzipSync('b')]])];
+  const plan = downloadPlan({},groups,{},()=>false,{includeCore:()=>false});
+  const baseURI = 'http://localhost/sub/';
+  globalThis.document = {baseURI};
+  t.after(()=>{delete globalThis.document;});
+  const seen = [], deleted = [];
+  const keys = [plain,gz+'.gz','./others'];
+  const cache = {
+    keys: async()=>keys.map(k=>new URL(k,baseURI)).map(u=>({url:u.href})),
+    match: async p=>{
+      if (p.includes('?mu-updates')) return new Response(read([...plan.updates.keys()][0]));
+      seen.push(p);
+      if (keys.includes(p)) return new Response('stale');
+    },
+    delete: async p=>deleted.push(p)
+  };
+  await warmDownloads(plan,cache,new AbortController().signal,3,()=>{});
+  assert.deepEqual(seen.sort(),[plain,gz+'.gz'].sort());
+  assert.deepEqual(deleted.sort(),seen);
+});
