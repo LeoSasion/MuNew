@@ -79,28 +79,35 @@ type Include = (url: string) => boolean;
 
 function modelChoices(group: AssetGroup, table: Variant[], prefs: Preferences, include?: Include) {
   if (!prefs.models || !['core', 'monsters', 'map'].includes(group.kind)) return;
-  const choices = new Map<string, Variant[]>();
+  const choices = new Map<string, number[]>();
   const unique = new Set<string>();
   let old = 0, cost = 0;
   for (const [dir, rows] of group.dirs) {
-    for (const [name, bytes, packed, ids] of rows) {
-      if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 ||
-          !ids.every(Number.isSafeInteger) || !/^[^/?#]+\.glb$/.test(name)) continue;
-      if (include && !include(dir + name)) continue;
-      const location = modelPath(dir + name);
+    next: for (const [name, bytes, packed, ids] of rows) {
+      if (!Array.isArray(ids) || ids.length < 2 || ids.length > 66 || !/^[^/?#]+\.glb$/.test(name)) continue;
+      const url = dir + name;
+      if (include && !include(url)) continue;
+      const location = modelPath(url);
       if (!location || (prefs.models === 'core' && !location.predownloadOnly)) continue;
-      const items = ids.map(id => table[id]);
-      if (!items.every(row => row && Number.isSafeInteger(row[1]) && row[1] > 0 &&
-          row[1] <= 16 * 1024 * 1024) ||
-          items[0][0] !== './munew-models/' + location.folder + '.json' ||
-          !/^[a-f0-9]{32}$/.test(items[0][3] ?? '') ||
-          !/^\.\/munew-models\/[a-f0-9]{32}\.bin$/.test(items[1][0]) ||
-          !items.slice(2).every(([url]) => /^\.\/munew-models\/[a-f0-9]{32}\.img$/.test(url))) continue;
-      choices.set(dir + name, items);
+      // Validate the full row before charging even the first shared URL.
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (!Number.isSafeInteger(id)) continue next;
+        const row = table[id];
+        if (!row || !Number.isSafeInteger(row[1]) || row[1] <= 0 || row[1] > 16 * 1024 * 1024) continue next;
+        if (i === 0) {
+          if (row[0] !== './munew-models/' + location.folder + '.json' ||
+              !/^[a-f0-9]{32}$/.test(row[3] ?? '')) continue next;
+        } else if (i === 1 ? !/^\.\/munew-models\/[a-f0-9]{32}\.bin$/.test(row[0])
+                           : !/^\.\/munew-models\/[a-f0-9]{32}\.img$/.test(row[0])) continue next;
+      }
+      choices.set(url, ids);
       old += prefs.gzip && packed ? packed : bytes;
-      for (const [url, size] of items) {
-        if (!unique.has(url)) cost += size;
-        unique.add(url);
+      for (const id of ids) {
+        const [path, size] = table[id];
+        if (unique.has(path)) continue;
+        unique.add(path);
+        cost += size;
       }
     }
   }
@@ -149,6 +156,14 @@ export function downloadPlan(
     return job;
   }
 
+  function catalogFor(entry: Variant, members: Map<string, number>) {
+    const [path, size] = entry;
+    if (!catalogs.has(path)) total += size;
+    catalogs.set(path, entry);
+    members.set(path, size);
+    return path;
+  }
+
   for (const group of groups) {
     const members = new Map<string, number>();
     const include = group.kind === 'core' ? includeCore : undefined;
@@ -190,19 +205,18 @@ export function downloadPlan(
         const gzip = prefs.gzip && (packed === undefined ? !index.variants && legacyCompressed(url) : packed > 0);
         const model = choices?.get(url);
         if (model) {
-          const [manifest, ...parts] = model;
-          const catalog = manifest[0];
-          if (!catalogs.has(catalog)) total += manifest[1];
-          catalogs.set(catalog, manifest);
-          members.set(catalog, manifest[1]);
-          for (const [path, size] of parts) {
+          const catalog = catalogFor(table[model[0]], members);
+          const parts = estimate ? undefined : new Array<string>(model.length - 1);
+          for (let i = 1; i < model.length; i++) {
+            const [path, size] = table[model[i]];
+            if (parts) parts[i - 1] = path;
             members.set(path, size);
             if (!first(path)) continue;
             total += size;
-            if (!estimate) jobs.set(path, { url: path, bytes: size, modelPart: true });
+            if (parts) jobs.set(path, { url: path, bytes: size, modelPart: true });
           }
-          if (!estimate) models.set(url, { url, gzip, compressed: !!packed || legacyCompressed(url),
-            group: group.id, catalog, parts: parts.map(row => row[0]) });
+          if (parts) models.set(url, { url, gzip, compressed: !!packed || legacyCompressed(url),
+            group: group.id, catalog, parts });
           continue;
         }
         const variant = typeof id === 'number' ? table[id] : undefined;
@@ -212,10 +226,7 @@ export function downloadPlan(
         if (variant && usable(variant[0], prefs)) {
           const entry = variant[2] == null ? undefined : table[variant[2]];
           if (entry && /^\.\/munew-(sprites|gear|terrain)\/[a-zA-Z0-9_]+\.json$/.test(entry[0])) {
-            catalog = entry[0];
-            if (!catalogs.has(catalog)) total += entry[1];
-            catalogs.set(catalog, entry);
-            members.set(catalog, entry[1]);
+            catalog = catalogFor(entry, members);
           }
           if (catalog || variant[2] == null) [path, cost] = variant;
         }
@@ -235,22 +246,24 @@ export function downloadPlan(
   // across distinct URLs so progress includes the selected pack.
   const hd = hdPlan(extras);
   const added: AssetJob[] = [];
+  let extraCount = 0;
   for (const url of extras) {
     const group = hd?.groups.get(url);
     if (group) {
-      if (jobs.has(url)) continue;
-      jobs.set(url, group);
+      if (!first(url)) continue;
+      if (!estimate) jobs.set(url, group);
       total += group.bytes;
       continue;
     }
     const gzip = prefs.gzip && legacyCompressed(url);
     const path = gzip ? url + '.gz' : url;
-    if (jobs.has(path)) continue;
-    added.push(add(path, 0, { url, gzip }));
+    if (!first(path)) continue;
+    extraCount++;
+    if (!estimate) added.push(add(path, 0, { url, gzip }));
   }
-  if (added.length && Number.isSafeInteger(extraBytes) && extraBytes > 0) {
-    const average = Math.floor(extraBytes / added.length);
-    added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % added.length); });
+  if (extraCount && Number.isSafeInteger(extraBytes) && extraBytes > 0) {
+    const average = Math.floor(extraBytes / extraCount);
+    added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % extraCount); });
     total += extraBytes;
   }
   return { jobs, catalogs, models, updates, total, costs, listBytes, deferred, hdIndex: hd?.save };

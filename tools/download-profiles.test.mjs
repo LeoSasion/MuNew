@@ -136,3 +136,32 @@ test('selective edition metadata gates version and language choices without affe
   tags.set('editions', 'unsupported');
   assert.throws(() => installedVersions(versions));
 });
+
+test('extras already in the base plan do not inflate the estimate or create jobs', () => {
+  const group = { id: 'core', kind: 'core', dirs: [['./', [['base', 100, 30]]]] };
+  for (const extras of [['./base'], ['./base','./next','./next']]) {
+    const plan = estimate => downloadPlan({ variants: [] }, [group], { gzip: true },
+      () => true, { extras, extraBytes: 120, estimate });
+    const estimated = plan(true);
+    assert.equal(estimated.total, plan(false).total);
+    assert.equal(estimated.total, extras.length === 1 ? 30 : 150);
+    assert.equal(estimated.jobs.size, 0);
+  }
+});
+
+test('shared model choices retain ordered repeated parts and reject invalid image links', () => {
+  const key = '1'.repeat(32), dir = './munew-models/';
+  const variants = [[dir+'Item.json', 6, null, key], [dir+key+'.bin', 12], [dir+key+'.img', 24]];
+  const ids = Object.freeze([0,1,2,2]);
+  const group = { id: 'core', kind: 'core', dirs: [[root+'Item/', [
+    ['Sword01.glb', 100, 0, ids], ['Helm.glb', 120, 0, [0,1,1]], ['Hat.glb', 90, 0, [0,1,5]],
+  ]]] };
+  for (const estimate of [false,true]) {
+    const p = downloadPlan({variants}, [group], {models:true}, () => false, {estimate});
+    assert.equal(p.total, 42 + 120 + 90);
+    assert.equal(p.costs.get('core'), p.total);
+    assert.equal(p.jobs.size, estimate ? 0 : 4);
+    if (!estimate) assert.deepEqual(p.models.get(root+'Item/Sword01.glb').parts,
+      [variants[1][0],variants[2][0],variants[2][0]]);
+  }
+});
