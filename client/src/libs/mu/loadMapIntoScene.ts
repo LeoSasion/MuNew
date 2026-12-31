@@ -2,7 +2,8 @@ import { withSceneObjects } from './sceneLoading';
 import { disposeGrassField } from './terrainGrass';
 import { ENUM_WORLD } from '../../common';
 import type { World } from '../../ecs/world';
-import { Store } from '../../store';
+import { Store, UIState } from '../../store';
+import { isStaged, sceneHeld } from '../../common/sceneGate';
 import { maps } from '../../maps';
 // Side effect: the `ChangeTerrainAttributes` packet → `world.setTerrainFlags`.
 import './terrainAttributeUpdates';
@@ -118,6 +119,18 @@ async function prepareForWarp(
 /** The records of the map on screen, kept for `reloadMapObjects`. */
 let sceneObjects: MapObjectRecord[] = [];
 let sceneWorld: World | null = null;
+let completedSerial = -1;
+
+/** Skip the cover only for a position change on an already playable map.
+ * Checking world.mapIndex alone mistakes the queued destination for the
+ * installed terrain. Failed, unfinished and superseded loads stay covered.
+ */
+export function canWarpInPlace(world: World, map: ENUM_WORLD): boolean {
+  return completedSerial === warpSerial && sceneWorld === world && sceneMap === map &&
+    world.mapIndex === map && !!world.terrain && !needsTerrain && !world.scene.isDisposed &&
+    Store.uiState === UIState.World && !Store.isLoading && !sceneHeld() &&
+    isStaged(world.playerEntity) && !world.playerEntity?.modelObject?.LoadFailed;
+}
 
 type MapObjectRecord = {
   id: number;
@@ -292,6 +305,7 @@ function failWarp(
   attempt = 0
 ) {
   console.error(`Could not load world ${map}; staying on ${oldMap}:`, error);
+  completedSerial = -1;
   const failedSerial = warpSerial;
   world.mapIndex = oldMap;
   setShadowWorld(oldMap);
@@ -555,5 +569,6 @@ async function runLoad(
     Store.syncPlayerAppearance();
   }
 
+  completedSerial = serial;
   EventBus.emit('warpCompleted', { map });
 }

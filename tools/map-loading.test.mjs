@@ -20,11 +20,12 @@ async function setup(t, shared = false) {
     async build() {},
     async create() {},
     onFailure: noop,
-    loading: true,
+    loading: true, uiState: 'world', held: false, staged: true,
   };
   const dependencies = {
     ENUM_WORLD: { WD_55LOGINSCENE: 55, WD_10ICARUS: 10 },
-    Store: { syncPlayerAppearance: noop, setSceneLoading: noop, get isLoading() { return controls.loading; } },
+    UIState: { World: 'world' }, isStaged: () => controls.staged, sceneHeld: () => controls.held,
+    Store: { get uiState() { return controls.uiState; }, syncPlayerAppearance: noop, setSceneLoading: noop, get isLoading() { return controls.loading; } },
     EventBus: { emit(event, { map }) {
       notices.push([event, map]);
       if (event === 'warpFailed') controls.onFailure();
@@ -69,9 +70,9 @@ async function setup(t, shared = false) {
     return { url, shortCircuit: true };
   } });
   t.after(() => { hooks.deregister(); delete globalThis[key]; });
-  const { loadMapIntoScene } = await import(loader.href + '?' + key);
+  const { canWarpInPlace, loadMapIntoScene } = await import(loader.href + '?' + key);
   const warp = (map, pos) => loadMapIntoScene(world, map, pos);
-  return { world, warp, controls, builds, disposed, released, notices, rooms, streams, primes, tile: dependencies.MapTileObject };
+  return { world, warp, canWarpInPlace, controls, builds, disposed, released, notices, rooms, streams, primes, tile: dependencies.MapTileObject };
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -235,4 +236,38 @@ test('only the standard local scenery factory can prime a numbered body', async 
   assert.equal(primes[0](4, class CustomTile {}), undefined);
   await warp(3);
   assert.deepEqual(await primes[1](4, tile), [3, 4]);
+});
+
+test('only a staged, committed same-map relocation can skip its loading cover', async t => {
+  const { world, warp, controls, canWarpInPlace, builds, notices } = await setup(t);
+  const can = () => canWarpInPlace(world, 0);
+  assert.equal(can(), false);
+  await warp(0);
+  assert.equal(can(), false);
+  controls.loading = false;
+  assert.equal(can(), true);
+  assert.equal(canWarpInPlace(world, 1), false);
+  assert.equal(canWarpInPlace({ ...world }, 0), false);
+  for (const [key, value] of [['uiState','characters'],['staged',false],['held',true]]) {
+    const prev = controls[key];
+    controls[key] = value;
+    assert.equal(can(), false);
+    controls[key] = prev;
+  }
+  world.playerEntity.modelObject = { LoadFailed: true };
+  assert.equal(can(), false);
+  world.playerEntity.modelObject = {};
+  const second = warp(0, { x: 15, y: 17 });
+  assert.equal(can(), false);
+  await second;
+  assert.ok(can());
+  assert.deepEqual(builds, [0]);
+  assert.deepEqual(notices, [['warpCompleted',0],['warpCompleted',0]]);
+  assert.deepEqual(world.playerEntity.transform.pos, {x:15, y:2, z:17});
+  controls.prepare = async () => { throw Error('unavailable'); };
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'setTimeout', () => {});
+  await warp(2);
+  assert.equal(can(), false);
+  assert.equal(canWarpInPlace(world, 2), false);
 });
