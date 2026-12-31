@@ -48,7 +48,7 @@ function readyFixture() {
     for (const fn of [...raf]) { raf.delete(fn); fn(); }
   };
   const render = time => { now = time; for (const fn of renders) fn(); };
-  return { attach, render, read: window.__muReadWorldReady, raf, renders, document, canvas, world, hero, store };
+  return { window, attach, render, read: window.__muReadWorldReady, raf, renders, document, canvas, world, hero, store };
 }
 
 test('records the first visible dressed frame, even before the host polls, and detaches', () => {
@@ -229,4 +229,26 @@ test('reports Vite script and style starts from navigation, including duplicates
     { name: 'world-23.js', state: 'pending', startMs: 63, encodedBodyBytes: null },
   ]);
   assert.equal(result.byCategory.code.encodedBodyBytes, 600);
+});
+
+test('a new warp waits for the requested map and the matching dressed hero', () => {
+  const { window, attach, render, read, renders, hero, world } = readyFixture();
+  attach();
+  render(1);
+  assert.equal(window.__muReady(), true);
+  window.__muRestart(3);
+  render(2);
+  assert.equal(window.__muReady(), false);
+  assert.equal(read().worldReadyBlocker, 'target-map');
+  window.__muRestart(2);
+  window.__muRestart(3);
+  assert.equal(renders.size, 1);
+  world.mapIndex = 3;
+  render(3);
+  assert.equal(window.__muReady(), false);
+  hero.worldIndex = 3;
+  render(4);
+  assert.equal(window.__muReady(), true);
+  assert.equal(read().worldReadyMs, 4);
+  assert.equal(renders.size, 0);
 });

@@ -82,17 +82,19 @@ function median(values) {
 export function summarizeRuns(runs) {
   const groups = new Map();
   for (const row of runs) {
-    const key = row.mode + '/' + row.tier;
+    const key = row.mode + '/' + row.tier + (row.session ? '/quick-session' : '');
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
   }
   return [...groups].map(([modeAndTier, samples]) => {
     const good = samples.filter(r => r.valid === true);
     // A pending or unmeasurable body isn't a zero-byte response.
-    const known = good.filter(r => r.startup?.unknownSize === 0 && r.startup.pending === 0 &&
+    const known = good.filter(r => !r.session && r.startup?.unknownSize === 0 && r.startup.pending === 0 &&
       r.startup.failed === 0 && Number.isFinite(r.startup.encodedBodyBytes));
     return {
       modeAndTier, samples: samples.length, valid: good.length, completeTransfers: known.length,
+      p95Median: median(good.map(r => r.p95)), p99Median: median(good.map(r => r.p99)),
+      over50msMedian: median(good.map(r => r.over50ms)),
       worldReadyMsMedian: median(good.map(r => r.worldReadyMs)),
       heroResponseBytesMedian: median(known.map(r => r.startup.encodedBodyBytes)),
     };

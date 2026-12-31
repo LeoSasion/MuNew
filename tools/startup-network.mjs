@@ -3,13 +3,14 @@
 // or measure the compositor's presentation time.
 export function watchWorldReady() {
   if (window !== window.top) return;
-  let scene, observer, frame, worldReadyMs = null;
+  let scene, observer, frame, target, worldReadyMs = null;
   function blocker() {
     const { __store: store, __world: world } = window;
     if (!scene || scene !== window.__scene || scene.isDisposed || !scene.activeCamera) return 'scene';
     // UIState.World is 5 in the pinned client. Index 0 is a valid world.
     if (!store?.isOffline || store.uiState !== 5) return 'world-page';
     if (!world?.terrain || world.scene !== scene || !Number.isInteger(world.mapIndex)) return 'terrain';
+    if (target !== undefined && world.mapIndex !== target) return 'target-map';
     const hero = world.playerEntity;
     if (hero?.worldIndex !== world.mapIndex) return 'player-map';
     const model = hero.modelObject;
@@ -40,6 +41,13 @@ export function watchWorldReady() {
       stop();
     });
   }
+  window.__muReady = () => worldReadyMs !== null;
+  window.__muRestart = map => {
+    stop();
+    target = map;
+    worldReadyMs = null;
+    attach();
+  };
   window.__muReadWorldReady = () => {
     stop();
     return { worldReadyMs, worldReadyBlocker: worldReadyMs === null ? blocker() ?? 'no-render' : null };

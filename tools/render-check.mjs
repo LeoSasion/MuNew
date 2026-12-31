@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { frameStats, primeSession, visitMaps, waitForWorld } from './render-session.mjs';
 import { observeStartup, watchWorldReady } from './startup-network.mjs';
 
 const dir = fileURLToPath(new URL('../work/', import.meta.url));
@@ -14,6 +15,9 @@ function localURL(address) {
   return url;
 }
 if (!/^[012]$/.test(tier)) throw Error('Quality must be 0, 1 or 2');
+const session = process.env.MU_SESSION === '1';
+if (session && (baseline || process.env.MU_COMPARE_STREAM === '1'))
+  throw Error('Run the session check separately on each benchmark build');
 const compareStream = process.env.MU_COMPARE_STREAM === '1';
 if (compareStream && baseline) throw Error('Use one local preview for the stream comparison');
 const current = localURL(origin);
@@ -21,6 +25,7 @@ const old = compareStream ? localURL(origin) : baseline && localURL(baseline);
 const sharedModels = process.env.MU_SHARED_MODELS === '1';
 const sharedGear = process.env.MU_SHARED_GEAR === '1';
 const sharedTerrain = process.env.MU_SHARED_TERRAIN === '1';
+mkdirSync(dir, { recursive: true });
 const out = dir + 'render-' + Date.now();
 mkdirSync(out);
 const records = [];
@@ -49,7 +54,7 @@ for (const [round, order] of orders.entries()) {
     if (useSharedTerrain) url.searchParams.set('sharedTerrain', '1');
     const browser = await chromium.launch({ channel: 'chrome', headless: false });
     try {
-      const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, serviceWorkers: session ? 'allow' : 'block' });
       const errors = [];
       page.on('pageerror', e => errors.push(e.message));
       page.on('console', m => {
@@ -63,6 +68,7 @@ for (const [round, order] of orders.entries()) {
         }));
       }, Number(tier));
       await page.addInitScript(watchWorldReady);
+      const prime = session ? await primeSession(page, url.href) : undefined;
       const stopStartup = observeStartup(page.context());
       // The second cumulative sample counts requests shifted past hero ready.
       const stopAfterWarm = observeStartup(page.context());
@@ -80,7 +86,8 @@ for (const [round, order] of orders.entries()) {
       const readStartup = stopStartup();
       await page.waitForTimeout(old ? 4700 : 3000);
       const readAfterWarm = stopAfterWarm();
-      const ready = await readiness();
+      const ready = await waitForWorld(page);
+      const controlled = session && await page.evaluate(() => !!navigator.serviceWorker.controller);
       const measure = moving => page.evaluate(moving => new Promise(resolve => {
         const scene = window.__scene, engine = scene.getEngine(), canvas = engine.getRenderingCanvas();
         const info = engine._adapter?.info;
@@ -100,6 +107,9 @@ for (const [round, order] of orders.entries()) {
           prev = now;
           const duration = now - start;
           if (duration < (moving ? 6000 : 10000)) return;
+          finish(false);
+        });
+        function finish(timeout) {
           clearTimeout(timer);
           if (move) {
             scene.onBeforeRenderObservable.remove(move);
@@ -107,39 +117,52 @@ for (const [round, order] of orders.entries()) {
             c.radius = radius;
           }
           scene.onAfterRenderObservable.remove(observer);
-          const sorted = frames.slice().sort((a, b) => a - b);
+          if (timeout) return resolve({ timeout });
           resolve({
             renderer: canvas.dataset.renderer, hidden,
             device: engine.isWebGPU ? [info?.vendor, info?.architecture, info?.description].join(' ')
               : engine.getGlInfo().renderer,
             software: info?.isFallbackAdapter || engine._adapter?.isFallbackAdapter || false,
             size: [engine.getRenderWidth(), engine.getRenderHeight()],
-            fps: frames.length * 1000 / duration, p95: sorted[Math.ceil(frames.length * .95) - 1],
+            fps: frames.length * 1000 / (prev - start),
             poses: canvas.gpuBones, grass: window.__muGrassGpu, frames,
           });
-        });
-        const timer = setTimeout(() => resolve({ timeout: true }), 30000);
+        }
+        const timer = setTimeout(() => finish(true), 30000);
       }), moving);
       const sample = await measure(false);
       const sweep = old && !sample.timeout ? await measure(true) : undefined;
       const { frames, ...summary } = sample;
-      const valid = Number.isFinite(ready.worldReadyMs) && !sweep?.timeout && !sweep?.hidden &&
+      if (frames) Object.assign(summary, frameStats(frames));
+      if (sweep?.frames) Object.assign(sweep, frameStats(sweep.frames));
+      const startup = await readStartup();
+      const afterWarm = await readAfterWarm();
+      await page.screenshot({ path: out + '/' + round + '-' + mode + '.png' });
+      const tour = controlled && Number.isFinite(ready.worldReadyMs) && !sample.timeout
+        ? await visitMaps(page) : undefined;
+      const valid = (!session || tour?.valid === true) && Number.isFinite(ready.worldReadyMs) && !sweep?.timeout && !sweep?.hidden &&
         !errors.length && !sample.hidden && sample.renderer === wanted && !sample.software &&
         !/swiftshader|llvmpipe|software/i.test(sample.device) &&
         (mode !== 'compute' || (sample.poses?.dispatches > 0 && sample.grass?.dispatches > 0 &&
           !sample.poses.failed && !sample.grass.failed));
-      const startup = await readStartup();
       const row = {
+        session, prime, controlled, tour,
         tier, round, mode, browser: browser.version(), valid, heroMs, ...ready,
         streamProps: compareStream ? !control : undefined,
         sharedModels: useSharedModels, sharedTerrain: useSharedTerrain, sharedGear: useSharedGear,
-        startup, afterWarm: await readAfterWarm(), ...summary, errors,
+        startup, afterWarm, ...summary, errors,
       };
       console.log(row, sweep?.fps);
       if (!valid) process.exitCode = 1;
       records.push({ ...row, frames, sweep });
       writeFileSync(out + '/runs.json', JSON.stringify(records, null, 2));
-      await page.screenshot({ path: out + '/' + round + '-' + mode + '.png' });
+    } catch (error) {
+      const failure = { tier, round, mode, session, valid: false, error: error.message };
+      console.error(failure);
+      records.push(failure);
+      writeFileSync(out + '/runs.json', JSON.stringify(records, null, 2));
+      process.exitCode = 1;
+      if (error.message.includes('VITE_MU_BENCH')) throw error;
     } finally {
       await browser.close();
     }

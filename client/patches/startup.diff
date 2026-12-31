@@ -57,26 +57,30 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..d2258040 100644
+index 585df385..87030f9d 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
-@@ -1,4 +1,6 @@
+@@ -1,5 +1,7 @@
 +import { filterSceneMeshes } from './common/sceneCandidates';
  import React from 'react';
  import ReactDOM from 'react-dom/client';
 +import { t } from './i18n';
  import { App } from './App';
  import './style.less';
-@@ -12,5 +14,5 @@ import { Economy } from './economy';
+ import './logic';
+@@ -11,7 +13,7 @@ import { GmPanel } from './gmPanel';
+ import { Economy } from './economy';
  import { weather } from './weather';
  import { sound } from './sound';
 -import { Engine, SceneLoader } from './libs/babylon/exports';
 +import { SceneLoader } from './libs/babylon/exports';
  import { createEngine } from './libs/babylon/utils';
  import { devQuery } from './common/devSeams';
-@@ -69,20 +71,15 @@ reaction(
+ import {
+@@ -68,22 +70,17 @@ reaction(
+   name => setKeyProfile(name)
  );
-
+ 
 -const canvas = document.querySelector('canvas')!;
 -
 -let useAntialiaing = false;
@@ -104,16 +108,35 @@ index 585df385..d2258040 100644
 +engine.hideLoadingUI();
 +// Avoid polling every model's readiness on the whole scene.
 +SceneLoader.ShowLoadingScreen = devQuery('loaderPoll') === '1';
-
+ 
  // Before the first frame: the scene is drawn at this share of the window and
-@@ -188,4 +185,5 @@ else if (document.webkitHidden !== undefined) {
-
+ // the browser scales it up. The HUD is DOM and keeps its own resolution.
+@@ -187,6 +184,7 @@ else if (document.webkitHidden !== undefined) {
+ }
+ 
  const scene = new TestScene(engine);
 +filterSceneMeshes(scene);
-
+ 
  sound.init(scene);
-@@ -243,6 +241,6 @@ let frameErrorsSinceLog = 0;
-
+ // `MUSIC_LOGIN_THEME` over the server / login / character pages.
+@@ -208,6 +206,14 @@ installPerfOverlay(scene);
+ // whose state never changes.
+ (window as any).__eco = Economy;
+ (window as any).__store = Store;
++if (import.meta.env.VITE_MU_BENCH === '1' && Store.isOffline &&
++    ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
++  // Local benchmark builds only. Exercise the live store and the normal warp path.
++  (window as any).__muBench = {
++    downloads: () => import('./common/assetDownload'),
++    warp: (map: 0 | 2 | 3) => EventBus.emit('requestWarp', { map }),
++  };
++}
+ // The sound facade, for the headless verification scripts (`sound.unlocked`,
+ // `sound.isPlaying(key)`, `sound.crackling`).
+ (window as any).__sound = sound;
+@@ -242,8 +248,8 @@ let lastFrameErrorAt = -Infinity;
+ let frameErrorsSinceLog = 0;
+ 
  /**
 - * Once a covering page's scene has loaded, one frame in this many is drawn.
 - * Loading runs at full rate: its materials only compile on drawn frames.
@@ -121,25 +144,29 @@ index 585df385..d2258040 100644
 + * hidden scenery on every frame. Never throttle a visible scene or ECS.
   */
  const COVERED_RENDER_EVERY = 6;
-@@ -266,7 +264,7 @@ engine.runRenderLoop(() => {
+ let coveredFrames = 0;
+@@ -265,9 +271,9 @@ engine.runRenderLoop(() => {
+     updateSystems(deltaTime);
      const updateEnded = performance.now();
-
+ 
 -    const idle = sceneCovered() && !Store.sceneLoading;
 +    const cadence = Store.sceneLoading ? 3 : COVERED_RENDER_EVERY;
-
+ 
 -    if (!idle || ++coveredFrames % COVERED_RENDER_EVERY === 0) {
 +    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
        scene.render();
      }
-@@ -306,12 +304,21 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+ 
+@@ -305,14 +311,23 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+ 
    // The terrain files go out together, before the loader's first await; the
    // loader picks up the same promises (prefetchWorld.ts).
 -  if (map !== world.mapIndex) prefetchWorldTerrain(map);
 +  if (map !== world.mapIndex) prefetchWorldTerrain(map, pos);
-
+ 
    loadMapIntoScene(world, map, pos);
  });
-
+ 
 -preloadPregameSprites()
 -  .finally(() => Store.setSpritesLoading(false))
 -  .then(() => preloadWorldSprites());
@@ -155,8 +182,9 @@ index 585df385..d2258040 100644
 +  },
 +  { fireImmediately: true }
 +);
-
+ 
  // The published server list (`common/serverList.ts`), once per launch. Nothing
+ // waits on it: it fills the picker when it lands, and the saved servers are
 diff --git a/src/main.tsx b/src/main.tsx
 index ff625a5c..063da878 100644
 --- a/src/main.tsx

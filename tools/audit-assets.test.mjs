@@ -50,7 +50,22 @@ test('measure only complete transfers while keeping valid world readiness by mod
     { ...row, tier: 0, valid: false },
   ]);
   assert.deepEqual(gl, { modeAndTier: 'webgl/1', samples: 3, valid: 2, completeTransfers: 1,
-    worldReadyMsMedian: 165, heroResponseBytesMedian: 1500 });
+    p95Median: null, p99Median: null, over50msMedian: null, worldReadyMsMedian: 165, heroResponseBytesMedian: 1500 });
   assert.equal(gpu.heroResponseBytesMedian, null);
   assert.equal(low.worldReadyMsMedian, null);
+});
+
+test('keeps warm sessions separate and excludes worker traffic from cold byte totals', () => {
+  const row = { valid: true, mode: 'webgpu', tier: 0, worldReadyMs: 450,
+    startup: { unknownSize: 0, pending: 0, failed: 0, encodedBodyBytes: 123 } };
+  const [cold, warm] = summarizeRuns([row,
+    { ...row, session: true, worldReadyMs: 80, p95: 18, p99: 28, over50ms: 2 },
+    { ...row, session: true, worldReadyMs: 100, p95: 20, p99: 32, over50ms: 4 },
+    { ...row, session: true, valid: false, p99: 1130 }]);
+  assert.equal(cold.heroResponseBytesMedian, 123);
+  assert.equal(cold.worldReadyMsMedian, 450);
+  assert.equal(warm.modeAndTier, 'webgpu/0/quick-session');
+  assert.equal(warm.heroResponseBytesMedian, null);
+  assert.equal(warm.worldReadyMsMedian, 90);
+  assert.deepEqual([warm.p95Median, warm.p99Median, warm.over50msMedian], [19, 30, 3]);
 });
