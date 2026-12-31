@@ -63,6 +63,24 @@ class CompactTests(unittest.TestCase):
         finally:
             response.close()
 
+    def test_one_physical_folder_for_many_distinct_assets(self):
+        folder = self.root / 'items'
+        folder.mkdir()
+        for i in range(32):
+            (folder / f'{i}.png').write_bytes(f'png {i}'.encode())
+        created = []
+        mkdir = Path.mkdir
+
+        def watch(path, *args, **kwargs):
+            if path == self.out / 'files/items':
+                created.append(path)
+            mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, 'mkdir', watch):
+            compact.pack(self.root, self.out)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(inventory(created[0]), inventory(folder))
+
     def test_roundtrip_preserves_payloads_empty_dirs_and_stale_sidecars(self):
         original = inventory(self.root)
         self.build()

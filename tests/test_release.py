@@ -211,6 +211,27 @@ class DeltaTests(unittest.TestCase):
         with zipfile.ZipFile(self.delta) as bundle:
             return json.loads(bundle.read('index.json')), bundle.read('data')
 
+    def test_reuse_base_reader_across_blocks_and_literal_gaps(self):
+        body = bytearray(self.data)
+        body[2 * release.BLOCK] ^= 1
+        body[6 * release.BLOCK] ^= 1
+        (self.dist / 'tile').write_bytes(body)
+        release.pack(self.dist, self.delta, self.base)
+        handles = []
+        original = Path.open
+
+        def watch(path, *args, **kwargs):
+            handle = original(path, *args, **kwargs)
+            if path == self.base / 'tile':
+                handles.append(handle)
+            return handle
+
+        with patch.object(Path, 'open', watch):
+            release.unpack(self.delta, self.out, self.base)
+        self.assertEqual(len(handles), 2)  # One inventory and one reconstruction.
+        self.assertTrue(all(handle.closed for handle in handles))
+        self.assertEqual((self.out / 'tile').read_bytes(), body)
+
     def test_sparse_change_transmits_one_block_and_no_unchanged_rows(self):
         manifest, payload = self.roundtrip()
         self.assertEqual(manifest[0], release.DELTA)

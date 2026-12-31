@@ -1,4 +1,5 @@
 """Exact GLB image references in full, incremental and regional archives."""
+from io import BytesIO
 import gzip
 import json
 from pathlib import Path
@@ -39,6 +40,19 @@ class ImageArchiveTests(unittest.TestCase):
         self.assertEqual(release.inventory(self.out), before)
         self.assertEqual(release.inventory(self.dist), before)
         return self.inspect()
+
+    def test_stream_slices_and_verify_omitted_source_bytes(self):
+        files, _ = release.inventory(self.dist)
+        rows = list(release.recipes(self.dist, files))
+        self.assertTrue(release.share_model_ranges(self.dist, rows))
+        row = next(row for row in rows if row[0] == self.b.name)
+        start = row[3][0][0]
+        with self.b.open('r+b') as src:
+            src.seek(start)
+            src.write(bytes([self.image[0] ^ 1]))
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('buffered whole GLB')), \
+                self.assertRaisesRegex(ValueError, 'Source changed'):
+            release.write_row(self.dist, row, BytesIO())
 
     def test_reuses_identical_image_bytes_at_several_offsets(self):
         manifest, data = self.roundtrip()

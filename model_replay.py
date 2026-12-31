@@ -4,7 +4,6 @@ Only the packer reads the optional client catalogs. A release stores the
 winning layouts and compression settings, never a request to rerun a search.
 Every rebuilt file must match its original size and full SHA-256.
 """
-import base64
 from collections import defaultdict
 import hashlib
 import gzip
@@ -16,6 +15,7 @@ import struct
 import zlib
 
 import model_codec
+from release import decode_catalog, read_catalog, replay_reader
 
 OP = -3
 MAX_CATALOG = 1024 * 1024
@@ -43,13 +43,7 @@ def inflate(data, limit):
 
 
 def catalog(data):
-    entries = json.loads(data)
-    if isinstance(entries, dict) and isinstance(entries.get('gzip'), str):
-        raw = inflate(base64.b64decode(entries['gzip'], validate=True), MAX_CATALOG)
-        check(len(raw) == entries.get('size'))
-        entries = json.loads(raw)
-    check(isinstance(entries, dict))
-    return entries
+    return decode_catalog(data, MAX_CATALOG)
 
 
 def _payload(mode, layouts, members, read):
@@ -67,28 +61,38 @@ def _payload(mode, layouts, members, read):
         check(isinstance(slots, list) and len(slots) <= MAX_PARTS)
         raw = read(name, size)
         check(len(raw) == size and raw[:4] == b'glTF')
+        # Unmasked singles already are the exact input. For masked singles
+        # allocate the destination once and leave image slots zero-filled.
+        if not bundle:
+            payload = bytearray(size) if slots else raw
+            target = memoryview(payload)
+        view = memoryview(raw)
         pos = 0
         for slot in slots:
             check(isinstance(slot, list) and len(slot) in (2, 3) and all(type(n) is int for n in slot))
             start, length = slot[:2]
             check(pos <= start and length > 0 and start + length <= size)
-            payload.extend(raw[pos:start])
+            if bundle:
+                payload.extend(view[pos:start])
+            else:
+                target[pos:start] = view[pos:start]
             pos = start + length
-            if not bundle:
-                payload.extend(bytes(length))
             if len(slot) == 3:
                 offset = slot[2]
                 check(bundle and 0 <= offset <= MAX_BUNDLE - length)
-                part = raw[start:pos]
+                part = view[start:pos]
                 check(inline.setdefault(offset, part) == part)
-        payload.extend(raw[pos:])
+        if bundle:
+            payload.extend(view[pos:])
+        elif slots:
+            target[pos:] = view[pos:]
     # Bundle members omit every shared slot. Inline views follow all members
     # in output-offset order, with repeated references producing one copy.
     for offset, part in sorted(inline.items()):
         check(offset == len(payload))
         payload.extend(part)
     if mode in ('tables', 'pred'):
-        return model_codec.replay(bytes(payload), layouts, mode == 'pred')
+        return model_codec.replay(payload, layouts, mode == 'pred')
     return payload
 
 
@@ -142,11 +146,12 @@ def _groups(root, files, wanted):
         if not (re.fullmatch(r'munew-models/\w+\.json', path) and size <= MAX_CATALOG):
             continue
         try:
-            entries = catalog((root / path).read_bytes())
+            entries = read_catalog(root / path, MAX_CATALOG)
         except INVALID:
             continue
+        prefix = 'game-assets/' + Path(path).stem + '/'
         for filename, entry in entries.items():
-            model = 'game-assets/' + Path(path).stem + '/' + filename
+            model = prefix + filename
             try:
                 name, mode, offset, member = _member(model, entry, files)
             except INVALID:
@@ -167,6 +172,7 @@ def _spec(data, group, read):
         length, = struct.unpack_from('<I', decoded)
         check(0 < length <= model_codec.MAX_HEADER)
         layouts = json.loads(decoded[4:4+length])[0]
+        del decoded
     payload = _payload(mode, layouts, members, read)
     for memory in (8, 5):
         if _gzip(payload, memory, data[9]) == data:
@@ -184,13 +190,7 @@ def apply_replays(root, files, rows, *, budget=None):
         return False
     groups = _groups(root, files, candidates)
 
-    def read(name, size):
-        check(name in files and files[name][0] == size)
-        with (root / name).open('rb') as src:
-            raw = src.read(size + 1)
-        check(len(raw) == size and hashlib.sha256(raw).hexdigest() == files[name][1])
-        return raw
-
+    read = replay_reader(root, files)
     moved = []
     for row in rows:
         name, size, sha = row[:3]
