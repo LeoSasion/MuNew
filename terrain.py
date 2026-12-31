@@ -2,23 +2,18 @@
 import base64
 from collections import defaultdict
 import gzip
-import hashlib
 from io import BytesIO
 import json
 import subprocess
 from pathlib import Path
 import re
 
-from art import Image, publish, read_index
+from art import Image, cache_paths, digest, finish_cache, publish, read_index
 from grass import SLOTS, grass_ramp
 
 TILE = re.compile(r'(?:TerrainLight|Tile(?:Grass0[12]|Ground0[123]|Water0[12]|Wood01|Rock0[1-7]))\.OZJ')
 PACK_LIMIT = 2 * 1024 * 1024
 PREFIX = 16 * 1024
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def batches(items):
@@ -120,12 +115,7 @@ def terrain_packs(sources, isolated):
 
 
 def pack_terrain(client, *, isolated=False, exclude=frozenset()):
-    public = Path(client) / 'public'
-    root, dest = public / 'game-assets', public / 'munew-terrain'
-    state = Path(client) / '.git/munew-terrain.json'
-    if any(path.is_symlink() for path in (Path(client), public, root, dest, state.parent, state)):
-        raise ValueError('Refusing to follow symlinks in the terrain cache')
-    dest.mkdir(parents=True, exist_ok=True)
+    public, root, dest, state = cache_paths(client, 'terrain')
     usage = terrain_usage(client)
     catalogs, sources = {}, defaultdict(list)
     for folder in sorted(root.glob('World*')):
@@ -190,12 +180,6 @@ def pack_terrain(client, *, isolated=False, exclude=frozenset()):
             # The first owner of a digest must not reorder another map.
             catalog['files'] = dict(sorted(catalog['files'].items()))
         write(world + '.json', json.dumps(catalog, separators=(',', ':')).encode())
-    if state.parent.is_dir():
-        publish(state, json.dumps(active, sort_keys=True).encode())
-        for name in previous.keys() - active.keys():
-            if re.fullmatch(r'(?:[a-f0-9]{32}\.bin|World[0-9]+\.json)', name):
-                path = dest / name
-                if not path.is_symlink() and path.is_file() and digest(path.read_bytes()) == previous[name]:
-                    path.unlink()
+    finish_cache(dest, state, previous, active, r'(?:[a-f0-9]{32}\.bin|World[0-9]+\.json)')
     total = sum((dest / name).stat().st_size for name in active)
     print(f'Shared terrain: {len(catalogs)} worlds, {len(active) - len(catalogs)} packs, {total} bytes')

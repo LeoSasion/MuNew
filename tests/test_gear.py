@@ -111,6 +111,15 @@ class GearTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b'local')
         self.assertEqual((self.cache / 'Class.json').read_text(), '{}')
 
+    def test_rejects_redirected_private_index_before_publishing(self):
+        target = self.root / 'mine'
+        target.write_bytes(b'{}')
+        (self.root / '.git/munew-gear.json').symlink_to(target)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            gear.pack_gear(self.root)
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(target.read_bytes(), b'{}')
+
     def test_no_redirected_output(self):
         self.cache.symlink_to(self.player, target_is_directory=True)
         with self.assertRaises(ValueError):

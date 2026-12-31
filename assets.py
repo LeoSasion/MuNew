@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import sys
 
 import asset_refs
@@ -28,12 +29,11 @@ def regular(path):
 def inventory(client):
     result, linked = {}, {}
 
-    def record(path, name):
-        if not path.is_file() or '\\' in name or ':' in name:
+    def record(path, name, info):
+        if not stat.S_ISREG(info.st_mode) or '\\' in name or ':' in name:
             raise ValueError(f'Unsafe asset: {name}')
-        stat = path.stat()
-        if stat.st_nlink > 1:
-            other = linked.setdefault((stat.st_dev, stat.st_ino), name)
+        if info.st_nlink > 1:
+            other = linked.setdefault((info.st_dev, info.st_ino), name)
             if other != name:
                 raise ValueError(f'Hard-linked sources {other} and {name}. Make separate copies first.')
         digest = hashlib.sha256()
@@ -46,16 +46,19 @@ def inventory(client):
         extensions = asset_refs.TEXTURE if prefix.startswith(('packs/', 'items')) else EXTENSIONS
         for path in sorted(folder.iterdir()):
             name = prefix + '/' + path.name
-            if regular(path).is_dir():
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(f'Refusing a symlink: {path}')
+            if stat.S_ISDIR(info.st_mode):
                 visit(path, name)
             elif path.name.lower().endswith(extensions) or name in HD_TABLES:
-                record(path, name)
+                record(path, name, info)
 
     public = regular(client / 'public')
     regular(public / 'packs')
     index = regular(public / 'packs/index.json')
     if index.exists():
-        record(index, 'packs/index.json')
+        record(index, 'packs/index.json', index.lstat())
     for name in ('game-assets', 'Data', 'items', *(f'packs/{pack}' for pack in HD)):
         folder = regular((client if name == 'Data' else public) / name)
         if folder.exists():

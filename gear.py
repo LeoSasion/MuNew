@@ -1,22 +1,16 @@
 """Build optional S6 equipment sets. Never quantize a vertex or modify a GLB."""
 from collections import defaultdict
 import gzip
-import hashlib
 import json
-from pathlib import Path
 import re
 import struct
 
-from art import publish, read_index
+from art import cache_paths, digest, finish_cache, publish, read_index
 
 SLOTS = ('Helm', 'Armor', 'Pant', 'Glove', 'Boot')
 NAME = re.compile(r'((?:CW_|HDK_)?)(Helm|Armor|Pant|Glove|Boot)(Class|Male|ElfC?|Monk)([0-9]{2,3})\.glb')
 LIMIT = 1024 * 1024
 LENGTH = struct.Struct('<I')
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def compress(data):
@@ -162,12 +156,7 @@ def build_group(paths):
 
 
 def pack_gear(client, *, isolated=False, exclude=frozenset()):
-    public = Path(client) / 'public'
-    assets = public / 'game-assets'
-    player, dest = assets / 'Player', public / 'munew-gear'
-    if any(p.is_symlink() for p in (public, assets, player, dest)):
-        raise ValueError('Refusing a redirected equipment directory')
-    dest.mkdir(parents=True, exist_ok=True)
+    public, player, dest, state = cache_paths(client, 'gear', 'Player')
     groups = defaultdict(dict)
     for path in sorted(player.glob('*.glb')):
         match = NAME.fullmatch(path.name)
@@ -195,7 +184,6 @@ def pack_gear(client, *, isolated=False, exclude=frozenset()):
         total += len(data)
         original += sum(costs)
 
-    state = Path(client) / '.git/munew-gear.json'
     old = read_index(state)
     for name in old:
         if re.fullmatch(r'(?:CW_|HDK_)?(?:Class|Male|ElfC?|Monk)\.json', name):
@@ -206,13 +194,7 @@ def pack_gear(client, *, isolated=False, exclude=frozenset()):
         publish(dest / name, data)
         active[name] = 1
         total += len(data)
-    if state.parent.is_dir():
-        publish(state, json.dumps(active, sort_keys=True).encode())
-        for name in old.keys() - active.keys():
-            if re.fullmatch(r'[a-f0-9]{32}\.bin', name):
-                path = dest / name
-                if not path.is_symlink() and path.is_file() and digest(path.read_bytes())[:32] == name[:32]:
-                    path.unlink()
+    finish_cache(dest, state, old, active, r'[a-f0-9]{32}\.bin', named_chunks=True)
     count = sum(map(len, indexes.values()))
     print(f'Equipment: {count} packs, gzip {original} -> {total} bytes including indexes')
     return textures

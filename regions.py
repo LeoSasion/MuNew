@@ -1,9 +1,6 @@
 """Ship a static build as verified core, world and optional shared cache archives."""
 import argparse
-import base64
 from collections import defaultdict
-import gzip
-from io import BytesIO
 from itertools import chain
 import json
 from pathlib import Path
@@ -25,20 +22,6 @@ INDEX = re.compile(r'munew-(?:(models/Object|terrain/World)([0-9]{1,10})|models/
 MAX_CATALOG = 4 * 1024 * 1024
 
 
-def catalog(path):
-    """Read only generated indexes, including the optional compressed GLB table."""
-    check(path.stat().st_size <= MAX_CATALOG, 'Large cache index')
-    data = json.loads(path.read_bytes())
-    if isinstance(data.get('gzip'), str):
-        size = data['size']
-        check(type(size) is int and 0 < size <= MAX_CATALOG, 'Invalid catalog length')
-        with gzip.GzipFile(fileobj=BytesIO(base64.b64decode(data['gzip'], validate=True))) as f:
-            raw = f.read(size + 1)
-        check(len(raw) == size, 'Wrong catalog size')
-        data = json.loads(raw)
-    return data
-
-
 def cache_owners(root, files):
     # A map needs every chunk referenced by its catalog. Keep the whole
     # family in core if we cannot establish all the references.
@@ -52,7 +35,7 @@ def cache_owners(root, files):
         if prefix in unknown:
             continue
         try:
-            data = catalog(root / name)
+            data = release.read_catalog(root / name, MAX_CATALOG)
             if not match:
                 for path, image in data.items():
                     check(re.fullmatch(r'[a-f0-9]{24}\.(png|webp)', image), 'Unknown sprite key')

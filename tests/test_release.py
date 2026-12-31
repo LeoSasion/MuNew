@@ -1,4 +1,5 @@
 """Exercise compact distribution and recovery with synthetic files."""
+import base64
 import gzip
 import hashlib
 import json
@@ -107,6 +108,58 @@ class ReleaseTests(unittest.TestCase):
                     release.unpack(self.archive, self.out)
                 self.assertFalse(self.out.exists())
                 self.assertFalse((self.root / 'outside').exists())
+
+    def test_unmatched_image_sizes_do_not_read_wrappers_twice(self):
+        (self.dist / 'Tile.OZJ').write_bytes(bytes(24) + b'one')
+        (self.dist / 'Input.OZT').write_bytes(bytes(4) + b'two')
+        image = self.dist / 'Alias.tga'
+        image.write_bytes(b'different length')
+        files, _ = release.inventory(self.dist)
+        with patch.object(Path, 'open', side_effect=AssertionError('unexpected second read')):
+            self.assertTrue(all(len(row) == 3 for row in release.recipes(self.dist, files)))
+        image.write_bytes(b'two')
+        files, _ = release.inventory(self.dist)
+        row, = (row for row in release.recipes(self.dist, files) if row[0] == image.name)
+        self.assertEqual(row[3:], ['Input.OZT', 4])
+
+    def test_selection_checks_implicit_parent_and_every_leaf(self):
+        bad = self.dist / 'folder'
+        bad.symlink_to(self.root, target_is_directory=True)
+        for name in ('folder/sub/x', 'folder'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'symbolic'):
+                release.pack(self.dist, self.archive, selection=({name: (0, '')}, []))
+        bad.unlink()
+        bad.mkdir()
+        (bad / 'a').write_bytes(b'ok')
+        (bad / 'b').symlink_to(bad / 'a')
+        files = {'folder/a': (2, hashlib.sha256(b'ok').hexdigest()), 'folder/b': (0, '')}
+        with self.assertRaisesRegex(ValueError, 'symbolic'):
+            release.pack(self.dist, self.archive, selection=(files, ['folder']))
+        self.assertFalse(self.archive.exists())
+
+    def test_single_block_index_preserves_first_owner_and_skips_empty_files(self):
+        chunk = bytes(release.BLOCK)
+        for name, data in [('a', chunk), ('b', chunk), ('c', b''), ('d', chunk + b'd')]:
+            (self.dist / name).write_bytes(data)
+        blocks = {}
+        files, _ = release.inventory(self.dist, blocks)
+        self.assertEqual(blocks, {files['a'][1]: (self.dist / 'a', 0, release.BLOCK),
+                                  hashlib.sha256(b'd').hexdigest(): (self.dist / 'd', release.BLOCK, 1)})
+
+    def test_catalog_caps_encoded_and_inflated_bytes(self):
+        path = self.dist / 'Object1.json'
+        raw = json.dumps({'glb': 'X' * 200}).encode()
+        encoded = base64.b64encode(gzip.compress(raw)).decode()
+        path.write_bytes(raw)
+        self.assertEqual(release.read_catalog(path, len(raw)), json.loads(raw))
+        with self.assertRaises(ValueError):
+            release.read_catalog(path, len(raw) - 1)
+        for size in (len(raw) - 1, len(raw) + 1, float(len(raw)), -1):
+            path.write_text(json.dumps({'size': size, 'gzip': encoded}))
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                release.read_catalog(path, len(raw) + 1)
+        path.write_text(json.dumps({'size': len(raw), 'gzip': encoded}))
+        self.assertEqual(release.read_catalog(path, len(raw)), json.loads(raw))
 
     def test_pack_write_failure_cleans_up(self):
         (self.dist / 'asset').write_bytes(b'keep')

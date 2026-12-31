@@ -18,15 +18,17 @@ const isolated = settings?.isolate_assets === true;
 const keepWorldFiles = new Set(settings?.keep_world_files ?? []);
 
 function directory(path) {
-  if (!existsSync(path)) return false;
-  if (!lstatSync(path).isDirectory()) throw Error('Expected a real directory: ' + path);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isDirectory()) throw Error('Expected a real directory: ' + path);
   return true;
 }
 
 function matches(file, source, skip = 0) {
-  if (!existsSync(source) || !lstatSync(source).isFile()) return false;
+  const stat = lstatSync(source, { throwIfNoEntry: false });
+  if (!stat?.isFile()) return false;
   const size = statSync(file).size;
-  return size > 0 && size + skip === statSync(source).size &&
+  return size > 0 && size + skip === stat.size &&
     readFileSync(file).equals(readFileSync(source).subarray(skip));
 }
 
@@ -75,8 +77,12 @@ function trimWorlds(suffix) {
 function manifest(path) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.size > 2 * 1024 * 1024) return;
+  return parse(readFileSync(path, 'utf8'));
+}
+
+function parse(text) {
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    return JSON.parse(text);
   } catch (err) {
     if (!(err instanceof SyntaxError)) throw err;
   }
@@ -92,7 +98,7 @@ function previousHD(dir, desc) {
   if (!stat?.isFile() || stat.size !== desc[2]) return;
   const data = readFileSync(path);
   if (createHash('sha256').update(data).digest('hex') !== desc[1]) return;
-  const table = manifest(path);
+  const table = parse(data.toString('utf8'));
   if (Array.isArray(table) && table.length === 2 && table[0] === 1 &&
       Array.isArray(table[1]) && table[1].length && table[1].every(row =>
         Array.isArray(row) && row.length >= 3 && /^[a-f0-9]{64}$/.test(row[0]) &&
@@ -108,9 +114,9 @@ function planPack(root, info, indexBytes) {
   const pack = manifest(path);
   if (pack?.id !== info.id || pack.name !== info.name || !pack.textures ||
       typeof pack.textures !== 'object' || Array.isArray(pack.textures)) return;
-  const textures = Object.entries(pack.textures);
-  const names = [...new Set(Object.values(pack.textures))];
-  if (!isolated && (textures.length !== info.textures || names.length !== textures.length)) return;
+  const files = Object.values(pack.textures);
+  const names = [...new Set(files)];
+  if (!isolated && (files.length !== info.textures || names.length !== files.length)) return;
   const seen = new Set();
   for (const name of names) {
     if (typeof name !== 'string' || !name.endsWith('.webp') ||
@@ -120,9 +126,8 @@ function planPack(root, info, indexBytes) {
     seen.add(name.toLowerCase());
   }
 
-  const byContent = new Map(), aliases = new Map();
-  const outputs = new Map(), copies = [], groups = new Map();
-  const prune = process.env.MU_PRUNE_PACKS === '1';
+  const groups = new Map(), aliases = new Map(), outputs = new Map();
+  const prune = isolated && process.env.MU_PRUNE_PACKS === '1';
   let total = 0, bytes = 0;
   // Use an existing, short URL to keep old downloads useful. Resolve ties
   // in manifest order so a rebuild does not depend on directory order.
@@ -139,46 +144,38 @@ function planPack(root, info, indexBytes) {
     if (!stat?.isFile() || !stat.size || stat.size > 16 * 1024 * 1024) return;
     const data = readFileSync(source);
     const hash = createHash('sha256').update(data).digest('hex');
-    if (isolated) {
-      // On a versioned deployment give even a singleton the same stable URL
-      // it would have with peers. Otherwise keep every original URL intact.
-      const independent = keepHD.has('packs/' + info.id + '/' + name);
-      if (!prune) {
-        // Preserve every URL. The local downloader may copy verified bytes
-        // between these names, but an explicit exclusion always stands alone.
-        const key = independent ? '/' + name : hash;
-        const row = groups.get(key);
-        if (row) {
-          if (!data.equals(readFileSync(join(dir, row[2])))) throw Error('Texture collision in ' + info.id);
-          row.push(name);
-        } else groups.set(key, [hash, data.length, name]);
-      }
-      const dest = prune && !independent ? 'munew-' + hash + '.webp' : name;
-      if (dest !== name) {
-        aliases.set(name, dest);
-        copies.push(source);
-      }
-      if (!outputs.has(dest)) {
-        outputs.set(dest, source);
-        bytes += data.length;
-      } else if (!data.equals(readFileSync(outputs.get(dest)))) {
-        throw Error('Texture collision in ' + info.id);
-      }
+    const independent = isolated && keepHD.has('packs/' + info.id + '/' + name);
+    if (isolated && !prune) {
+      // Preserve every URL. Only the download plan may share image bytes.
+      bytes += data.length;
+      const key = independent ? '/' + name : hash;
+      const row = groups.get(key);
+      if (row) {
+        if (!data.equals(readFileSync(join(dir, row[2])))) throw Error('Texture collision in ' + info.id);
+        row.push(name);
+      } else groups.set(key, [hash, data.length, name]);
       continue;
     }
+    // Versioned isolated builds use stable content names. Legacy builds
+    // keep the first URL of each group, even when pruning physical copies.
     total += data.length;
-    const first = byContent.get(hash);
-    if (first) {
-      if (!data.equals(readFileSync(join(dir, first)))) return;
-      aliases.set(name, first);
-    } else {
-      byContent.set(hash, name);
+    const key = prune ? (independent ? name : 'munew-' + hash + '.webp') : hash;
+    const first = outputs.get(key);
+    if (!first) {
+      outputs.set(key, name);
       bytes += data.length;
+    } else if (!data.equals(readFileSync(join(dir, first)))) {
+      if (prune) throw Error('Texture collision in ' + info.id);
+      return;
     }
+    const dest = prune ? key : first ?? name;
+    if (dest !== name) aliases.set(name, dest);
   }
+  const create = [];
+  let sidecar, retired;
   if (isolated) {
     const previous = JSON.stringify(pack.muHD), transfer = info.muTransfer;
-    let retired = previousHD(dir, pack.muHD), sidecar;
+    retired = previousHD(dir, pack.muHD);
     delete pack.muHD;
     delete info.muTransfer;
     if (!prune && groups.size < names.length && names.length <= 16384) {
@@ -202,23 +199,20 @@ function planPack(root, info, indexBytes) {
         else if (!previousHD(dir, descriptor)) throw Error('Conflicting HD transfer index: ' + target);
       }
     }
-    if (!aliases.size && !sidecar && info.bytes === bytes && info.textures === textures.length &&
+    if (!aliases.size && !sidecar && info.bytes === bytes && info.textures === files.length &&
         previous === JSON.stringify(pack.muHD) && transfer === info.muTransfer) return;
-    const create = [];
-    for (const [name, source] of outputs) {
-      const target = join(dir, name);
-      if (target === source) continue;
+    for (const [name, original] of outputs) {
+      if (name === original) continue;
+      const target = join(dir, name), source = join(dir, original);
       if (lstatSync(target, { throwIfNoEntry: false })) {
         if (!matches(source, target)) throw Error('Conflicting HD texture: ' + name);
       } else create.push([source, target]);
     }
-    for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
-    info.textures = textures.length;
-    return { path, pack, bytes, copies, create, sidecar, retired };
-  }
-  if (!aliases.size || total !== info.bytes || bytes > total * 0.9) return;
-  for (const [label, name] of textures) pack.textures[label] = aliases.get(name) ?? name;
-  return { path, pack, bytes, copies: [...aliases.keys()].map(name => join(dir, name)) };
+    info.textures = files.length;
+  } else if (!aliases.size || total !== info.bytes || bytes > total * 0.9) return;
+  if (aliases.size)
+    for (const [label, name] of Object.entries(pack.textures)) pack.textures[label] = aliases.get(name) ?? name;
+  return { path, pack, bytes, create, sidecar, retired, copies: [...aliases.keys()].map(name => join(dir, name)) };
 }
 
 // Replace the directory entry rather than modifying any hard-linked source.
@@ -250,7 +244,7 @@ function sharePacks() {
     plans.push(plan);
   }
   if (!plans.length) return;
-  for (const plan of plans) for (const [source, target] of plan.create ?? [])
+  for (const plan of plans) for (const [source, target] of plan.create)
     copyFileSync(source, target, constants.COPYFILE_EXCL);
   for (const { sidecar } of plans) if (sidecar)
     writeFileSync(sidecar.target, sidecar.data, { flag: 'wx' });
@@ -275,9 +269,10 @@ function splitPacks() {
     const files = [];
     function compare(name) {
       const dir = join(from, name), out = join(to, name);
-      if (!directory(out) || readdirSync(dir).length !== readdirSync(out).length)
+      const entries = readdirSync(dir, { withFileTypes: true });
+      if (!directory(out) || entries.length !== readdirSync(out).length)
         throw Error('Existing dist-packs differs. Move it before rebuilding.');
-      for (const item of readdirSync(dir, { withFileTypes: true })) {
+      for (const item of entries) {
         const path = join(dir, item.name);
         if (item.isDirectory()) compare(join(name, item.name));
         else if (item.isFile() && matches(path, join(out, item.name))) files.push(path);

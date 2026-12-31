@@ -12,7 +12,7 @@ import zlib
 from typing import NamedTuple, Union
 
 import model_codec
-from art import publish, read_index
+from art import cache_paths, digest, finish_cache, publish, read_index
 
 # Keep small textures inline: a separate request can cost more than it saves.
 MIN_TEXTURE = 2048
@@ -26,10 +26,6 @@ MAX_EXTRA = 8 * 1024
 MAX_MEMBERS = 6
 TRIAL_LIMIT = MAX_EXTRA + 2048  # Allow some room for gzip to reuse shared headers.
 CHUNK = re.compile(r"[0-9a-f]{32}\.(?:bin|img)")
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE):
@@ -747,11 +743,7 @@ def isolated_models(dest, folders, state):
 
 def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False,
                 isolated=False, exclude=frozenset()):
-    public = Path(client) / 'public'
-    root, dest = public / 'game-assets', public / 'munew-models'
-    if public.is_symlink() or root.is_symlink() or dest.is_symlink() or (Path(client) / '.git').is_symlink():
-        raise ValueError('Refusing to follow symlinks in the model cache')
-    dest.mkdir(parents=True, exist_ok=True)
+    public, root, dest, state = cache_paths(client, 'models')
     folders = {}
     for folder in sorted(root.glob('*')):
         selected = (scene and SCENE.fullmatch(folder.name)) or (core and folder.name in CORE)
@@ -768,7 +760,6 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False,
         manifests, chunks, baseline = grouped_models(dest, folders, gear_textures)
 
     # Retire only our own old files, after all new chunks and indexes are live.
-    state = Path(client) / '.git/munew-models.json'
     old = read_index(state)
     for index in old:
         if index.endswith('.json') and (SCENE.fullmatch(index[:-5]) or index[:-5] in CORE):
@@ -778,14 +769,7 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False,
         data = encode_catalog(entries)
         publish(dest / index, data)
         total += len(data)
-    if state.parent.is_dir():
-        publish(state, json.dumps(dict.fromkeys(sorted(chunks | manifests.keys()), 1)).encode())
-        for name in old.keys() - chunks:
-            if CHUNK.fullmatch(name):
-                target = dest / name
-                if (not target.is_symlink() and target.is_file()
-                        and digest(target.read_bytes())[:32] == name[:32]):
-                    target.unlink()
+    finish_cache(dest, state, old, dict.fromkeys(chunks | manifests.keys(), 1), CHUNK, named_chunks=True)
     count = sum(len(x) for x in manifests.values())
     mode = 'Isolated' if isolated else 'Shared'
     print(f'{mode} models: {count} GLBs, gzip {baseline} -> cache {total} bytes including catalogs')

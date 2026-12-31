@@ -1,8 +1,10 @@
 """Losslessly ship a built client. Restore its complete static tree before serving."""
 import argparse
+import base64
 from contextlib import contextmanager
 import gzip
 import hashlib
+from io import BytesIO
 from itertools import chain
 import json
 from pathlib import Path, PureWindowsPath
@@ -101,8 +103,11 @@ def inventory(root, blocks=None):
                 total += info.st_size
                 check(total <= MAX_TREE, 'Tree exceeds release limit')
                 with path.open('rb') as src:
-                    if blocks is None:
-                        files[name] = info.st_size, stream(src, info.st_size)
+                    if blocks is None or info.st_size <= BLOCK:
+                        digest = stream(src, info.st_size)
+                        files[name] = info.st_size, digest
+                        if blocks is not None and info.st_size:
+                            blocks.setdefault(digest, (path, 0, info.st_size))
                     else:
                         sha = hashlib.sha256()
                         for offset, part in read_blocks(src, info.st_size):
@@ -115,18 +120,39 @@ def inventory(root, blocks=None):
     return files, dirs
 
 
+def read_catalog(path, limit):
+    """Read a plain or compressed cache table bounded by the caller's budget."""
+    with path.open('rb') as src:
+        raw = src.read(limit + 1)
+    check(len(raw) <= limit, 'Large cache index')
+    data = json.loads(raw)
+    if isinstance(data, dict) and isinstance(data.get('gzip'), str):
+        size = data.get('size')
+        check(type(size) is int and 0 < size <= limit, 'Invalid catalog length')
+        with gzip.GzipFile(fileobj=BytesIO(base64.b64decode(data['gzip'], validate=True))) as src:
+            raw = src.read(size + 1)
+        check(len(raw) == size, 'Wrong catalog size')
+        data = json.loads(raw)
+    check(isinstance(data, dict), 'Invalid cache index')
+    return data
+
+
 def recipes(root, files):
     # Sidecars precede originals. An OZT can itself come from a .gz and
     # subsequently supply a TGA. Store the exact gzip bytes, never recompress
     # in an attempt to reproduce a particular encoder's output.
-    def order(name):
+    images, sizes, ordered = set(), set(), []
+    for name, (size, sha) in files.items():
         ext = Path(name).suffix.lower()
-        return (0 if ext == '.gz' else 1 if ext in WRAPPERS else 3 if ext == '.img' else 2), name
+        if ext in ('.jpg', '.jpeg', '.tga'):
+            sizes.add(size)
+            images.add(sha)
+        priority = 0 if ext == '.gz' else 1 if ext in WRAPPERS else 3 if ext == '.img' else 2
+        ordered.append((priority, name, ext))
 
     refs = {}
-    images = {sha for name, (_, sha) in files.items()
-              if Path(name).suffix.lower() in ('.jpg', '.jpeg', '.tga')}
-    for name in sorted(files, key=order):
+    ordered.sort()
+    for _, name, ext in ordered:
         size, sha = files[name]
         # Optional last two fields: prior path and operation. -1 inflates,
         # 0 copies, and 4 or 24 strip the corresponding wrapper.
@@ -135,17 +161,21 @@ def recipes(root, files):
         if not ref or ref[-1] != 0:
             refs[sha] = [name, 0]
 
-        ext = Path(name).suffix.lower()
         if ext == '.gz' and name[:-3] in files:
             expected, original = files[name[:-3]]
+            if original in refs:
+                continue
             try:
                 with gzip.open(root / name, 'rb') as src:
                     if stream(src, expected) == original:
-                        refs.setdefault(original, [name, -1])
+                        refs[original] = [name, -1]
             except (gzip.BadGzipFile, EOFError, ValueError, zlib.error):
                 pass  # Invalid or stale sidecar: store both independently.
         elif ext in WRAPPERS and size > WRAPPERS[ext]:
             prefix = WRAPPERS[ext]
+            # Trimmed builds usually have no matching standalone images.
+            if size - prefix not in sizes:
+                continue
             with (root / name).open('rb') as src:
                 src.seek(prefix)
                 image = stream(src, size - prefix)
@@ -342,8 +372,15 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
     if selection is not None:
         check(base is None, 'A partial selection cannot be a delta')
         files, dirs = selection
+        # Validate each member, but walk a shared parent chain only once.
+        checked = set()
         for name in chain(dirs, files):
-            location(root / safe(name))
+            path = root / safe(name)
+            folder = name.rpartition('/')[0]
+            if folder not in checked:
+                location(path.parent)
+                checked.add(folder)
+            check(not path.is_symlink(), 'No symbolic links in paths')
     else:
         files, dirs = inventory(root)
     if base is None:

@@ -494,6 +494,22 @@ test('versioned isolated HD URLs do not depend on who else uses a texture', t =>
   assert.equal(build('grey'), build('orange'));
 });
 
+test('a versioned output collision preserves the original manifest and independent source files', t => {
+  const tree = fixture(t);
+  const { file, write, run } = tree;
+  const info = hdPack(tree);
+  const base = 'packs/' + info.id + '/';
+  const dest = base + 'munew-' + digest('grey') + '.webp';
+  const original = readFileSync(file(base + 'pack.json'));
+  write('packs/index.json', JSON.stringify({ packs: [info] }));
+  write('../.git/munew.json', JSON.stringify({ isolate_assets: true }));
+  write(dest, 'local');
+  assert.throws(() => run({ MU_PRUNE_PACKS: '1' }), /Conflicting HD texture/);
+  assert.deepEqual(readFileSync(file(base + 'pack.json')), original);
+  assert.equal(readFileSync(file(dest), 'utf8'), 'local');
+  assert.equal(readFileSync(file(base + 'tile.webp'), 'utf8'), 'grey');
+});
+
 test('gear catalog resolves isolated slots without claiming another slot or an invalid pack', t => {
   const { dist, write } = fixture(t);
   const raw = gzipSync('helm'), key = digest(raw).slice(0, 32);

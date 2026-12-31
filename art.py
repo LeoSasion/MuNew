@@ -130,6 +130,10 @@ def smallest(data):
     return best
 
 
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def read_index(path):
     try:
         index = json.loads(path.read_text(encoding="utf8"))
@@ -142,7 +146,7 @@ def generated(dest, name):
     if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{24}\.(png|webp)", name):
         return False
     path = dest / name
-    return path.is_file() and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest()[:24] == name[:24]
+    return path.is_file() and not path.is_symlink() and digest(path.read_bytes())[:24] == name[:24]
 
 
 def publish(path, data):
@@ -156,6 +160,37 @@ def publish(path, data):
         temp.replace(path)
 
 
+def cache_paths(client, kind, subdir=''):
+    client = Path(client)
+    public = client / 'public'
+    assets = public / 'game-assets'
+    root, dest = assets / subdir, public / ('munew-' + kind)
+    state = client / '.git' / (dest.name + '.json')
+    if any(p.is_symlink() for p in (client, public, assets, root, dest, state.parent, state)):
+        raise ValueError(f'Refusing to follow symlinks in the {kind} cache')
+    dest.mkdir(parents=True, exist_ok=True)
+    return public, root, dest, state
+
+
+def finish_cache(dest, state, previous, active, allowed, *, named_chunks=False):
+    """After publication only remove verified former outputs, never local edits."""
+    if not state.parent.is_dir():
+        return
+    publish(state, json.dumps(active, sort_keys=True).encode())
+    for name in previous.keys() - active.keys():
+        if not re.fullmatch(allowed, name):
+            continue
+        path = dest / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        sha = digest(path.read_bytes())
+        # Models and gear use a digest prefix in the filename. Terrain
+        # catalogs and their packs require the full hash saved in state.
+        verified = sha[:32] == name[:32] if named_chunks else sha == previous[name]
+        if verified:
+            path.unlink()
+
+
 def pack_sprite(dest, raw):
     data = png(raw)
     if not data:
@@ -163,7 +198,7 @@ def pack_sprite(dest, raw):
     data, extension = smallest(data)
     if len(data) >= len(raw):
         return None
-    name = hashlib.sha256(data).hexdigest()[:24] + extension
+    name = digest(data)[:24] + extension
     publish(dest / name, data)
     return name
 
@@ -218,7 +253,7 @@ def pack_art(client, *, exclude=frozenset()):
         raw = file.read_bytes()
         # Key the private build cache by content so aliases and renames share
         # one conversion. The public manifest remains keyed by game path.
-        signature = "v3:" + codec + ":" + hashlib.sha256(raw).hexdigest()
+        signature = "v3:" + codec + ":" + digest(raw)
         if signature not in current:
             name = fingerprints.get(signature)
             if not isinstance(name, str) or name not in previous or not generated(dest, name):

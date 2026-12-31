@@ -1,6 +1,5 @@
 """Optional compact deployment of a built MuNew client, with reversible file aliases."""
 import argparse
-import base64
 from dataclasses import dataclass, field
 import gzip
 import io
@@ -9,7 +8,7 @@ from pathlib import Path
 import zlib
 
 from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, destination, inventory, location,
-                     recipes, replay_api, replay_summary, safe, share_model_ranges, stream)
+                     read_catalog, recipes, replay_api, replay_summary, safe, share_model_ranges, stream)
 
 FORMAT = 'munew-compact-1'
 ATLAS_FORMAT = 'munew-compact-2'
@@ -124,17 +123,8 @@ def atlas_hints(root, files):
         if path.parent.name != 'munew-models' or path.suffix != '.json' or size > limit:
             continue
         try:
-            entries = json.loads((root / name).read_bytes())
-            if isinstance(entries, dict) and isinstance(entries.get('gzip'), str):
-                data = base64.b64decode(entries['gzip'], validate=True)
-                with gzip.GzipFile(fileobj=io.BytesIO(data)) as src:
-                    raw = src.read(limit + 1)
-                if len(raw) > limit or len(raw) != entries.get('size'):
-                    continue
-                entries = json.loads(raw)
+            entries = read_catalog(root / name, limit)
         except (ValueError, OSError, EOFError, zlib.error, RecursionError):
-            continue
-        if not isinstance(entries, dict):
             continue
         for filename, entry in entries.items():
             model = (path.parent.parent / 'game-assets' / path.stem / filename).as_posix()
