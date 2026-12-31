@@ -97,6 +97,40 @@ it('starts geometry without the last tile and cleans up if that download fails',
   for (const t of [frame, ramp]) expect(t.dispose).toHaveBeenCalledTimes(1);
 });
 
+it('releases finished resources on abort without waiting for a stalled tile', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  const owner = new AbortController();
+  let finish!: (bytes: Uint8Array) => void;
+  const last = new Promise<Uint8Array>(resolve => { finish = resolve; });
+  io.consume.mockImplementation((file: string) =>
+    file === 'b' ? last : Promise.resolve(new Uint8Array(32)));
+  const task = prepareTerrain(scene, 0, undefined, owner.signal);
+  await vi.waitFor(() => expect(io.ground).toHaveBeenCalledOnce());
+  owner.abort();
+  for (const t of [frame, ramp]) expect(t.dispose).toHaveBeenCalledOnce();
+  finish(new Uint8Array(32));
+  await expect(task).rejects.toMatchObject({ name: 'AbortError' });
+  expect(io.array).not.toHaveBeenCalled();
+  expect(io.tiles).not.toHaveBeenCalled();
+  for (const t of [frame, ramp]) expect(t.dispose).toHaveBeenCalledOnce();
+});
+
+it('disposes a late array once and never falls back to per-tile textures after cancellation', async () => {
+  const { prepareTerrain } = await import('./getTerrainData');
+  for (const result of [{ texture: array }, null]) {
+    const owner = new AbortController();
+    let finish!: (value: typeof result) => void;
+    io.array.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const task = prepareTerrain(scene, 0, undefined, owner.signal);
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    owner.abort();
+    finish(result);
+    await expect(task).rejects.toMatchObject({ name: 'AbortError' });
+  }
+  expect(array.dispose).toHaveBeenCalledOnce();
+  expect(io.tiles).not.toHaveBeenCalled();
+});
+
 it('disposes early tile and grass resources when the light map is malformed', async () => {
   const { prepareTerrain } = await import('./getTerrainData');
   io.consume.mockImplementation(async (file: string) => new Uint8Array(file === 'light' ? 8 : 32));

@@ -7,7 +7,7 @@ import { roomObjects } from '../client/src/libs/mu/sceneLoading.ts';
 const loader = new URL('../client/src/libs/mu/loadMapIntoScene.ts', import.meta.url);
 let serial = 0;
 async function setup(t, shared = false) {
-  const builds = [], disposed = [], notices = [], rooms = [], streams = [];
+  const builds = [], disposed = [], released = [], notices = [], rooms = [], streams = [];
   const primes = [];
   const noop = () => {};
   const system = { reset: noop };
@@ -33,7 +33,10 @@ async function setup(t, shared = false) {
       rooms.push(roomObjects(mapIndex));
       await controls.create(mapIndex);
     } },
-    prepareTerrain: (_, map) => controls.prepare(map),
+    async prepareTerrain(_, map, pos, signal) {
+      await controls.prepare(map, signal);
+      return { map };
+    },
     async getTerrainData(_, map) {
       builds.push(map);
       await controls.build(map);
@@ -42,7 +45,8 @@ async function setup(t, shared = false) {
         RequestTerrainHeight: () => 2,
       };
     },
-    disposePreparedTerrain: noop, lookDirector: noop, assetWorldNum: Number, rememberWorld: noop,
+    disposePreparedTerrain: terrain => released.push(terrain.map),
+    lookDirector: noop, assetWorldNum: Number, rememberWorld: noop,
     weather: system, lighting: system, effects: system, events: system,
     skills: system, combat: system, quests: system, sound: system,
     disposeGrassField: noop, disposePropBatches: noop, disposeEffectLights: noop,
@@ -67,8 +71,87 @@ async function setup(t, shared = false) {
   t.after(() => { hooks.deregister(); delete globalThis[key]; });
   const { loadMapIntoScene } = await import(loader.href + '?' + key);
   const warp = (map, pos) => loadMapIntoScene(world, map, pos);
-  return { world, warp, controls, builds, disposed, notices, rooms, streams, primes, tile: dependencies.MapTileObject };
+  return { world, warp, controls, builds, disposed, released, notices, rooms, streams, primes, tile: dependencies.MapTileObject };
 }
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+for (const dest of [0, 2]) {
+  test('a stalled preparation cannot delay a superseding warp to ' + dest, async t => {
+    const { world, warp, controls, builds, disposed, released, notices } = await setup(t);
+    await warp(0);
+    const gate = Promise.withResolvers();
+    let first;
+    controls.prepare = async (map, signal) => {
+      if (map === 1) { first = signal; await gate.promise; }
+    };
+    const obsolete = warp(1);
+    await flush();
+    const current = warp(dest, { x: 17, y: 4 });
+    await flush();
+    assert.equal(first.aborted, true);
+    assert.deepEqual(notices, [['warpCompleted', 0], ['warpCompleted', dest]]);
+    assert.deepEqual(builds, dest === 0 ? [0] : [0, 2]);
+    assert.deepEqual(disposed, dest === 0 ? [] : [0]);
+    gate.resolve();
+    await Promise.all([obsolete, current]);
+    await flush();
+    assert.deepEqual(released, [1]);
+    assert.equal(world.terrain.mesh.map, dest);
+    assert.deepEqual(world.playerEntity.transform.pos, { x: 17, y: 2, z: 4 });
+    assert.equal(notices.length, 2);
+  });
+}
+
+test('only one stale preparation drains and a late error never retries or installs', async t => {
+  const { warp, controls, builds, released, notices } = await setup(t);
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  const started = [];
+  controls.prepare = async (map, signal) => {
+    started.push([map, signal]);
+    await gates[map]?.promise;
+  };
+  const tasks = [];
+  for (const map of [0, 1, 2, 3]) {
+    tasks.push(warp(map));
+    await flush();
+  }
+  assert.deepEqual(started.map(([map]) => map), [0, 1]);
+  assert.ok(started.every(([, signal]) => signal.aborted));
+  gates[0].reject(Error('abandoned request'));
+  await flush();
+  assert.deepEqual(started.map(([map]) => map), [0, 1, 3]);
+  assert.deepEqual(notices, [['warpCompleted', 3]]);
+  gates[1].resolve();
+  await Promise.all(tasks);
+  await flush();
+  assert.deepEqual(released, [1]);
+  assert.deepEqual(builds, [3]);
+  assert.deepEqual(notices, [['warpCompleted', 3]]);
+});
+
+test('disposing a scene cancels preparation and releases its eventual result', async t => {
+  const { world, warp, controls, builds, released, notices } = await setup(t);
+  let cancel, signal;
+  world.scene.onDisposeObservable = {
+    addOnce(fn) { return cancel = fn; },
+    remove(fn) { assert.equal(fn, cancel); cancel = undefined; },
+  };
+  const gate = Promise.withResolvers();
+  controls.prepare = async (_, token) => { signal = token; await gate.promise; };
+  const task = warp(2);
+  await flush();
+  world.scene.isDisposed = true;
+  cancel();
+  await task;
+  assert.equal(cancel, undefined);
+  assert.equal(signal.aborted, true);
+  gate.resolve();
+  await flush();
+  assert.deepEqual(released, [2]);
+  assert.deepEqual(builds, []);
+  assert.deepEqual(notices, []);
+});
 
 test('a rapid return during terrain construction restores the old map and releases both meshes once', async t => {
   const { world, warp, controls, builds, disposed, notices, rooms, streams } = await setup(t);

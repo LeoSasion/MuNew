@@ -3,7 +3,7 @@
 export type LayerPlan = { order: string[]; aliases: number[] };
 type Point = { x: number; y: number };
 type Mapping = { layer1: Uint8Array; layer2: Uint8Array };
-type Read = (name: string, files: ReadonlySet<string>) => Promise<Uint8Array>;
+type Read = (name: string, files: ReadonlySet<string>, signal?: AbortSignal) => Promise<Uint8Array>;
 
 export function layerPlan(names: string[], data: unknown, pos?: Point): LayerPlan | undefined {
   if (!Array.isArray(data)) return;
@@ -47,14 +47,17 @@ function covers({ layer1, layer2 }: Mapping, aliases: number[]) {
 export function startTerrainInputs<T extends Mapping>(
   names: string[], read: Read,
   parse: (height: Uint8Array, att: Uint8Array, map: Uint8Array, objects: Uint8Array) => Promise<T>,
-  hint?: Promise<LayerPlan | undefined>
+  hint?: Promise<LayerPlan | undefined>, signal?: AbortSignal
 ) {
   const files = new Set(names);
   const reads = new Map<string, Promise<Uint8Array>>();
   const take = (name: string) => {
     let bytes = reads.get(name);
     if (!bytes) {
-      try { bytes = read(name, files); }
+      try {
+        signal?.throwIfAborted();
+        bytes = read(name, files, signal);
+      }
       catch (error) { bytes = Promise.reject(error); }
       reads.set(name, bytes);
     }
@@ -62,9 +65,14 @@ export function startTerrainInputs<T extends Mapping>(
   };
   const tiles = names.slice(5);
   const [att, height, map, light, objects] = names.slice(0, 5).map(take);
-  const bulk = Promise.all([height, att, map, objects]).then(values => parse(...values));
+  const bulk = Promise.all([height, att, map, objects]).then(values => {
+    // A newer warp may now own the pending bytes. Never transfer them twice.
+    signal?.throwIfAborted();
+    return parse(...values);
+  });
   const core = Promise.all([bulk, light]).then(([bulk, terrainLightBytes]) => ({ bulk, terrainLightBytes }));
   const start = async (plan?: LayerPlan) => {
+    signal?.throwIfAborted();
     if (!plan) return Promise.all(tiles.map(take));
     const initial = Promise.all(plan.order.map(take));
     // Only an actual substitution needs the parsed mapping. Start missing

@@ -70,14 +70,49 @@ let sceneMap = ENUM_WORLD.WD_55LOGINSCENE;
 // was removed, but before the replacement finished building.
 let needsTerrain = false;
 
-/**
- * Loads run strictly one at a time. Two warps used to run concurrently (a
- * second `MapChanged` while the first was still downloading): the second
- * computed its "old map" from the optimistic `world.mapIndex`, so the map
- * really on screen was never unloaded, and the first load finished anyway,
- * overwriting the terrain and tagging its objects with the wrong map.
- */
+// Only this queue may unload, install or announce a map. Preparation owns
+// private resources until installation and can yield to a newer request.
 let loadQueue: Promise<void> = Promise.resolve();
+
+const superseded = Symbol('superseded');
+let preparing: { controller: AbortController; release(): void } | undefined;
+let draining = false;
+
+function cancelPreparation() {
+  preparing?.controller.abort();
+  if (!draining) preparing?.release();
+}
+
+async function prepareForWarp(
+  world: World, map: ENUM_WORLD, pos?: { x: number; y: number }
+): Promise<PreparedTerrain | typeof superseded> {
+  const controller = new AbortController();
+  const cancelled = new Promise<typeof superseded>(resolve => {
+    preparing = { controller, release: () => resolve(superseded) };
+  });
+  const disposed = world.scene.onDisposeObservable?.addOnce(() => {
+    if (preparing?.controller === controller) cancelPreparation();
+  });
+  try {
+    const task = prepareTerrain(world.scene, map, pos ?? maps.spawn(map), controller.signal);
+    const result = await Promise.race([task, cancelled]);
+    if (result === superseded) {
+      // Shared downloads and in-flight GPU work must finish under their
+      // original owner. Bound this to one retiring task, even in a warp storm.
+      draining = true;
+      void task.then(disposePreparedTerrain, () => {}).catch(error => {
+        console.error('Could not release superseded terrain', error);
+      }).finally(() => {
+        draining = false;
+        if (preparing?.controller.signal.aborted) preparing.release();
+      });
+    }
+    return result;
+  } finally {
+    preparing = undefined;
+    if (disposed) world.scene.onDisposeObservable.remove(disposed);
+  }
+}
 
 /** The records of the map on screen, kept for `reloadMapObjects`. */
 let sceneObjects: MapObjectRecord[] = [];
@@ -306,6 +341,7 @@ export function loadMapIntoScene(
   attempt = 0
 ): Promise<void> {
   const serial = ++warpSerial;
+  cancelPreparation();
 
   // Here, not in `runLoad`: the load is queued behind a microtask, while the
   // packet the warp came from is dispatched in a loop that drains the whole
@@ -353,7 +389,9 @@ async function runLoad(
     }
     let prepared: PreparedTerrain;
     try {
-      prepared = await prepareTerrain(world.scene, map, pos ?? maps.spawn(map));
+      const result = await prepareForWarp(world, map, pos);
+      if (result === superseded) return;
+      prepared = result;
     } catch (error) {
       if (serial === warpSerial && !world.scene.isDisposed) failWarp(world, map, oldMap, error, pos, attempt);
       return;

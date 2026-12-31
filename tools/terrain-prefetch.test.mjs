@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { terrainPrefetch } from '../client/src/libs/mu/terrainPrefetch.ts';
+import { startTerrainInputs } from '../client/src/libs/mu/terrainLayers.ts';
 
 function list(n) {
   return ['a.att', 'b.OZB', 'c.map', 'TerrainLight.OZJ', 'd.obj', 'Tile1.OZJ', 'Tile2.OZJ', 'Tile1.OZJ']
@@ -145,4 +146,77 @@ test('a failed terrain plan restores all original hints without duplicates', asy
   for (const call of q.calls) await call.finish();
   assert.equal(q.calls.length, 7);
   assert.deepEqual(new Set(q.calls.map(c => c.url)), new Set(list(1)));
+});
+
+test('a new destination can reclaim in-flight files without transferring them twice', async () => {
+  const q = setup();
+  const names = list(1);
+  const owner = new AbortController();
+  let transfers = 0;
+  async function parse(...values) {
+    transfers++;
+    for (const value of values) structuredClone(value, { transfer: [value.buffer] });
+    return {};
+  }
+  const old = startTerrainInputs(names, q.consume, parse, undefined, owner.signal);
+  const rejected = assert.rejects(old.core, { name: 'AbortError' });
+  owner.abort();
+  const current = startTerrainInputs(names, q.consume, parse);
+  assert.equal(q.calls.length, new Set(names).size);
+  for (const call of q.calls) await call.finish();
+  await Promise.all([rejected, old.tiles, current.core, current.tiles]);
+  assert.equal(transfers, 1);
+  const next = q.consume(names[0], new Set(names));
+  await q.calls.at(-1).finish();
+  assert.equal((await next).length, 1);
+});
+
+test('a late catalogue cannot start tile reads or discard newer hints after cancellation', async () => {
+  const q = setup();
+  const hint = Promise.withResolvers();
+  const owner = new AbortController();
+  const old = startTerrainInputs(list(1), q.consume, async () => ({}), hint.promise, owner.signal);
+  for (const call of q.calls) await call.finish();
+  await old.core;
+  owner.abort();
+  q.hint(2, list);
+  hint.resolve(undefined);
+  await assert.rejects(old.tiles, { name: 'AbortError' });
+  for (const call of q.calls.slice(5, 8)) await call.finish();
+  for (let i = 8; i < q.calls.length; i++) await q.calls[i].finish();
+  assert.deepEqual(q.calls.slice(5).map(c => c.url).sort(), [...new Set(list(2))].sort());
+});
+
+test('cancellation cannot return detached bytes or replace an independent request', async () => {
+  const q = setup();
+  const files = new Set(list(1));
+  const [first, second] = files;
+  const owner = new AbortController();
+  const done = q.consume(first, files, owner.signal);
+  const stale = q.consume(second, files, owner.signal);
+  const newer = q.fetch(second);
+  await q.calls[0].finish();
+  const used = await done;
+  structuredClone(used, { transfer: [used.buffer] });
+  owner.abort();
+  assert.equal(q.consume(second, files), newer);
+  assert.notEqual(q.consume(first, files), done);
+  await q.calls[1].finish(true);
+  await assert.rejects(stale, /temporary/);
+  for (const call of q.calls.slice(2)) await call.finish();
+});
+
+test('cancelling in a shared rejection handler cannot reinsert the failed read', async () => {
+  const q = setup();
+  const owner = new AbortController();
+  const files = new Set(list(1));
+  const [name] = files;
+  q.fetch(name).catch(() => owner.abort());
+  const failed = assert.rejects(q.consume(name, files, owner.signal), /temporary/);
+  await q.calls[0].finish(true);
+  await failed;
+  const retry = q.consume(name, files);
+  assert.equal(q.calls.length, 2);
+  await q.calls[1].finish();
+  assert.equal((await retry).length, 1);
 });

@@ -2,7 +2,7 @@
 // queue behind a different warp (or a slow, abandoned network request).
 const LIMIT = 3;
 type Read = (url: string, files?: ReadonlySet<string>) => Promise<Uint8Array>;
-type Entry = { bytes: Promise<Uint8Array>; ready: boolean };
+type Entry = { bytes: Promise<Uint8Array>; settled: boolean };
 
 export function terrainPrefetch(read: Read) {
   const entries = new Map<string, Entry>();
@@ -15,11 +15,11 @@ export function terrainPrefetch(read: Read) {
     waiting.delete(url);
     const hit = entries.get(url);
     if (hit) return hit.bytes;
-    const entry = { bytes: read(url, files), ready: false };
+    const entry = { bytes: read(url, files), settled: false };
     entries.set(url, entry);
     if (speculative) running++;
     function finish(ok: boolean) {
-      entry.ready = ok;
+      entry.settled = true;
       // Retain only the current hint. Grass reads (not in the terrain
       // list) share work while pending but never accumulate across maps.
       if ((!ok || !wanted.has(url)) && entries.get(url) === entry) entries.delete(url);
@@ -42,7 +42,7 @@ export function terrainPrefetch(read: Read) {
   function prune(keep: ReadonlySet<string>) {
     // A -> B -> A may still reuse A's in-flight reads. Their completion
     // handler drops them if nobody wants them by then.
-    for (const [url, entry] of entries) if (entry.ready && !keep.has(url)) entries.delete(url);
+    for (const [url, entry] of entries) if (entry.settled && !keep.has(url)) entries.delete(url);
   }
 
   function hint<T extends number>(
@@ -74,7 +74,8 @@ export function terrainPrefetch(read: Read) {
     pump();
   }
 
-  function consume(url: string, files?: ReadonlySet<string>) {
+  function consume(url: string, files?: ReadonlySet<string>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (target !== undefined && files) {
       // prepareTerrain takes its whole set synchronously in a single turn.
       // Drop any other destination and let demand start every queued URL.
@@ -84,8 +85,19 @@ export function terrainPrefetch(read: Read) {
       prune(files);
     }
     const bytes = start(url, files);
+    const entry = entries.get(url)!;
     // The parser can transfer the backing ArrayBuffer to a worker.
     entries.delete(url);
+    if (signal && !entry.settled) {
+      // Return only pending reads. Settled buffers may already be detached.
+      // A cancelled consumer checks its signal before parsing or decoding.
+      const handBack = () => {
+        if (!entry.settled && !entries.has(url)) entries.set(url, entry);
+      };
+      const done = () => signal.removeEventListener('abort', handBack);
+      signal.addEventListener('abort', handBack, { once: true });
+      bytes.then(done, done);
+    }
     return bytes;
   }
 
