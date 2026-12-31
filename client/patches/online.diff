@@ -1,0 +1,263 @@
+diff --git a/src/common/serverAccounts.test.ts b/src/common/serverAccounts.test.ts
+index 3174cc83..20a3bf5b 100644
+--- a/src/common/serverAccounts.test.ts
++++ b/src/common/serverAccounts.test.ts
+@@ -11,8 +11,8 @@ afterEach(() => {
+ 
+ /** An account with a name on it, since a blank row is not a login. */
+-function named(worldId: string, username: string, password = 'pw'): string {
++function named(worldId: string, username: string): string {
+   const id = ServerAccounts.add(worldId);
+ 
+-  ServerAccounts.update(worldId, id, { username, password });
++  ServerAccounts.update(worldId, id, { username });
+ 
+   return id;
+@@ -21,5 +21,5 @@ function named(worldId: string, username: string, password = 'pw'): string {
+ describe('ServerAccounts', () => {
+   it('reads a world with no account as a blank one', () => {
+-    expect(ServerAccounts.of(ONE)).toMatchObject({ username: '', password: '' });
++    expect(ServerAccounts.of(ONE)).toMatchObject({ username: '' });
+     expect(ServerAccounts.list(ONE)).toEqual([]);
+     expect(ServerAccounts.has(ONE)).toBe(false);
+@@ -50,6 +50,6 @@ describe('ServerAccounts', () => {
+   });
+ 
+-  it('keeps the name but forgets the password once "remember" is off', () => {
+-    const id = named(ONE, 'main', 'secret');
++  it('keeps an existing row when automatic saving is off', () => {
++    const id = named(ONE, 'main');
+ 
+     ServerAccounts.update(ONE, id, { remember: false });
+@@ -57,5 +57,4 @@ describe('ServerAccounts', () => {
+     expect(ServerAccounts.of(ONE)).toMatchObject({
+       username: 'main',
+-      password: '',
+       remember: false,
+     });
+@@ -63,8 +62,7 @@ describe('ServerAccounts', () => {
+ 
+   it('clamps what the login packet cannot carry', () => {
+-    named(ONE, 'waylongerthanten', 'alsowaytoolong');
++    named(ONE, 'waylongerthanten');
+ 
+     expect(ServerAccounts.of(ONE).username).toHaveLength(10);
+-    expect(ServerAccounts.of(ONE).password).toHaveLength(10);
+   });
+ 
+@@ -75,17 +73,14 @@ describe('ServerAccounts', () => {
+ 
+   it('records a login under the account of that name, not a second one', () => {
+-    const id = named(ONE, 'main', 'old');
++    const id = named(ONE, 'main');
+ 
+     ServerAccounts.record(ONE, {
+       username: 'main',
+-      password: 'new',
+       remember: true,
+     });
+ 
+     expect(ServerAccounts.list(ONE)).toHaveLength(1);
+-    expect(ServerAccounts.of(ONE)).toMatchObject({
+-      id,
+-      password: 'new',
+-    });
++    expect(ServerAccounts.of(ONE).id).toBe(id);
++    expect(ServerAccounts.of(ONE)).not.toHaveProperty('password');
+     expect(ServerAccounts.of(ONE).lastLoginAt).toBeGreaterThan(0);
+   });
+@@ -96,5 +91,4 @@ describe('ServerAccounts', () => {
+     ServerAccounts.record(ONE, {
+       username: 'mule',
+-      password: 'pw',
+       remember: true,
+     });
+@@ -110,5 +104,4 @@ describe('ServerAccounts', () => {
+     ServerAccounts.record(ONE, {
+       username: 'guest',
+-      password: 'pw',
+       remember: false,
+     });
+diff --git a/src/common/serverAccounts.ts b/src/common/serverAccounts.ts
+index 984674a6..b16b941d 100644
+--- a/src/common/serverAccounts.ts
++++ b/src/common/serverAccounts.ts
+@@ -1,5 +1,6 @@
+ import { makeAutoObservable, runInAction } from 'mobx';
+ import { LocalStorage } from '../libs/localStorage';
+-import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../consts';
++import { MAX_USERNAME_LENGTH } from '../consts';
++import { readAccountData } from './accountData';
+ import { ServerConfig, URL_PROFILE_ID } from './serverConfig';
+ 
+@@ -19,10 +20,6 @@ import { ServerConfig, URL_PROFILE_ID } from './serverConfig';
+  * session.
+  *
+- * What it stores is what the original client stored: the name, the password,
+- * and whether to keep them. It lives in this browser's localStorage in plain
+- * text, exactly as the old single-account blob did - the accounts tab says so
+- * out loud rather than implying a safety the client cannot provide. Turning
+- * "remember" off on an entry stores neither field, which is also what the
+- * original did.
++ * Remember names only. The password entered in the login form belongs to
++ * the live session and never goes into a saved account.
+  *
+  * The URL profile is deliberately absent: it is a link somebody followed once
+@@ -42,6 +39,5 @@ export type ServerAccount = {
+   id: string;
+   username: string;
+-  password: string;
+-  /** Off stores neither field, and is remembered so the box stays unticked. */
++  /** Default for the next login on this world. */
+   remember: boolean;
+   /** Epoch ms of the last login the server accepted, or 0 for never. */
+@@ -58,5 +54,4 @@ export const EMPTY_ACCOUNT: ServerAccount = {
+   id: '',
+   username: '',
+-  password: '',
+   remember: true,
+   lastLoginAt: 0,
+@@ -76,16 +71,9 @@ function newId(): string {
+ }
+ 
+-/**
+- * What actually goes to disk. A row exists because the player put it there, so
+- * "remember" is about the secret rather than about the row: off keeps the name
+- * in the list and drops the password, and Delete is how a row goes away.
+- */
++// Persist an explicit allowlist, even when the input came from an older client.
+ function stored(account: ServerAccount): ServerAccount {
+   return {
+     id: account.id,
+     username: clamp(account.username, MAX_USERNAME_LENGTH),
+-    password: account.remember
+-      ? clamp(account.password, MAX_PASSWORD_LENGTH)
+-      : '',
+     remember: account.remember,
+     lastLoginAt: account.lastLoginAt,
+@@ -95,5 +83,5 @@ function stored(account: ServerAccount): ServerAccount {
+ /** A row that says nothing is dropped rather than kept as an empty line. */
+ const worthKeeping = (account: ServerAccount) =>
+-  !!account.username || !!account.password || account.lastLoginAt > 0;
++  !!account.username || account.lastLoginAt > 0;
+ 
+ function fromStorage(raw: unknown): ServerAccount | null {
+@@ -107,7 +95,4 @@ function fromStorage(raw: unknown): ServerAccount | null {
+     id: clamp(data.id, 40) || newId(),
+     username,
+-    // A stored password with no name to go with it is not a login anyone can
+-    // use; half-typed fields on screen are the store's business, not disk's.
+-    password: username ? clamp(data.password, MAX_PASSWORD_LENGTH) : '',
+     remember: data.remember !== false,
+     lastLoginAt: Number.isFinite(at) && at > 0 ? at : 0,
+@@ -149,19 +134,13 @@ function worldFromStorage(raw: unknown): WorldAccounts | null {
+  * so the old global login cannot come back on a later launch.
+  */
+-function migrateLegacy(): Record<string, WorldAccounts> {
++function migrateLegacy(data: Record<string, unknown> | null): Record<string, WorldAccounts> {
++  if (!data) return {};
+   try {
+-    const raw = LocalStorage.load(LEGACY_KEY);
+-
+-    if (!raw) return {};
+-
+-    const data = JSON.parse(raw) as Record<string, unknown>;
+     const account = fromStorage({
+       username: data.username,
+-      password: data.password,
+       remember: data.rememberLogin !== false,
+     });
+ 
+     delete data.username;
+-    delete data.password;
+     delete data.rememberLogin;
+     LocalStorage.save(LEGACY_KEY, JSON.stringify(data));
+@@ -178,10 +157,9 @@ function migrateLegacy(): Record<string, WorldAccounts> {
+ 
+ function load(): Record<string, WorldAccounts> {
+-  const raw = LocalStorage.load(ACCOUNTS_KEY);
+-
+-  if (!raw) return migrateLegacy();
++  const legacy = readAccountData(LocalStorage, LEGACY_KEY);
++  const data = readAccountData(LocalStorage, ACCOUNTS_KEY);
++  if (!data) return migrateLegacy(legacy);
+ 
+   try {
+-    const data = JSON.parse(raw) as Record<string, unknown>;
+     const book: Record<string, WorldAccounts> = {};
+ 
+@@ -321,5 +299,5 @@ class ServerAccountsStore {
+   record(
+     worldId: string,
+-    login: { username: string; password: string; remember: boolean }
++    login: { username: string; remember: boolean }
+   ): void {
+     if (!this.savable(worldId) || !login.username) return;
+@@ -329,5 +307,4 @@ class ServerAccountsStore {
+     const patch = {
+       username: name,
+-      password: login.password,
+       remember: login.remember,
+       lastLoginAt: Date.now(),
+diff --git a/src/store.ts b/src/store.ts
+index ac65cd9a..43c97276 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -1430,5 +1430,5 @@ export const Store = new (class _Store {
+       this.accountFor = token;
+       this.username = account.username;
+-      this.password = account.password;
++      this.password = '';
+       this.rememberLogin = account.remember;
+     });
+@@ -1466,5 +1466,4 @@ export const Store = new (class _Store {
+     ServerAccounts.record(ServerConfig.activeId, {
+       username: this.username,
+-      password: this.password,
+       remember: this.rememberLogin,
+     });
+diff --git a/src/ui/pages/preloaderPage/worldDetails.tsx b/src/ui/pages/preloaderPage/worldDetails.tsx
+index a2a62bd7..1cad1f33 100644
+--- a/src/ui/pages/preloaderPage/worldDetails.tsx
++++ b/src/ui/pages/preloaderPage/worldDetails.tsx
+@@ -3,5 +3,5 @@ import { observer } from 'mobx-react-lite';
+ import { uiClick } from '../../../libs/sfx';
+ import { t } from '../../../i18n';
+-import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../../../consts';
++import { MAX_USERNAME_LENGTH } from '../../../consts';
+ import {
+   displayAddress,
+@@ -13,5 +13,5 @@ import {
+ import { ServerAccounts } from '../../../common/serverAccounts';
+ import { ServerProbe } from '../../../common/serverProbe';
+-import { Button, Icon, TextField, Toggle } from './controls';
++import { Button, Icon, TextField } from './controls';
+ import { Banner, REACH_TEXT } from './banner';
+ 
+@@ -138,6 +138,4 @@ const AccountPane = observer(({ world }: { world: ServerProfile }) => {
+               <Icon name="user" />
+               <span className="ws-row-name">{row.username || t('account.unnamed')}</span>
+-              {/* The name is kept and the password asked for each time. */}
+-              {!row.remember && <span className="ws-tag">{t('account.notKept')}</span>}
+             </button>
+           ))}
+@@ -173,19 +171,4 @@ const AccountPane = observer(({ world }: { world: ServerProfile }) => {
+           onChange={username => set({ username })}
+         />
+-        <TextField
+-          label={t('login.password')}
+-          value={account.password}
+-          disabled={!editable || !account.remember}
+-          password
+-          maxLength={MAX_PASSWORD_LENGTH}
+-          revealLabels={{ show: t('worlds.showPassword'), hide: t('worlds.hidePassword') }}
+-          onChange={password => set({ password })}
+-        />
+-        <Toggle
+-          checked={account.remember}
+-          disabled={!editable}
+-          label={t('account.keepPassword')}
+-          onChange={remember => set({ remember })}
+-        />
+       </div>
+ 
