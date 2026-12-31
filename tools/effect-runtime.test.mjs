@@ -169,3 +169,14 @@ test('batched paths upload one fixed UV table after each rebuild, without privat
   for (let k=0; k<count; k++) assert.deepEqual(uploads[0].subarray(k*16,k*16+16),row);
   fx.release();
 });
+
+test('fire and smoke sheets keep their own four-octave noise offsets', async () => {
+  const {sheetNoise, sheetVertex} = await import('../client/src/effects/sheetNoise.ts');
+  assert.match(sheetVertex,/vUV = uv;/);
+  for (const shift of [1.7,17.1]) {
+    const noise = sheetNoise(shift);
+    assert.ok(noise.includes('p * 2.03 + vec2(' + shift + ', 9.2)'));
+    assert.match(noise,/i < 4/);
+    assert.match(noise,/a \*= 0\.5/);
+  }
+});

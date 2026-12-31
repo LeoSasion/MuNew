@@ -10,7 +10,6 @@ import {
   Vector3,
   VertexData,
   type AbstractMesh,
-  type Scene,
 } from '../libs/babylon/exports';
 import { loadEffectTexture } from './effectTexture';
 export { loadEffectTexture } from './effectTexture';
@@ -36,8 +35,21 @@ function excludeFromGlow(world: World, mesh: Mesh | AbstractMesh): void {
   world.scene.look?.glow.addExcludedMesh(mesh as Mesh);
 }
 
-function createAdditiveMaterial(scene: Scene, name: string): StandardMaterial {
-  const material = new StandardMaterial(name, scene);
+function createSurface(
+  world: World, name: string, positions: Float32Array, uvs: Float32Array, indices: number[]
+) {
+  const mesh = new Mesh(name, world.scene);
+  const data = new VertexData();
+  data.positions = positions;
+  data.uvs = uvs;
+  data.indices = indices;
+  data.applyToMesh(mesh, true);
+  mesh.setParent(world.mapParent);
+  mesh.isPickable = false;
+  mesh.alwaysSelectAsActiveMesh = true;
+  mesh.setEnabled(false);
+
+  const material = new StandardMaterial(name + 'Material', world.scene);
 
   material.diffuseColor.set(0, 0, 0);
   material.specularColor.set(0, 0, 0);
@@ -49,7 +61,9 @@ function createAdditiveMaterial(scene: Scene, name: string): StandardMaterial {
   material.backFaceCulling = false;
   material.disableDepthWrite = true;
 
-  return material;
+  mesh.material = material;
+  excludeFromGlow(world, mesh);
+  return { mesh, material };
 }
 
 /**
@@ -94,41 +108,21 @@ export class TerrainDecal {
       }
     }
 
-    const mesh = new Mesh(name, world.scene);
-
-    const data = new VertexData();
-    data.positions = this.#positions;
-    data.uvs = this.#uvs;
-    data.indices = indices;
-    data.applyToMesh(mesh, true);
-
-    mesh.setParent(world.mapParent);
-    mesh.isPickable = false;
-
-    mesh.alwaysSelectAsActiveMesh = true;
-
-    mesh.material = this.#material = createAdditiveMaterial(
-      world.scene,
-      `${name}Material`
-    );
+    const { mesh, material } = createSurface(world, name, this.#positions, this.#uvs, indices);
+    this.#mesh = mesh;
+    this.#material = material;
     if (blend === 'alpha') {
       // EnableAlphaBlend(): straight alpha from the texture (blood, footprints).
-      this.#material.alphaMode = Constants.ALPHA_COMBINE;
-      this.#material.useAlphaFromDiffuseTexture = true;
+      material.alphaMode = Constants.ALPHA_COMBINE;
+      material.useAlphaFromDiffuseTexture = true;
     } else if (blend === 'subtract') {
       // EnableAlphaBlendMinus (the Blind circle): black, the sheet's luminance as coverage, `setAlpha` its strength.
-      this.#material.alphaMode = Constants.ALPHA_COMBINE;
-      clampAlpha(this.#material);
+      material.alphaMode = Constants.ALPHA_COMBINE;
+      clampAlpha(material);
       this.#dark = true;
     }
 
-    this.#material.zOffset = -2;
-
-    excludeFromGlow(world, mesh);
-
-    mesh.setEnabled(false);
-
-    this.#mesh = mesh;
+    material.zOffset = -2;
 
     void loadEffectTexture(world.scene, textureFile).then(texture => {
       if (mesh.isDisposed()) return;
@@ -292,23 +286,10 @@ class Ribbon {
       indices.push(b, b + 1, b + 5, b, b + 5, b + 4);
     }
 
-    const mesh = new Mesh(`moveTargetRibbon${index}`, world.scene);
-
-    const data = new VertexData();
-    data.positions = this.#positions;
-    data.uvs = this.#uvs;
-    data.indices = indices;
-    data.applyToMesh(mesh, true);
-
-    mesh.setParent(world.mapParent);
-    mesh.isPickable = false;
-    mesh.alwaysSelectAsActiveMesh = true;
-    mesh.setEnabled(false);
-
-    const material = createAdditiveMaterial(world.scene, `moveTargetRibbon${index}Material`);
+    const { mesh, material } = createSurface(
+      world, `moveTargetRibbon${index}`, this.#positions, this.#uvs, indices
+    );
     material.emissiveColor.set(...YELLOW);
-    mesh.material = material;
-    excludeFromGlow(world, mesh);
     this.#mesh = mesh;
 
     void loadEffectTexture(world.scene, FLARE01).then(texture => {
