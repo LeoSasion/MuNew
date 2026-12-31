@@ -26,11 +26,11 @@ bun run dev
 
 ### 离线试穿黑炎套装
 
-使用 [A7 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a7) 或 [A7 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a7.zip)。切换分支后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。[A6](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a6) 保留了从 A5 胸口渐变至 A4 肩尖的基线。
+使用 [A8 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a8) 或 [A8 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a8.zip)。切换分支后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。可在 [A7 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a7) 对照旧版鹰眼。
 
 在 Season 6 下打开[全套 +0](http://localhost:5173/offline?darkSoul=0)。按 **O → 画面**，物品特效选「两者」或「增强」，材质选「角色」或「增强」，细节先设为 6。转到正背面和斜侧，检查以下位置。
 
-- 头盔的鹰眼紧贴眉甲。亮瞳和下弧之间有暗带，角色本人的眼睛沿用原贴图。
+- 头盔的鹰眼收在眉甲下方的凹槽中。黄白瞳芯向外渐变至橙红，下缘只保留金属折边。角色本人的眼睛沿用原贴图。
 - 从胸甲向外逐渐收窄的主裂隙延续 A6 的亮度。前后肩甲的分支在黑色甲片内折转，直至尖端消失。背部七节骨缝分别发光。
 - 黑炎头盔和胸甲同时穿戴时，穿戴副本会隐藏遮住背甲的长发片。换下胸甲时恢复。只穿头盔时保留原发片。
 - 护裆兽眼与下方两道窄槽发光。披风沿两角的金色卷纹叠加亮芯，火苗从纹饰内部向上收尖。正面露出的内侧和背面共用同一套 UV，龙纹与下摆之间留有暗色布面。
@@ -52,7 +52,7 @@ bun run dev
 
 所有贴图使用 `invertY=false`。运行 `muMat()` 核对档位。等资源加载后检查装备绑定，`bumpSampler` 和 `reflectivitySampler` 应分别指向 `pbr_munew-dark-soul/armor-normal.webp` 和 `pbr_munew-dark-soul/armor-mr.webp`。黑炎的经典与 PBR 材质沿用同一段熔岩明灭逻辑，清单的发光图在 `shiny2Sampler` 上采样，`muEmissiveSampler` 绑定黑图以免重复叠加。高级强化优先使用原强化光晕。
 
-全套 24 张 WebP 共 1,053,800 字节。按 RGBA8 加各级 mip 估算，全部加载约 12.66 MiB，其中法线约 1.78 MiB。同场景共用，法线和金属粗糙度按需加载。A7 较 A6 增加约 0.83 MiB，主要用于保留鹰眼暗带和披风焰纹。火苗复用原有发光采样和光晕，不增加粒子、灯光或绘制通道。
+全套 24 张 WebP 共 1,052,598 字节。按 RGBA8 加各级 mip 估算，全部加载约 12.66 MiB，其中法线约 1.78 MiB。同场景共用，法线和金属粗糙度按需加载。A8 只更新头盔的四张贴图，分辨率和显存预算与 A7 相同。火苗复用原有发光采样和光晕，不增加粒子、灯光或绘制通道。
 
 ## 当前进度与使用指南
 
