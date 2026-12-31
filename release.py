@@ -227,14 +227,15 @@ def split_rows(root, rows, blocks):
             row.append(keys)
 
 
-def model_views(root, name, size, sha, *, textures_only):
+def model_views(root, name, size, sha, *, textures_only, sizes=None):
     from models import glb_ranges
 
     raw = (root / name).read_bytes()
     check(len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
           f'Model changed during packing: {name}')
     for at, length in glb_ranges(raw, textures_only=textures_only, minimum=512):
-        yield at, length, hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
+        if sizes is None or length in sizes:
+            yield at, length, hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
 
 
 def share_model_ranges(root, rows):
@@ -274,19 +275,26 @@ def share_model_ranges(root, rows):
     return changed
 
 
-def share_base_images(root, files, changed, rows):
-    """Only scan unchanged GLBs if a delta still contains literal model images."""
+def share_images(root, rows, base_models=None):
+    """Compact stores and unchanged delta sources can supply images, never other GLB slices."""
+    prefix = 'munew-models/' if base_models is not None else ''
     wanted = {r[2]: r for r in rows if len(r) == 3 and r[1] >= 512 and
-              r[0].startswith('munew-models/') and r[0].endswith('.img')}
+              r[0].startswith(prefix) and r[0].endswith('.img')}
     if not wanted or not Path(__file__).with_name('models.py').is_file():
         return False
     from models import MAX_MODEL
 
+    # Keep the release planner's view selection and first-source order.
+    sizes = {r[1] for r in wanted.values()}
+    textures = base_models is not None or not any(
+        len(r) == 3 and r[1] >= 512 and r[0].lower().endswith('.glb') for r in rows)
+    sources = base_models if base_models is not None else (
+        r[:3] for r in rows if r[0].lower().endswith('.glb'))
     matched = False
-    for name, (size, sha) in files.items():
-        if name in changed or not name.endswith('.glb') or not 512 <= size <= MAX_MODEL:
+    for name, size, sha in sources:
+        if not 512 <= size <= MAX_MODEL:
             continue
-        for at, length, key in model_views(root, name, size, sha, textures_only=True):
+        for at, length, key in model_views(root, name, size, sha, textures_only=textures, sizes=sizes):
             row = wanted.get(key)
             if row is None or row[1] != length:
                 continue
@@ -403,8 +411,11 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
     if share_model_ranges(root, rows):
         manifest[0] = RANGE_FORMAT if base is None else RANGE_DELTA
     # An unchanged GLB in the base is available before any delta rows.
-    if model_replay and base is not None and share_base_images(root, files, changed, rows):
-        manifest[0] = RANGE_DELTA
+    if model_replay and base is not None:
+        unchanged = ((name, size, sha) for name, (size, sha) in files.items()
+                     if name not in changed and name.endswith('.glb'))
+        if share_images(root, rows, unchanged):
+            manifest[0] = RANGE_DELTA
     if model_replay and replay_api().apply_replays(root, files, rows):
         manifest[0] = REPLAY_FORMAT if base is None else REPLAY_DELTA
     index = json.dumps(manifest, separators=(',', ':')).encode()

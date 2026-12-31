@@ -8,7 +8,7 @@ from pathlib import Path
 import zlib
 
 from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, destination, inventory, location,
-                     read_catalog, recipes, replay_api, replay_summary, safe, share_model_ranges, stream)
+                     read_catalog, recipes, replay_api, replay_summary, safe, share_images, stream)
 
 FORMAT = 'munew-compact-1'
 ATLAS_FORMAT = 'munew-compact-2'
@@ -159,8 +159,7 @@ def pack(source, target, *, model_replay=False):
         store.mkdir()
         created = {store}
         rows = list(recipes(root, files))
-        if any(name.endswith('.img') for name in files):
-            share_model_ranges(root, rows)
+        share_images(root, rows)
         hints = atlas_hints(root, files) if any(len(r) == 3 and r[0].endswith('.img') for r in rows) else {}
         version = FORMAT
         if model_replay and replay_api().apply_replays(root, files, rows, budget=MAX_REPLAY_CACHE):
