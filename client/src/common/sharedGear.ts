@@ -39,10 +39,11 @@ async function parseIndex(response: Response): Promise<Catalog> {
 const downloadIndex = (family: string) => fetchShared(root + family + '.json').then(parseIndex);
 
 // Invert gear.py's row dictionary and byte ranges without interpreting floats.
-function blocks(data: Uint8Array, offset: number, layout: Part[]) {
+function blocks(data: Uint8Array, offset: number, layout: Part[], targets: Uint8Array[]) {
   let remaining = limit;
-  check(Array.isArray(layout) && layout.length <= 256);
-  const result = layout.map(part => {
+  const images: Uint8Array[] = [];
+  for (let block = 0; block < layout.length; block++) {
+    const part = layout[block], out = targets[block];
     const length = typeof part === 'number' ? part : part[0];
     positive(length, remaining);
     remaining -= length;
@@ -50,7 +51,12 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
     if (typeof part === 'number') {
       offset += length;
       check(offset <= data.length);
-      return data.subarray(start, offset);
+      if (out) {
+        const bytes = data.subarray(start, offset);
+        out.set(bytes);
+        if (shareImages && webp(bytes)) images.push(bytes);
+      }
+      continue;
     }
     check(Array.isArray(part) && (part.length === 3 || (part.length === 4 && part[3] === 1)));
     const [, stride, unique, relative] = part;
@@ -62,7 +68,6 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
     const table = start + count * width;
     offset = table + unique * stride;
     check(offset <= data.length);
-    const out = new Uint8Array(length);
     const cuts = [0, 12, 16, relative ? 23 : 24, stride];
     // Legacy IDs are little endian. Relative distances have separate
     // low/high bytes and zero introduces the next dictionary row.
@@ -75,6 +80,8 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
       const id = relative ? next - value : value;
       check(id >= 0 && id < unique);
       if (relative && value === 0) next++;
+      // Validate even an unrequested slot, but don't expand its vertices.
+      if (!out) continue;
       for (let j = 1; j < cuts.length; j++) {
         const a = cuts[j - 1], n = cuts[j] - a;
         const from = table + a * unique + id * n;
@@ -84,10 +91,9 @@ function blocks(data: Uint8Array, offset: number, layout: Part[]) {
       }
     }
     check(!relative || next === unique);
-    return out;
-  });
+  }
   check(offset === data.length);
-  return result;
+  return images;
 }
 
 // The pack keeps each embedded image in its own literal block. Only
@@ -108,31 +114,39 @@ async function restore(data: Uint8Array, names: Requests) {
   check(start <= data.length && start <= 64 * 1024);
   const [layout, files]: [Part[], Record<string, Recipe>] =
     JSON.parse(new TextDecoder().decode(data.subarray(4, start)));
-  check(Object.keys(files).length <= slots.length);
-  const parts = blocks(data, start, layout);
+  check(Array.isArray(layout) && layout.length <= 256 && Object.keys(files).length <= slots.length);
+  // Decode into the first GLB using each block. The other slots receive
+  // independent copies of just the blocks they share with that GLB.
+  const targets: Uint8Array[] = [];
+  const copies: [Uint8Array, Uint8Array][] = [];
   const models: Models = new Map();
-  const images = shareImages ? new Set<Uint8Array>() : undefined;
   let remaining = limit;
-  await Promise.all([...names.keys()].map(async name => {
-    const [size, hash, ids] = files[name];
+  for (const name of names.keys()) {
+    const [size, , ids] = files[name];
     positive(size, remaining);
     remaining -= size;
     check(Array.isArray(ids) && ids.length <= 128);
     const out = new Uint8Array(size);
     let cursor = 0;
     for (const id of ids) {
-      check(Number.isInteger(id) && id >= 0 && id < parts.length);
-      if (images && typeof layout[id] === 'number' && webp(parts[id])) images.add(parts[id]);
-      out.set(parts[id], cursor);
-      cursor += parts[id].length;
+      check(Number.isInteger(id) && id >= 0 && id < layout.length);
+      const part = layout[id];
+      const n = typeof part === 'number' ? part : part[0];
+      positive(n, size - cursor);
+      const target = out.subarray(cursor, cursor + n);
+      if (targets[id]) copies.push([target, targets[id]]);
+      else targets[id] = target;
+      cursor += n;
     }
-    check(cursor === size && await matchesSha256(out, hash));
+    check(cursor === size);
     models.set(name, out);
-  }));
+  }
+  const images = blocks(data, start, layout, targets);
+  for (const [target, source] of copies) target.set(source);
+  await Promise.all([...models].map(async ([name, out]) => check(await matchesSha256(out, files[name][1]))));
   // Only publish verified blocks. The pool copies eligible ranges before
   // hashing so equipment never has to wait for this optional reuse.
-  if (images) for (const image of images)
-    void rememberGearImage(image).catch(() => {});
+  for (const image of images) void rememberGearImage(image).catch(() => {});
   return models;
 }
 
@@ -209,6 +223,12 @@ export function sharedGear(path: string) {
     batch = { names, result };
     batches.set(id, batch);
   }
-  batch.names.set(name, slots.indexOf(slot));
-  return batch.result.then(models => models?.get(name)?.slice());
+  // The batch closes before loading begins. All duplicate copies are
+  // made in these promise reactions before any caller can transfer a GLB.
+  const duplicate = batch.names.has(name);
+  if (!duplicate) batch.names.set(name, slots.indexOf(slot));
+  return batch.result.then(models => {
+    const bytes = models?.get(name);
+    return duplicate ? bytes?.slice() : bytes;
+  });
 }

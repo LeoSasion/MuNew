@@ -62,7 +62,9 @@ export function valid(value: unknown): value is Recipe {
       !keyPattern.test(body[0]) || !Number.isSafeInteger(body[1]) || body[1] < 0 ||
       !Number.isSafeInteger(body[2]) || body[2] > maxBundle || size > maxBundle) return false;
 
-  const images = new Map<string, { total: number; slices: Map<number, number> }>();
+  // Whole images only need their length. A shared atlas can arrive in any
+  // order, but its distinct ranges must form one chain from zero to total.
+  const images = new Map<string, number | { total: number; slices: Map<number, number> }>();
   let end = 28, compact = size, firstImage = Infinity;
   for (const part of parts) {
     if (!Array.isArray(part) || (part.length !== 3 && part.length !== 5)) return false;
@@ -75,10 +77,17 @@ export function valid(value: unknown): value is Recipe {
       const start = part.length === 5 ? part[3] : 0;
       if (part.length === 5 && (!Number.isSafeInteger(start) || start < 0 ||
           !Number.isSafeInteger(total) || total > maxBundle || start + n > total)) return false;
-      const image = images.get(key) ?? { total, slices: new Map<number, number>() };
-      if (image.total !== total || (image.slices.has(start) && image.slices.get(start) !== n)) return false;
-      image.slices.set(start, n);
-      images.set(key, image);
+      const image = images.get(key);
+      if (n === total) {
+        if (image !== undefined && image !== n) return false;
+        images.set(key, n);
+      } else if (image === undefined) {
+        images.set(key, { total, slices: new Map([[start, n]]) });
+      } else {
+        if (typeof image === 'number' || image.total !== total ||
+            (image.slices.has(start) && image.slices.get(start) !== n)) return false;
+        image.slices.set(start, n);
+      }
     } else {
       if (part.length !== 3 || packed || typeof body === 'string' || !Number.isSafeInteger(key) || key < 0 || key + n > body[2])
         return false;
@@ -90,10 +99,13 @@ export function valid(value: unknown): value is Recipe {
   if (value.length === 5 && !validLabels(value[4], (parts[0]?.[0] ?? size) - 8)) return false;
   // Every consumer uses the whole image file. A malformed index must not
   // make a tiny GLB fetch an unrelated tail or overlapping image ranges.
-  for (const { total, slices } of images.values()) {
+  for (const image of images.values()) {
+    if (typeof image === 'number') continue;
+    const { total, slices } = image;
     let cursor = 0;
-    for (const [start, n] of [...slices].sort((a, b) => a[0] - b[0])) {
-      if (start !== cursor) return false;
+    for (let i = 0; i < slices.size; i++) {
+      const n = slices.get(cursor);
+      if (!n) return false;
       cursor += n;
     }
     if (cursor !== total) return false;
