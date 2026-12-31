@@ -89,7 +89,7 @@ const DEFAULT_JITTER = 0.08;
 const REROLL_SECONDS = 0.08;
 
 /** A trail records its head this often: once a tick, like the original. */
-const TAIL_SAMPLE_SECONDS = 0.04;
+export const TAIL_SAMPLE_SECONDS = 0.04;
 
 /** Fork slot count; each fork is a shorter bolt off a random middle segment. */
 const MAX_FORKS = 3;
@@ -283,16 +283,19 @@ const b = new Vector3();
 const p = new Vector3();
 const side = new Vector3();
 const up = new Vector3(0, 1, 0);
+const forkFrom = new Vector3();
+const forkTo = new Vector3();
 let seed = 0;
 
-function fillLine(points: number[], from: Vector3, to: Vector3, segments: number, jitter: number, s: number): void {
+function fillLine(points: number[], from: Vector3, to: Vector3, arc: Float64Array, jitter: number, s: number): void {
+  const segments = arc.length - 1;
   to.subtractToRef(from, p);
   const len = p.length() || 1;
   Vector3.CrossToRef(p, up, side);
   side.normalize();
   for (let i = 0; i <= segments; i++) {
     const t = i / segments;
-    const k = Math.sin(t * Math.PI) * jitter * len;
+    const k = arc[i] * jitter * len;
     const jx = (hash(s + i * 1.37) - 0.5) * 2 * k;
     const jy = (hash(s + i * 2.71) - 0.5) * 2 * k;
     const o = i * 3;
@@ -355,18 +358,22 @@ export interface TaperShape {
   falloff?: number;
 }
 
-function taperWidths(lines: number[][], shape: TaperShape): number[] {
+export function taper(s: number, shape: TaperShape): number {
   const noseWidth = shape.nose ?? NOSE_WIDTH;
   const span = shape.span ?? NOSE_SPAN;
   const hold = shape.hold ?? 0;
   const falloff = shape.falloff ?? TAIL_FALLOFF;
+  const nose = Math.min(1, noseWidth + (s * (1 - noseWidth)) / span);
+  return nose * Math.pow(1 - Math.max(0, s - hold) / (1 - hold), falloff);
+}
+
+function taperWidths(lines: number[][], shape: TaperShape): number[] {
   const widths: number[] = [];
   for (const line of lines) {
     const points = line.length / 3;
     for (let i = 0; i < points; i++) {
       const s = points > 1 ? i / (points - 1) : 0;
-      const nose = Math.min(1, noseWidth + s * (1 - noseWidth) / span);
-      const w = nose * Math.pow(1 - Math.max(0, s - hold) / (1 - hold), falloff);
+      const w = taper(s, shape);
       widths.push(w, w);
     }
   }
@@ -374,7 +381,7 @@ function taperWidths(lines: number[][], shape: TaperShape): number[] {
 }
 
 /** One ribbon mesh for `lines`; `widths` (two per point, x `width`) overrides `opts.taper`'s. rays.ts draws a burst through it. */
-export function makeLine(scene: Scene, lines: number[][], colour: RGB, width: number, opts: JointOptions, widths?: number[]): Line {
+export function makeLine(scene: Scene, lines: number[][], colour: RGB, width: number, opts: JointOptions, widths?: number[], name = 'fxJoint'): Line {
   const blend = opts.blend ?? 'add';
   const sheetFile = opts.texture;
   const textured = !!sheetFile;
@@ -386,7 +393,7 @@ export function makeLine(scene: Scene, lines: number[][], colour: RGB, width: nu
       ? Constants.ALPHA_SUBTRACT
       : Constants.ALPHA_ADD;
   const mesh = CreateGreasedLine(
-    'fxJoint',
+    name,
     {
       points: lines,
       updatable: true,
@@ -535,19 +542,26 @@ export function disposeLine(scene: Scene, line: Line, lines: number[][]): void {
   mesh.dispose();
 }
 
-/** A bolt between two ends (the original shape of this entry). */
+/** A single forked bolt or a batch of independent pairs, sharing the same reroll and lifetime. */
 function spawnBolt(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle {
+  const pairs = opts.pairs;
   const colour = opts.colour ?? RGBS.arc;
   const seconds = opts.seconds ?? DEFAULT_SECONDS;
   const segments = opts.segments ?? DEFAULT_SEGMENTS;
   const jitter = opts.jitter ?? DEFAULT_JITTER;
-  const forks = Math.min(MAX_FORKS, opts.forks ?? 0);
+  const forks = pairs ? 0 : Math.min(MAX_FORKS, opts.forks ?? 0);
   const height = opts.height ?? 0;
-  const near = opts.from ?? pointSource(at);
-  const far = pointSource(opts.to ?? at);
-
+  const near = !pairs && (opts.from ?? pointSource(at));
+  const far = !pairs && pointSource(opts.to ?? at);
+  // A beam's bend envelope is fixed even when its endpoints and noise change.
+  const arc = new Float64Array(segments + 1);
+  for (let i = 0; i <= segments; i++) arc[i] = Math.sin((i / segments) * Math.PI);
   const lines: number[][] = [];
-  for (let i = 0; i < 1 + forks; i++) lines.push(new Array<number>((segments + 1) * 3).fill(0));
+  for (let i = 0; i < (pairs?.length ?? 1 + forks); i++) {
+    const points = new Array<number>((segments + 1) * 3).fill(0);
+    if (pairs) park(points);
+    lines.push(points);
+  }
   const line = makeLine(scene, lines, colour, opts.width ?? DEFAULT_WIDTH, opts);
   const mesh = line.mesh;
 
@@ -557,8 +571,6 @@ function spawnBolt(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle 
   let dark = false;
   let sinceRoll = reroll;
   let s = seed++ * 7.13;
-  const forkFrom = new Vector3();
-  const forkTo = new Vector3();
 
   return live.push({
     update(dt) {
@@ -566,81 +578,46 @@ function spawnBolt(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle 
       const prog = t / seconds;
       if (prog >= 1 || opts.until?.()) return false;
       sinceRoll += dt;
-      near(a);
-      far(b);
-      a.y += height;
-      b.y += height;
+      // Single sources are polled every frame. A batch polls only on a reroll.
+      if (near && far) {
+        near(a);
+        far(b);
+        a.y += height;
+        b.y += height;
+      }
       if (sinceRoll >= reroll) {
         sinceRoll = 0;
         s += 3.3;
         dark = blink > 0 && Math.random() < blink;
-        if (opts.path) opts.path(a, b, lines[0], segments);
-        else fillLine(lines[0], a, b, segments, jitter, s);
+        for (let i = 0; i < (pairs?.length ?? 1); i++) {
+          if (pairs) {
+            pairs[i].from(a);
+            pairs[i].to(b);
+            a.y += height;
+            b.y += height;
+          }
+          if (opts.path) opts.path(a, b, lines[i], segments);
+          else fillLine(lines[i], a, b, arc, jitter, s + i * 5.1);
+        }
+        const len = forks ? Vector3.Distance(a, b) * 0.35 : 0;
         for (let f = 1; f <= forks; f++) {
           const at = 0.3 + hash(s + f) * 0.4;
           const o = Math.floor(at * segments) * 3;
           forkFrom.set(lines[0][o], lines[0][o + 1], lines[0][o + 2]);
-          const len = Vector3.Distance(a, b) * 0.35;
           forkTo.set(
             forkFrom.x + (hash(s + f * 1.1) - 0.5) * 2 * len,
             forkFrom.y + (hash(s + f * 1.3) - 0.8) * len,
             forkFrom.z + (hash(s + f * 1.7) - 0.5) * 2 * len
           );
-          fillLine(lines[f], forkFrom, forkTo, segments, jitter * 1.5, s + f * 11);
+          fillLine(lines[f], forkFrom, forkTo, arc, jitter * 1.5, s + f * 11);
         }
         mesh.setPoints(lines);
       }
       line.scroll();
-      line.fade(dark ? 0 : opts.intensity ? opts.intensity(t) : fadeOut(prog, opts.fadeTail ?? 0.3) * (opts.steady ? 1 : 0.6 + 0.4 * hash(t * 97)));
-      if (opts.shrink) line.narrow(1 - prog);
-      return true;
-    },
-    release() {
-      disposeLine(scene, line, lines);
-    },
-  });
-}
-
-/** `pairs`: every bolt of the set in one mesh, re-pointed together each re-roll. */
-function spawnBoltSet(scene: Scene, opts: JointOptions): EffectHandle {
-  const pairs = opts.pairs!;
-  const colour = opts.colour ?? RGBS.arc;
-  const seconds = opts.seconds ?? DEFAULT_SECONDS;
-  const segments = opts.segments ?? DEFAULT_SEGMENTS;
-  const jitter = opts.jitter ?? DEFAULT_JITTER;
-  const height = opts.height ?? 0;
-  const reroll = opts.reroll ?? REROLL_SECONDS;
-  const blink = opts.blink ?? 0;
-  const lines: number[][] = pairs.map(() => new Array<number>((segments + 1) * 3).fill(0));
-  for (const l of lines) park(l);
-  const line = makeLine(scene, lines, colour, opts.width ?? DEFAULT_WIDTH, opts);
-  const mesh = line.mesh;
-  let t = 0;
-  let sinceRoll = reroll;
-  let dark = false;
-  let s = seed++ * 7.13;
-  return live.push({
-    update(dt) {
-      t += dt;
-      const prog = t / seconds;
-      if (prog >= 1 || opts.until?.()) return false;
-      sinceRoll += dt;
-      if (sinceRoll >= reroll) {
-        sinceRoll = 0;
-        s += 3.3;
-        dark = blink > 0 && Math.random() < blink;
-        for (let i = 0; i < pairs.length; i++) {
-          pairs[i].from(a);
-          pairs[i].to(b);
-          a.y += height;
-          b.y += height;
-          if (opts.path) opts.path(a, b, lines[i], segments);
-          else fillLine(lines[i], a, b, segments, jitter, s + i * 5.1);
-        }
-        mesh.setPoints(lines);
-      }
-      line.scroll();
-      line.fade(dark ? 0 : fadeOut(prog, opts.fadeTail ?? 0.3) * (opts.steady ? 1 : 0.6 + 0.4 * hash(t * 97)));
+      line.fade(dark ? 0 : !pairs && opts.intensity
+        ? opts.intensity(t)
+        : fadeOut(prog, opts.fadeTail ?? 0.3) * (opts.steady ? 1 : 0.6 + 0.4 * hash(t * 97)));
+      if (!pairs && opts.shrink) line.narrow(1 - prog);
       return true;
     },
     release() {
@@ -699,6 +676,52 @@ function spawnPathSet(scene: Scene, opts: JointOptions): EffectHandle {
   });
 }
 
+export interface Flight {
+  head: Vector3;
+  yaw: number;
+  pitch: number;
+  wanderPitch: number;
+  wanderYaw: number;
+}
+
+/** One 25 Hz steering step, shared by independent trails and the batched spirit swarm. */
+export function steerFlight(f: Flight, steer: NonNullable<JointOptions['steer']>, target?: Vector3): void {
+  if (target) {
+    // MoveHumming: turn toward the target by at most `seekRate`.
+    const dx = target.x - f.head.x;
+    const dy = target.y - f.head.y;
+    const dz = target.z - f.head.z;
+    const rate = steer.seekRate ?? (10 * Math.PI) / 180;
+    const dYaw = Math.atan2(dx, dz) - f.yaw;
+    f.yaw += Math.max(-rate, Math.min(rate, Math.atan2(Math.sin(dYaw), Math.cos(dYaw))));
+    const dPitch = Math.atan2(dy, Math.hypot(dx, dz) || 1) - f.pitch;
+    f.pitch += Math.max(-rate, Math.min(rate, dPitch));
+  }
+  const w = steer.wander;
+  if (w) {
+    f.wanderPitch += (Math.random() * 2 - 1) * w.pitch;
+    f.wanderYaw += (Math.random() * 2 - 1) * w.yaw;
+    f.pitch += f.wanderPitch;
+    f.yaw += f.wanderYaw;
+    f.wanderPitch *= WANDER_DAMP_PITCH;
+    f.wanderYaw *= WANDER_DAMP_YAW;
+  }
+  const band = steer.band;
+  if (band) {
+    // -9999 until the map's height data is in; skip the clamp then.
+    const ground = Store.world?.getTerrainHeight(f.head.x, f.head.z) ?? -9999;
+    if (ground > -9000) {
+      if (f.head.y < ground + band.floor) {
+        f.wanderPitch = 0;
+        f.pitch = BAND_ESCAPE_PITCH;
+      } else if (f.head.y > ground + band.ceiling) {
+        f.wanderPitch = 0;
+        f.pitch = -BAND_ESCAPE_PITCH;
+      }
+    }
+  }
+}
+
 /** A head with its last `maxTails` positions behind it (C++ Velocity / MaxTails). */
 function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle {
   const colour = opts.colour ?? RGBS.arc;
@@ -709,16 +732,16 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
   const turn = opts.turn ?? 0;
   const gravity = opts.gravity ?? 0;
   const steer = opts.steer;
-  const heading = opts.heading ? opts.heading.clone().normalize() : new Vector3(0, 0, 1);
-  let yaw = Math.atan2(heading.x, heading.z);
-  let pitch = Math.asin(Math.max(-1, Math.min(1, heading.y)));
-  let vy = velocity * Math.sin(pitch);
-  // Wander momentum, radians per tick (the original's `Direction[0]`/`[2]`).
-  let wanderPitch = 0;
-  let wanderYaw = 0;
-  const seekPoint = new Vector3();
-
+  const heading = opts.heading?.clone().normalize();
   const head = new Vector3(at.x, at.y + height, at.z);
+  const flight: Flight = {
+    head,
+    yaw: heading ? Math.atan2(heading.x, heading.z) : 0,
+    pitch: heading ? Math.asin(Math.max(-1, Math.min(1, heading.y))) : 0,
+    wanderPitch: 0, wanderYaw: 0,
+  };
+  let vy = velocity * Math.sin(flight.pitch);
+  const seekPoint = steer && new Vector3();
   if (opts.head) {
     opts.head(head);
     head.y += height;
@@ -734,16 +757,16 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
   // The body the history rides (`anchor`), and the copy of it that is drawn
   // when over-long segments are culled - the history itself stays whole.
   const anchor = opts.anchor;
-  const anchorNow = new Vector3();
-  const anchorLast = new Vector3();
-  if (anchor) anchor(anchorLast);
+  const anchorNow = anchor && new Vector3();
+  const anchorLast = anchor && new Vector3();
+  if (anchor && anchorLast) anchor(anchorLast);
   const maxSeg = opts.maxSegment ?? Infinity;
+  const maxSq = maxSeg * maxSeg;
   const sampleFor = opts.sampleFor ?? Infinity;
   const cullLine = Number.isFinite(maxSeg) ? line.slice() : line;
   const smooth = Math.max(1, Math.round(opts.smooth ?? 1));
   const drawLine = smooth > 1 ? new Array<number>((tails * smooth + 1) * 3).fill(0) : cullLine;
   if (smooth > 1) resampleCurve(cullLine, drawLine, smooth);
-  const waveScratch = opts.wave ? drawLine.slice() : [];
   const drawLines = drawLine === line ? lines : [drawLine];
   const ribbon = makeLine(scene, drawLines, colour, opts.width ?? DEFAULT_WIDTH, opts);
   const mesh = ribbon.mesh;
@@ -768,7 +791,7 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
       t += dt;
       const prog = t / seconds;
       if (prog >= 1 || opts.until?.()) return false;
-      if (anchor) {
+      if (anchor && anchorNow && anchorLast) {
         anchor(anchorNow);
         const dx = anchorNow.x - anchorLast.x;
         const dy = anchorNow.y - anchorLast.y;
@@ -785,61 +808,26 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
       if (opts.head) {
         opts.head(head);
         head.y += height;
-      } else if (steer) {
-        // Flight from the live angles; the angles themselves step at tick
-        // cadence below, like the original's 25 Hz frames.
-        const flat = velocity * Math.cos(pitch);
-        head.x += Math.sin(yaw) * flat * dt;
-        head.z += Math.cos(yaw) * flat * dt;
-        head.y += velocity * Math.sin(pitch) * dt;
       } else {
-        yaw += turn * dt;
-        const flat = velocity * Math.cos(pitch);
-        vy -= gravity * dt;
-        head.x += Math.sin(yaw) * flat * dt;
-        head.z += Math.cos(yaw) * flat * dt;
-        head.y += vy * dt;
+        // The heading changes once a tick for steered heads, every frame otherwise.
+        if (!steer) {
+          flight.yaw += turn * dt;
+          vy -= gravity * dt;
+        }
+        const flat = velocity * Math.cos(flight.pitch);
+        head.x += Math.sin(flight.yaw) * flat * dt;
+        head.z += Math.cos(flight.yaw) * flat * dt;
+        head.y += (steer ? velocity * Math.sin(flight.pitch) : vy) * dt;
       }
       sinceSample += dt;
       const stepped = sinceSample >= TAIL_SAMPLE_SECONDS && t <= sampleFor;
       if (stepped) {
         sinceSample = 0;
-        if (steer) {
+        if (steer && seekPoint) {
           if (steer.seek) {
-            // MoveHumming: turn toward the target by at most `seekRate`.
             steer.seek(seekPoint);
-            const dx = seekPoint.x - head.x;
-            const dy = seekPoint.y - head.y;
-            const dz = seekPoint.z - head.z;
-            const rate = steer.seekRate ?? (10 * Math.PI) / 180;
-            const dYaw = Math.atan2(dx, dz) - yaw;
-            yaw += Math.max(-rate, Math.min(rate, Math.atan2(Math.sin(dYaw), Math.cos(dYaw))));
-            const dPitch = Math.atan2(dy, Math.hypot(dx, dz) || 1) - pitch;
-            pitch += Math.max(-rate, Math.min(rate, dPitch));
-          }
-          const w = steer.wander;
-          if (w) {
-            wanderPitch += (Math.random() * 2 - 1) * w.pitch;
-            wanderYaw += (Math.random() * 2 - 1) * w.yaw;
-            pitch += wanderPitch;
-            yaw += wanderYaw;
-            wanderPitch *= WANDER_DAMP_PITCH;
-            wanderYaw *= WANDER_DAMP_YAW;
-          }
-          const band = steer.band;
-          if (band) {
-            // -9999 until the map's height data is in; skip the clamp then.
-            const ground = Store.world?.getTerrainHeight(head.x, head.z) ?? -9999;
-            if (ground > -9000) {
-              if (head.y < ground + band.floor) {
-                wanderPitch = 0;
-                pitch = BAND_ESCAPE_PITCH;
-              } else if (head.y > ground + band.ceiling) {
-                wanderPitch = 0;
-                pitch = -BAND_ESCAPE_PITCH;
-              }
-            }
-          }
+            steerFlight(flight, steer, seekPoint);
+          } else steerFlight(flight, steer);
         }
         // Shift the history back one slot; slot 0 is the head.
         line.copyWithin(3, 0, tails * 3);
@@ -851,11 +839,11 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
       line[1] = head.y;
       line[2] = head.z;
       opts.track?.(head);
-      if (held) {
-        // Points unchanged since the last upload.
-      } else if (cullLine !== line) {
+      // Tick-only trails need an intermediate curve only for attached cards.
+      const upload = stepped || !opts.tickPoints;
+      const redraw = !held && (upload || spriteCards.length > 0);
+      if (redraw && cullLine !== line) {
         // Copy the history, collapsing an over-long segment onto its newer end so it draws as nothing.
-        const maxSq = maxSeg * maxSeg;
         cullLine[0] = line[0];
         cullLine[1] = line[1];
         cullLine[2] = line[2];
@@ -869,10 +857,10 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
           cullLine[i + 2] = long ? cullLine[i - 1] : line[i + 2];
         }
       }
-      if (!held) {
+      if (redraw) {
         if (smooth > 1) resampleCurve(cullLine, drawLine, smooth);
-        if (opts.wave && drawLine !== line) waveLine(drawLine, waveScratch, opts.wave, t);
-        if (stepped || !opts.tickPoints) mesh.setPoints(drawLines);
+        if (opts.wave && drawLine !== line) waveLine(drawLine, opts.wave, t);
+        if (upload) mesh.setPoints(drawLines);
       }
       ribbon.scroll();
       const vis = (opts.intensity ? opts.intensity(t) : fadeOut(prog, opts.fadeTail ?? 0.3)) * (opts.fadeIn ? Math.min(1, prog / opts.fadeIn) : 1);
@@ -886,7 +874,7 @@ function spawnTrail(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle
           c.position.set(drawLine[o], drawLine[o + 1], drawLine[o + 2]);
           c.scaling.setAll(s.size);
           let v = vis;
-          if (s.fadeAbove !== undefined && anchor) v *= Math.max(0, 1 - Math.max(0, drawLine[o + 1] - (anchorNow.y + s.fadeAbove)));
+          if (s.fadeAbove !== undefined && anchorNow) v *= Math.max(0, 1 - Math.max(0, drawLine[o + 1] - (anchorNow.y + s.fadeAbove)));
           c.visibility = v;
         }
       }
@@ -957,15 +945,16 @@ function spawnPolyline(scene: Scene, at: Vector3, opts: JointOptions): EffectHan
   });
 }
 
-/** Catmull-Rom through `src`'s points into `out`, `steps` pieces per segment, ends clamped. */
-function resampleCurve(src: number[], out: number[], steps: number): void {
-  const n = src.length / 3;
+/** Catmull-Rom through `count` points of `src` from `si`, `steps` pieces per segment, into `out`. */
+export function resampleCurve(
+  src: number[] | Float32Array, out: number[] | Float32Array, steps: number, si = 0, count = src.length / 3
+): void {
   let o = 0;
-  for (let i = 0; i < n - 1; i++) {
-    const a = Math.max(0, i - 1) * 3;
-    const b = i * 3;
-    const c = (i + 1) * 3;
-    const d = Math.min(n - 1, i + 2) * 3;
+  for (let i = 0; i < count - 1; i++) {
+    const a = si + Math.max(0, i - 1) * 3;
+    const b = si + i * 3;
+    const c = si + (i + 1) * 3;
+    const d = si + Math.min(count - 1, i + 2) * 3;
     for (let k = 0; k < steps; k++) {
       const t = k / steps;
       const t2 = t * t;
@@ -979,7 +968,7 @@ function resampleCurve(src: number[], out: number[], steps: number): void {
       }
     }
   }
-  const e = (n - 1) * 3;
+  const e = si + (count - 1) * 3;
   out[o] = src[e];
   out[o + 1] = src[e + 1];
   out[o + 2] = src[e + 2];
@@ -989,35 +978,33 @@ function resampleCurve(src: number[], out: number[], steps: number): void {
  * Sway `line` sideways (flat, across its own heading) by a wave travelling from
  * head to tail. The head stays on its path; the sway grows in over the neck.
  */
-function waveLine(line: number[], scratch: number[], wave: NonNullable<JointOptions['wave']>, t: number): void {
+function waveLine(line: number[], wave: NonNullable<JointOptions['wave']>, t: number): void {
   const n = line.length / 3;
   if (n < 3) return;
-  for (let i = 0; i < line.length; i++) scratch[i] = line[i];
+  // The next point is still untouched. Save only the previous point's original x/z.
+  let prevX = line[0], prevZ = line[2];
   for (let p = 1; p < n; p++) {
     const s = p / (n - 1);
     const a = (Math.min(n - 1, p + 1)) * 3;
-    const b = (p - 1) * 3;
-    const tx = scratch[a] - scratch[b];
-    const tz = scratch[a + 2] - scratch[b + 2];
+    const tx = line[a] - prevX;
+    const tz = line[a + 2] - prevZ;
+    prevX = line[p * 3];
+    prevZ = line[p * 3 + 2];
     const len = Math.hypot(tx, tz);
     if (len < 1e-5) continue;
     const neck = Math.min(1, s / 0.2);
     const off = wave.amplitude * neck * neck * (3 - 2 * neck) * Math.sin(Math.PI * 2 * wave.cycles * s - t * wave.speed + (wave.phase ?? 0));
-    line[p * 3] = scratch[p * 3] - (tz / len) * off;
-    line[p * 3 + 2] = scratch[p * 3 + 2] + (tx / len) * off;
+    line[p * 3] = prevX - (tz / len) * off;
+    line[p * 3 + 2] = prevZ + (tx / len) * off;
   }
 }
 
 /** Spawn helper other entries call directly (aura's orbit ribbons). */
 export function spawnJoint(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle {
-  if (opts.pairs) return spawnBoltSet(scene, opts);
+  if (opts.pairs) return spawnBolt(scene, at, opts);
   if (opts.paths) return spawnPathSet(scene, opts);
   if (opts.polyline) return spawnPolyline(scene, at, opts);
   return opts.head || opts.velocity !== undefined ? spawnTrail(scene, at, opts) : spawnBolt(scene, at, opts);
 }
 
-function spawn(scene: Scene, at: Vector3, opts: JointOptions): EffectHandle {
-  return spawnJoint(scene, at, opts);
-}
-
-export const jointLayer = live.layer('joint', spawn);
+export const jointLayer = live.layer('joint', spawnJoint);

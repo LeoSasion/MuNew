@@ -17,6 +17,7 @@
 import type { Scene, Vector3 } from '../libs/babylon/exports';
 import { LiveList, TICK, fadeOut, type RGB } from './core';
 import { disposeLine, makeLine } from './joint';
+import { inPlaceLines, type InPlaceLines } from './greasedLineInPlace';
 import type { EffectHandle } from './layer';
 
 // ---- 1. tuning -------------------------------------------------------------
@@ -76,40 +77,47 @@ function spawn(scene: Scene, at: Vector3, opts: RaysOptions): EffectHandle {
   const fadeTail = opts.fadeTail ?? 0;
   let widest = 0;
   for (const r of rays) widest = Math.max(widest, r.width);
+  const ends: number[] = [];
   const widths: number[] = [];
   const lines: number[][] = [];
   for (const r of rays) {
     const w = r.width / widest;
+    // Only deaths past the freeze can trigger an extra upload.
+    if (r.life !== undefined && r.life > moveFor && r.life < seconds) ends.push(r.life);
     widths.push(w, w, w, w);
     lines.push(new Array<number>(RAY_FLOATS).fill(0));
   }
   const dist = (r: Ray, s: number): number => r.speed * s + 0.5 * (r.accel ?? 0) * s * s;
-  const place = (r: Ray, d: number, out: number[], o: number): void => {
+  const place = (r: Ray, d: number, out: number[] | Float32Array, o: number): void => {
     const off = r.offset;
     out[o] = at.x + (off ? off[0] : 0) + r.dir[0] * d;
     out[o + 1] = at.y + (off ? off[1] : 0) + r.dir[1] * d;
     out[o + 2] = at.z + (off ? off[2] : 0) + r.dir[2] * d;
   };
-  const fill = (t: number): void => {
+  const fill = (t: number, moving?: InPlaceLines | null): void => {
     const head = Math.min(t, moveFor);
     const back = Math.max(0, head - tail);
     for (let i = 0; i < n; i++) {
       const r = rays[i];
-      const l = lines[i];
+      const l = moving ? moving.points : lines[i];
+      const offset = moving ? i * RAY_FLOATS : 0;
       const dh = dist(r, head);
-      place(r, dh, l, 0);
+      place(r, dh, l, offset);
       // Past its life the ray folds onto its head: a zero-length line draws nothing.
-      place(r, t < (r.life ?? seconds) ? dist(r, back) : dh, l, 3);
+      place(r, t < (r.life ?? seconds) ? dist(r, back) : dh, l, offset + 3);
     }
   };
 
   fill(0);
   const line = makeLine(scene, lines, opts.colour, widest, { texture: opts.texture, colour: opts.colour }, widths);
   const mesh = line.mesh;
+  // Two endpoints and fixed widths per ray. Only positions and neighbours change.
+  const moving = n && opts.texture ? inPlaceLines(mesh, 2, n) : null;
+  if (moving) mesh.onDisposeObservable.addOnce(() => moving.dispose());
   let t = 0;
   let frozenAt = -1;
   // Each ray's end is a change of shape even after the heads stop.
-  const ends = rays.map(r => r.life ?? seconds).filter(s => s < seconds).sort((a, b) => a - b);
+  ends.sort((a, b) => a - b);
   let nextEnd = 0;
 
   return live.push({
@@ -124,8 +132,9 @@ function spawn(scene: Scene, at: Vector3, opts: RaysOptions): EffectHandle {
         dirty = true;
       }
       if (dirty) {
-        fill(t);
-        mesh.setPoints(lines);
+        fill(t, moving);
+        if (moving) moving.write();
+        else mesh.setPoints(lines);
       }
       line.fade(fadeOut(p, fadeTail) * (decay !== 1 ? decay ** (t / TICK) : 1));
       return true;
