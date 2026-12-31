@@ -1,6 +1,6 @@
 # MuNew
 
-基于 [OpenMu-Client-Babylon](https://github.com/Ignies/OpenMu-Client-Babylon/tree/41147b8171fae04825eb6ad59b0b6a973cf928f3) 的浏览器客户端优化版，默认使用 Season 6 Episode 3。仓库只保存改动过的 [客户端源码、样式和测试](client/src)、准备脚本及说明。客户端基础代码和运行资源在本地按需下载，服务端独立获取。
+基于 [OpenMu-Client-Babylon](https://github.com/Ignies/OpenMu-Client-Babylon/tree/41147b8171fae04825eb6ad59b0b6a973cf928f3) 的浏览器客户端优化版，默认使用 Season 6 Episode 3。仓库保存改动过的[客户端源码、样式和测试](client/src)、黑炎套装的自制 WebP 贴图、准备脚本及说明。客户端基础代码和其余运行资源在本地按需下载，服务端独立获取。
 
 ## 下载并启动客户端
 
@@ -26,9 +26,20 @@ bun run dev
 
 ### 离线试穿黑炎套装
 
-在 Season 6 开发服务器上打开[黑炎 +0](http://localhost:5173/offline?darkSoul=0)、[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0) 或[黑炎 +13](http://localhost:5173/offline?darkSoul=13)。`darkSoul` 接受 0 到 15 的整数，默认用魔导师试穿五件套。按 **O → 画面 → 物品特效**，选择「两者」或「增强」即可看到熔岩。选择「经典」或关闭特效可隐藏熔岩。
+在 Season 6 开发服务器上用魔导师试穿全套。并排打开[黑炎 A4 +0](http://localhost:5173/offline?darkSoul=0)、[仅关法线](http://localhost:5173/offline?darkSoul=0&lavaNormal=0) 和[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0)，在同一光照下观察胸甲金边和肩根裂口。也可查看[黑炎 +13](http://localhost:5173/offline?darkSoul=13)。`darkSoul` 接受 0 到 15 的整数。这些对比参数仅供开发环境使用。
 
-发光只加在角色穿戴的模型副本上，原始 GLB、共用贴图和物品图标保持原样。调整裂纹时，编辑 [darkSoulLava.ts](client/src/common/darkSoulLava.ts) 中对应贴图的路径，每三个数依次表示横坐标、纵坐标和半径。重新运行 `python3 prepare.py` 后刷新页面。
+在 **O → 画面** 下，物品特效选「两者」或「增强」可看到熔岩发光。选「经典」或关闭特效时保留新底色。材质选「角色」或「增强」且细节大于零时，沿用 PBR 通道加载法线和金属度／粗糙度图。经典材质跳过这两类图。法线表现裂口和金边的起伏，沿用已有绘制流程。光晕沿用场景的发光层。
+
+[贴图绑定](client/src/common/darkSoulGear.ts)仅作用于角色穿戴的模型副本，保留原始 GLB、骨骼、共用贴图和物品图标。原 UV 的部分左右区域共用纹理。编辑[游戏贴图](client/src/common/munew-dark-soul/)后重新运行 `python3 prepare.py` 并刷新页面。
+
+| 文件名 | 用途 | 宽高相对底色 |
+| --- | --- | --- |
+| `helm`、`armor`、`gloves`、`pants`、`boots`、`mantle` 加 `.webp` | 头、胸、手、腿、靴和腿甲附带披风的 sRGB 底色 | 原尺寸 |
+| `-emit.webp` | RGB 熔岩强度，黑色不发光 | 1/2 |
+| `-normal.webp` | 从纹理高度估算的切线空间法线 | 1/2 |
+| `-mr.webp` | G 粗糙度、B 金属度，R 为白色 | 1/4 |
+
+所有贴图采用 `invertY=false`，仅底色使用 sRGB。披风只用底色。全套 21 张 WebP 共约 0.90 MiB，按 RGBA8 含 mip 估算全部加载约 11.8 MiB，其中法线约 1.72 MiB。同一场景内共用一套，实际显存取决于设备和引擎。
 
 ## 当前进度与使用指南
 

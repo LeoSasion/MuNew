@@ -1,104 +1,198 @@
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { createLavaMask } from '../client/src/common/darkSoulLava.ts';
 
+const gear = new URL('../client/src/common/darkSoulGear.ts', import.meta.url);
+const maps = new URL('./munew-dark-soul/', gear);
 const panels = [
-  ['Armor', 'upper_15m', 256, 256],
-  ['Helm', 'head_15m', 128, 128],
-  ['Glove', 'gloves_15m', 128, 128],
-  ['Boot', 'boots_15m', 128, 256],
-  ['Pant', 'lower_15m', 256, 256],
-  ['Pant', 'lower2_15m', 128, 128],
+  ['Armor', 'upper_15m', 'armor'],
+  ['Helm', 'head_15m', 'helm'],
+  ['Glove', 'gloves_15m', 'gloves'],
+  ['Boot', 'boots_15m', 'boots'],
+  ['Pant', 'lower_15m', 'pants'],
+  ['Pant', 'lower2_15m', 'mantle'],
 ];
+const files = panels.flatMap(([, , name]) =>
+  (name === 'mantle' ? [''] : ['', '-emit', '-normal', '-mr']).map(s => name + s + '.webp'));
 
-test('six repeatable UV masks keep most of the dark metal intact', () => {
-  for (const [, name, width, height] of panels) {
-    const mask = createLavaMask(name);
-    assert.deepEqual(mask, createLavaMask(name));
-    assert.deepEqual([mask.width, mask.height], [width, height]);
-    let hot = 0, dark = 0;
-    for (let i = 0; i < mask.data.length; i += 4) {
-      assert.equal(mask.data[i + 3], 255);
-      if (mask.data[i + 2] > 160) hot++;
-      if (mask.data[i] === 0) dark++;
-    }
-    assert.ok(hot > 50 && dark > width * height * .7, name);
+test('the six Dark Soul panels ship a complete WebP set', () => {
+  assert.deepEqual(readdirSync(maps).filter(f => f.endsWith('.webp')).sort(), [...files].sort());
+  for (const file of files) {
+    const data = readFileSync(new URL(file, maps));
+    assert.equal(data.toString('ascii', 0, 4), 'RIFF', file);
+    assert.equal(data.readUInt32LE(4) + 8, data.length, file);
+    assert.match(data.toString('ascii', 8, 16), /^WEBPVP8[ LX]$/, file);
+    assert.ok(data.length >= 30, file);
   }
-  const { data, width } = createLavaMask('upper_15m');
-  const heat = (x, y) => data[(y * 2 * width + x * 2) * 4 + 1];
-  // Chest, front and back of the pauldron, then unheated metal.
-  for (const [x, y] of [[66, 47], [102, 29], [26, 31]]) assert.ok(heat(x, y) > 180);
-  assert.equal(heat(65, 100), 0);
-  assert.equal(createLavaMask('level_man022'), undefined);
 });
 
-test('only matching S6 panels get a scene-local mask, with live effects toggles', async t => {
-  const url = new URL('../client/src/common/darkSoulGear.ts', import.meta.url);
-  const options = { version: 'season6', improved: true, lava: null };
+const root = (scene, ...meshes) => ({ getScene: () => scene, getChildMeshes: () => meshes });
+const panel = (source, extra) => ({
+  metadata: { diffuseTexture: Object.freeze({ source }), ...extra },
+});
+
+let serial = 0;
+async function setup(t) {
+  const options = { version: 'season6', improved: true, lava: null, lavaNormal: null };
   const uploads = [];
-  globalThis.lavaFixture = {
-    RawTexture: { CreateRGBATexture(data, w, h, scene, mipmaps, invertY, mode) {
-      uploads.push({ w, h, scene, mipmaps, invertY, mode });
-      assert.equal(data.length, w * h * 4);
-      return { scene };
-    } },
-    Texture: { TRILINEAR_SAMPLINGMODE: 3 },
+  class Texture {
+    static TRILINEAR_SAMPLINGMODE = 3;
+    ready = false;
+    gammaSpace = true;
+    constructor(url, scene, noMips, invertY, mode, onLoad, onError) {
+      assert.deepEqual([noMips, invertY, mode], [false, false, Texture.TRILINEAR_SAMPLINGMODE]);
+      const path = new URL(url, gear);
+      assert.equal(new URL('.', path).href, maps.href);
+      this.file = path.pathname.split('/').at(-1);
+      this.scene = scene;
+      this.fail = onError;
+      uploads.push(this);
+    }
+    isReady() { return this.ready; }
+    getScene() { return this.scene; }
+  }
+  const key = 'lavaFixture' + ++serial;
+  globalThis[key] = {
+    Texture, filterAnisotropy: () => 4,
     textureSourceName: texture => texture.source,
     gameVersion: { get id() { return options.version; } },
     devQuery: key => options[key],
     improvedItemEffectsOn: () => options.improved,
   };
+  const url = gear.href + '?' + key;
   const stub = 'data:text/javascript,' + encodeURIComponent(
-    'export const {' + Object.keys(globalThis.lavaFixture) + '} = globalThis.lavaFixture');
+    'export const {' + Object.keys(globalThis[key]) + '} = globalThis.' + key);
   const hooks = registerHooks({ resolve(name, ctx, next) {
-    if (ctx.parentURL !== url.href) return next(name, ctx);
-    return { url: name === './darkSoulLava' ? new URL(name + '.ts', url).href : stub, shortCircuit: true };
+    return ctx.parentURL === url ? { url: stub, shortCircuit: true } : next(name, ctx);
   } });
-  t.after(() => { hooks.deregister(); delete globalThis.lavaFixture; });
-  const { wearDarkSoulLava, darkSoulMask } = await import(url.href);
-  const a = {}, b = {};
-  const root = (scene, ...meshes) => ({ getScene: () => scene, getChildMeshes: () => meshes });
-  const panel = (source, extra) => ({
-    metadata: { diffuseTexture: Object.freeze({ source }), ...extra },
-  });
-  for (const [part, source, w, h] of panels) {
+  t.after(() => { hooks.deregister(); delete globalThis[key]; });
+  const get = file => uploads.find(texture => texture.file === file);
+  return { ...await import(url), options, uploads, get };
+}
+
+test('worn clones share each ready map per scene, with lazy relief and live glow', async t => {
+  const { wearDarkSoulLava, darkSoulSurface, darkSoulMask, darkSoulDetail, options, uploads, get } = await setup(t);
+  const scene = {};
+  for (const [part, source, name] of panels) {
     const path = 'Player/' + part + 'Male23.glb';
     const base = panel(source);
     const clone = { metadata: { ...base.metadata } };
-    assert.equal(wearDarkSoulLava(root(a, clone), path), true);
-    assert.deepEqual(uploads.at(-1), { w, h, scene: a, mipmaps: true, invertY: false, mode: 3 });
+    assert.equal(wearDarkSoulLava(root(scene, clone), path), true);
+    assert.equal(clone.metadata.diffuseTexture, base.metadata.diffuseTexture);
+    assert.equal(darkSoulSurface(base), null);
     assert.equal(darkSoulMask(base), null);
+    const surface = clone.metadata.darkSoulLava;
     const other = panel(source);
-    wearDarkSoulLava(root(a, other), path);
-    assert.equal(darkSoulMask(other), darkSoulMask(clone));
-    assert.equal(darkSoulMask(clone).gammaSpace, false);
+    wearDarkSoulLava(root(scene, other), path);
+    assert.equal(other.metadata.darkSoulLava, surface);
+    assert.equal(darkSoulSurface(clone), null);
+    assert.equal(darkSoulMask(clone), null);
+    assert.equal(surface.albedo, get(name + '.webp'));
+    assert.equal(surface.albedo.gammaSpace, true);
+    surface.albedo.ready = true;
+    assert.equal(darkSoulSurface(clone), surface);
+    options.improved = false;
+    assert.equal(darkSoulMask(clone), null);
+    assert.equal(get(name + '-emit.webp'), undefined);
+    options.improved = true;
+    assert.equal(darkSoulMask(clone), null);
+    assert.equal(darkSoulDetail(surface, 0), null);
+    assert.equal(get(name + '-normal.webp'), undefined);
+    assert.equal(get(name + '-mr.webp'), undefined);
+    if (name === 'mantle') {
+      assert.equal(darkSoulDetail(surface, 1), null);
+      continue;
+    }
+
+    const emit = get(name + '-emit.webp');
+    emit.ready = true;
+    assert.equal(darkSoulMask(clone), emit);
+    assert.equal(darkSoulMask(other), emit);
     options.improved = false;
     assert.equal(darkSoulMask(clone), null);
     options.improved = true;
-    assert.ok(darkSoulMask(clone));
     clone.metadata.bodyShine = { star: true };
     assert.equal(darkSoulMask(clone), null);
+    clone.metadata.bodyShine = null;
+    clone.metadata.brightMesh = true;
+    assert.equal(darkSoulMask(clone), null);
+    assert.equal(darkSoulMask(other), emit);
+
+    const pending = darkSoulDetail(surface, 1);
+    assert.ok(!pending?.normal && !pending?.metallicRoughness);
+    const normal = get(name + '-normal.webp'), mr = get(name + '-mr.webp');
+    for (const map of [normal, mr, emit]) assert.equal(map.gammaSpace, false);
+    normal.ready = mr.ready = true;
+    const ready = darkSoulDetail(other.metadata.darkSoulLava, .5);
+    assert.equal(ready.normal, normal);
+    assert.equal(ready.metallicRoughness, mr);
+    assert.equal(ready.emissive, null);
+    assert.equal(darkSoulDetail(surface, 0), null);
   }
-  assert.equal(uploads.length, 6);
+  assert.deepEqual(uploads.map(t => t.file).sort(), [...files].sort());
+  assert.ok(uploads.every(t => t.scene === scene && !t.isBlocking && t.anisotropicFilteringLevel === 4));
+  const anotherScene = {}, armor = panel('upper_15m');
+  wearDarkSoulLava(root(anotherScene, armor), 'Player/ArmorMale23.glb');
+  assert.equal(armor.metadata.darkSoulLava.albedo.scene, anotherScene);
+  assert.equal(darkSoulSurface(armor), null);
+});
+
+test('ignore unrelated panels and honor the development comparison switches', async t => {
+  const { wearDarkSoulLava, darkSoulDetail, options, uploads, get } = await setup(t);
+  const scene = {}, armor = panel('upper_15m');
   const path = 'Player/ArmorMale23.glb';
-  const armor = panel('upper_15m');
   for (const wrong of ['Player/ArmorMale22.glb', 'Item/ArmorMale23.glb', 'Player/BootMale23.glb']) {
-    assert.equal(wearDarkSoulLava(root(b, armor), wrong), false);
+    assert.equal(wearDarkSoulLava(root(scene, armor), wrong), false);
   }
   for (const flag of ['skinTexture', 'hiddenByScript', 'brightMesh']) {
-    assert.equal(wearDarkSoulLava(root(b, panel('upper_15m', { [flag]: true })), path), false);
+    assert.equal(wearDarkSoulLava(root(scene, panel('upper_15m', { [flag]: true })), path), false);
   }
-  assert.equal(wearDarkSoulLava(root(b, panel('level_man022'), panel('head_13m')), 'Player/HelmMale23.glb'), false);
-  assert.equal(wearDarkSoulLava(root(b, panel('hide')), 'Player/PantMale23.glb'), false);
+  const face = panel('level_man022'), hair = panel('head_13m');
+  assert.equal(wearDarkSoulLava(root(scene, face, hair), 'Player/HelmMale23.glb'), false);
+  assert.equal(wearDarkSoulLava(root(scene, panel('hide')), 'Player/PantMale23.glb'), false);
   options.version = 'v097d';
-  assert.equal(wearDarkSoulLava(root(b, armor), path), false);
+  assert.equal(wearDarkSoulLava(root(scene, armor), path), false);
   options.version = 'season6';
   options.lava = '0';
-  assert.equal(wearDarkSoulLava(root(b, armor), path), false);
-  assert.equal(uploads.length, 6);
+  assert.equal(wearDarkSoulLava(root(scene, armor), path), false);
+  assert.equal(uploads.length, 0);
+
   options.lava = null;
-  assert.equal(wearDarkSoulLava(root(b, armor), path), true);
-  assert.equal(darkSoulMask(armor).scene, b);
-  assert.equal(uploads.length, 7);
+  options.lavaNormal = '0';
+  assert.equal(wearDarkSoulLava(root(scene, face, armor), path), true);
+  assert.equal(face.metadata.darkSoulLava, undefined);
+  const surface = armor.metadata.darkSoulLava;
+  surface.albedo.ready = true;
+  assert.ok(!darkSoulDetail(surface, 1)?.normal);
+  assert.equal(get('armor-normal.webp'), undefined);
+  const mr = get('armor-mr.webp');
+  mr.ready = true;
+  assert.equal(darkSoulDetail(surface, 1).metallicRoughness, mr);
+});
+
+test('an image failure keeps fallbacks and never retries per frame', async t => {
+  const { wearDarkSoulLava, darkSoulSurface, darkSoulMask, darkSoulDetail, uploads, get } = await setup(t);
+  const scene = {}, armor = panel('upper_15m'), boots = panel('boots_15m');
+  wearDarkSoulLava(root(scene, armor), 'Player/ArmorMale23.glb');
+  wearDarkSoulLava(root(scene, boots), 'Player/BootMale23.glb');
+  get('boots.webp').fail();
+  get('armor.webp').ready = true;
+  const surface = darkSoulSurface(armor);
+  darkSoulMask(armor);
+  darkSoulDetail(surface, 1);
+  get('armor-emit.webp').fail();
+  get('armor-normal.webp').fail();
+  // A loader can report ready after installing its own error placeholder.
+  for (const texture of uploads) texture.ready = true;
+  const count = uploads.length;
+  for (let i = 0; i < 3; i++) {
+    assert.equal(darkSoulSurface(boots), null);
+    assert.equal(darkSoulMask(boots), null);
+    assert.equal(darkSoulSurface(armor), surface);
+    assert.equal(darkSoulMask(armor), null);
+    assert.equal(darkSoulDetail(surface, 1).normal, null);
+    assert.equal(darkSoulDetail(surface, 1).metallicRoughness, get('armor-mr.webp'));
+  }
+  assert.equal(uploads.length, count);
 });

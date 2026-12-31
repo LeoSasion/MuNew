@@ -98,10 +98,16 @@ it.each([false, true])('restores Shiny02 after lava (PBR %s)', pbr => {
   const original = bind({});
   expect(original.lava).toBe(false);
   expect(original.sampler.name).toBe('legacy_Shiny02.OZJ');
-  const worn = { darkSoulLava: flat };
+  const albedo = RawTexture.CreateRGBATexture(new Uint8Array(4), 1, 1, scene);
+  vi.spyOn(albedo, 'isReady').mockReturnValue(true);
+  vi.spyOn(flat, 'isReady').mockReturnValue(true);
+  const worn = { darkSoulLava: { albedo, emit: flat, panel: { emit: 'test' } } };
   expect(bind(worn)).toEqual({ sampler: flat, lava: true });
+  const colorSlot = pbr ? 'albedoSampler' : 'diffuseSampler';
+  expect(setTexture).toHaveBeenCalledWith(colorSlot, albedo);
   expect(setFloat).toHaveBeenCalledWith('time', expect.any(Number));
   expect(bind({})).toEqual(original);
+  expect(setTexture).toHaveBeenCalledWith(colorSlot, flat);
   expect(bind({ ...worn, bodyShine: { star: true } })).toEqual(original);
   expect(bind({ ...worn, bodyShine: { aura: { x: 1, y: 0, z: 0 } } }).lava).toBe(false);
   improved.mockReturnValue(false);

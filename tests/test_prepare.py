@@ -48,6 +48,36 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(), 'updated')
         self.assertEqual(self.target.stat().st_mtime_ns, saved)
 
+    def test_dark_soul_maps_are_flat_and_installed_as_binary(self):
+        source = self.root / 'client'
+        folder = source / 'src/common/munew-dark-soul'
+        (folder / 'drafts').mkdir(parents=True)
+        payload = b'RIFF\x00\xff\r\nWEBP'
+        (folder / 'upper.webp').write_bytes(payload)
+        (folder / 'drafts/upper.webp').write_bytes(b'draft')
+        (folder / 'upper.png').write_bytes(b'preview')
+        (folder.parent / 'other.webp').write_bytes(b'other')
+        (folder / 'link.webp').symlink_to(folder.parent / 'other.webp')
+        (source / 'tools').mkdir()
+        for name in ('trimDist.mjs', 'downloadCatalog.ts'):
+            (source / 'tools' / name).touch()
+        # Exercise the real overlay with a minimal upstream patch.
+        (source / 'patches').mkdir()
+        (source / 'patches/common.diff').write_bytes(
+            b'--- a/src/main.ts\n+++ b/src/main.ts\n@@ -1 +1 @@\n-old\n+new\n')
+        (self.work / 'src').mkdir()
+        (self.work / 'src/main.ts').write_bytes(b'old\n')
+        prepare.git('add', 'src/main.ts')
+        prepare.git('-c', 'user.name=test', '-c', 'user.email=test@example.org',
+                    'commit', '-qm', 'fixture')
+        with patch.multiple(prepare, SOURCE=source, REV='HEAD', PATCH_GROUPS=('common',)):
+            files = prepare.overlay(self.root / 'staged')
+            name = 'src/common/munew-dark-soul/upper.webp'
+            self.assertEqual({key for key in files if key.startswith('src/common/')}, {name})
+            prepare.install(files, {}, False)
+            self.assertEqual((self.work / name).read_bytes(), payload)
+            self.assertIn(name, json.loads(self.state.read_text())['files'])
+
     def test_unchanged_overlay_hashes_each_target_once(self):
         prepare.install(self.files, self.old, False)
         old = json.loads(self.state.read_text())

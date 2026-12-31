@@ -1382,13 +1382,13 @@ index 75ff1442..5e005f88 100644
        float lit = max(emit.r, max(emit.g, emit.b));
        bool framed = all(greaterThanEqual(vUV, roomBox.xy))
 diff --git a/src/scenes/sceneLook.ts b/src/scenes/sceneLook.ts
-index c11b70b9..ceff50da 100644
+index c11b70b9..80f3e3ff 100644
 --- a/src/scenes/sceneLook.ts
 +++ b/src/scenes/sceneLook.ts
 @@ -7,4 +7,6 @@ import {
    type Texture,
  } from '../libs/babylon/exports';
-+import { darkSoulMask } from '../common/darkSoulGear';
++import { darkSoulMask, darkSoulSurface } from '../common/darkSoulGear';
 +import { devQuery } from '../common/devSeams';
  import { driveRenderList } from './renderList';
  import { GameOptions, onGameOptionsChanged } from '../common/gameOptions';
@@ -1408,7 +1408,7 @@ index c11b70b9..ceff50da 100644
 +  hasSources: boolean;
  };
 
-@@ -51,9 +57,12 @@ export type AreaMoodName = AreaLookName;
+@@ -51,9 +57,11 @@ export type AreaMoodName = AreaLookName;
  const TRIM_GLOW = 0.6;
 
 -/** The PBR material's emissive map for a mesh, when it takes one and it exists. */
@@ -1416,15 +1416,14 @@ index c11b70b9..ceff50da 100644
 +/** Surface glow when there is no active tier halo. */
 +function trimEmissive(mesh: AbstractMesh, quality = trimQuality()) {
 +  // The authored lava also works on Classic and at zero PBR detail.
-+  const lava = darkSoulMask(mesh);
-+  if (lava) return lava;
++  if (darkSoulSurface(mesh)) return darkSoulMask(mesh);
    // At Detail 0 the surface adds no emissive of its own, so the halo goes
    // with it.
 -  if (!meshTakesPbrMaps(mesh) || pbrDetailStrength() <= 0) return null;
 +  if (!meshTakesPbrMaps(mesh, quality)) return null;
 
    return pbrMapsIfReady(mesh.metadata?.diffuseTexture)?.emissive ?? null;
-@@ -64,7 +73,10 @@ export function applySceneLook(
+@@ -64,7 +72,10 @@ export function applySceneLook(
    _camera: ArcRotateCamera
  ): SceneLook {
 +  // Only the soft emissive halo is downsampled. Babylon rounds its two
@@ -1437,7 +1436,7 @@ index c11b70b9..ceff50da 100644
 +    blurKernelSize: haloSize / 8,
    });
    glow.intensity = 0;
-@@ -113,12 +125,12 @@ export function applySceneLook(
+@@ -113,12 +124,12 @@ export function applySceneLook(
    };
 
 -  const look = { glow };
@@ -1453,7 +1452,7 @@ index c11b70b9..ceff50da 100644
 +  const stopOptions = onGameOptionsChanged(() => {
      syncMaterialQuality(scene);
      syncPbrDetail();
-@@ -128,5 +140,9 @@ export function applySceneLook(
+@@ -128,5 +139,9 @@ export function applySceneLook(
    // A pack change repoints the textures that are already parsed, so what is
    // on screen - the hero and the monsters included - changes where it stands.
 -  onTexturePackChanged(() => syncTexturePack());
@@ -1464,7 +1463,7 @@ index c11b70b9..ceff50da 100644
 +  });
 
    return look;
-@@ -156,15 +172,14 @@ export function setAreaMood(name: AreaMoodName | null, rect?: AreaRect): void {
+@@ -156,15 +171,14 @@ export function setAreaMood(name: AreaMoodName | null, rect?: AreaRect): void {
   * colour, so a scene where nothing glows still pays for a second full
   * geometry pass. Nothing glows unless an item tier is stamped, a blend mesh
 - * has been handed its own material, or a PBR trim emissive map is live - so
@@ -1483,7 +1482,7 @@ index c11b70b9..ceff50da 100644
 +  glowProbeVersion++;
  }
 
-@@ -172,5 +187,9 @@ export function requestGlowProbe(): void {
+@@ -172,5 +186,9 @@ export function requestGlowProbe(): void {
  // test runs per mesh per frame for the render list.
  let glowImproved = false;
 -let glowPbr = false;
@@ -1494,14 +1493,14 @@ index c11b70b9..ceff50da 100644
 +}
 
  function syncGlowSourceOptions(): void {
-@@ -179,5 +198,5 @@ function syncGlowSourceOptions(): void {
+@@ -179,5 +197,5 @@ function syncGlowSourceOptions(): void {
    // enough of the texture, and most of the world's art clears that bar
    // nowhere, so the test asks the meshes instead of assuming.
 -  glowPbr = pbrMaterialsOn();
 +  glowPbr = trimQuality();
  }
 
-@@ -196,5 +215,7 @@ function isGlowSource(mesh: AbstractMesh): boolean {
+@@ -196,5 +214,7 @@ function isGlowSource(mesh: AbstractMesh): boolean {
    if (meta.glowOwnMaterial) return true;
 
 -  if (glowPbr && trimEmissive(mesh)) return true;
@@ -1510,7 +1509,7 @@ index c11b70b9..ceff50da 100644
 +  }
 
    const tier = meta.itemTier as ItemVisualTier | null | undefined;
-@@ -221,14 +242,12 @@ function anyGlowSource(scene: Scene): boolean {
+@@ -221,14 +241,12 @@ function anyGlowSource(scene: Scene): boolean {
   * so the per-frame update re-drives it whenever it is a new one.
   */
 -let drivenGlowTexture: RenderTargetTexture | null = null;
@@ -1530,7 +1529,7 @@ index c11b70b9..ceff50da 100644
 +  driveRenderList(scene, texture, isGlowSource, 'active', () => look.glow.isEnabled);
  }
 
-@@ -240,17 +259,22 @@ export function updateSceneLook(
+@@ -240,17 +258,22 @@ export function updateSceneLook(
    if (!look) return;
 
 -  glowProbeTimer -= scene.getEngine().getDeltaTime() / 1000;

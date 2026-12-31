@@ -70,6 +70,11 @@ def overlay(directory):
     subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", *patches], cwd=directory, check=True,
                    env={**os.environ, "GIT_CEILING_DIRECTORIES": str(directory.parent.resolve())})
     files.update({p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")})
+    # Vite resolves these original maps relative to the armour module in src/.
+    maps = SOURCE / "src/common/munew-dark-soul"
+    if not maps.is_symlink():
+        files.update({p.relative_to(SOURCE).as_posix(): p for p in maps.glob("*.webp")
+                      if not p.is_symlink() and p.is_file()})
     files["tools/trimDist.mjs"] = SOURCE / "tools/trimDist.mjs"
     files["tools/downloadCatalog.ts"] = SOURCE / "tools/downloadCatalog.ts"
     return files

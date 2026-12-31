@@ -635,13 +635,13 @@ index 4392ee5a..0d6df34f 100644
    for (const [t, v] of candidates) {
      if (hasItemIconFile(group, num, t, v)) urls.push(packUrl(group, num, t, v));
 diff --git a/src/common/itemMaterial.ts b/src/common/itemMaterial.ts
-index 32215fd9..8c523e0b 100644
+index 32215fd9..a9bee3dc 100644
 --- a/src/common/itemMaterial.ts
 +++ b/src/common/itemMaterial.ts
 @@ -9,4 +9,5 @@ import {
    type Scene,
  } from '../libs/babylon/exports';
-+import { darkSoulMask } from './darkSoulGear';
++import { darkSoulDetail, darkSoulMask, darkSoulSurface } from './darkSoulGear';
  import type { BodyShine } from './modelObject';
  import { pbrMapsFor, pbrPlaceholders } from './pbrMaps';
 @@ -552,9 +553,10 @@ function addLitDefines(material: ItemMaterial, scene: Scene): void {
@@ -662,7 +662,7 @@ index 32215fd9..8c523e0b 100644
 +const FX_LAVA = 0x8000; // worn Dark Soul, including +0
 
  /** Tint of the body shine passes, per mesh (`ModelObject.BodyShine`). */
-@@ -677,6 +680,30 @@ const PBR_VARS: ShaderVars = {
+@@ -677,6 +680,27 @@ const PBR_VARS: ShaderVars = {
  };
 
 +// Static UVs keep the fissures pinned to the armour. Animate heat inside
@@ -671,19 +671,16 @@ index 32215fd9..8c523e0b 100644
 +  #ifdef ${pbr ? 'ALBEDO' : 'DIFFUSE'}
 +    if ((fx & ${FX_LAVA}) != 0) {
 +      vec2 lavaUV = ${pbr ? 'vAlbedoUV' : 'vDiffuseUV'};
-+      vec3 lavaMask = texture2D(shiny2Sampler, lavaUV).rgb;
-+      float phase = dot(lavaUV, vec2(18.0, 34.0)) + time * 1.65;
-+      float flow = 0.87 + 0.19 * sin(phase + 1.3 * sin(lavaUV.x * 45.0 - time));
-+      float core = lavaMask.b * flow;
-+      vec3 hot = vec3(
-+        0.65 * lavaMask.r + 1.1 * lavaMask.g,
-+        0.24 * lavaMask.g + 0.84 * core,
-+        0.44 * core * core
-+      );
++      vec3 ember = texture2D(shiny2Sampler, lavaUV).rgb;
++      float heat = 1.04 + 0.12 * sin(time * 1.65 + dot(lavaUV, vec2(18.0, 34.0)));
 +      #ifdef IMAGEPROCESSINGPOSTPROCESS
-+        hot *= vec3(2.1, 1.1, 0.46);
++        // The post chain receives scene-linear energy. Preserve dim red
++        // fissures while reserving the bloom threshold for the hot chips.
++        vec3 hot = ember * ember * 1.65 + ember * 0.12;
++      #else
++        vec3 hot = ember;
 +      #endif
-+      ${color}.rgb = ${color}.rgb * (1.0 - 0.87 * lavaMask.g) + hot * flow;
++      ${color}.rgb = ${color}.rgb * (1.0 - 0.78 * ember.r) + hot * heat;
 +    }
 +  #endif
 +`;
@@ -694,7 +691,7 @@ index 32215fd9..8c523e0b 100644
 +    highp int fx = int(${ITEM_FX_UNIFORM});
      int fxLevel = fx & ${FX_LEVEL_MASK};
      bool fxExc = (fx & ${FX_EXCELLENT}) != 0;
-@@ -811,14 +838,14 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
+@@ -811,14 +835,14 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
      }
 
 +  ${lavaPass(color, color === PBR_VARS.color)}
@@ -712,7 +709,7 @@ index 32215fd9..8c523e0b 100644
 +}>();
 
  /**
-@@ -833,5 +860,6 @@ let chromeScene: Scene | null = null;
+@@ -833,5 +857,6 @@ let chromeScene: Scene | null = null;
   */
  function getChromeTextures(scene: Scene) {
 -  if (chromeTextures && chromeScene === scene) return chromeTextures;
@@ -720,14 +717,14 @@ index 32215fd9..8c523e0b 100644
 +  if (cached) return cached;
 
    const load = (file: string, clamp: boolean, nearest: boolean) => {
-@@ -850,5 +878,5 @@ function getChromeTextures(scene: Scene) {
+@@ -850,5 +875,5 @@ function getChromeTextures(scene: Scene) {
 
      void loadMuSprite(`Effect/${file}`).then(
 -      sprite => texture.updateURL(sprite.url),
 +      sprite => { if (!scene.isDisposed) texture.updateURL(sprite.url); },
        error => console.error(`Could not load item chrome map ${file}:`, error)
      );
-@@ -857,6 +885,5 @@ function getChromeTextures(scene: Scene) {
+@@ -857,6 +882,5 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  chromeScene = scene;
@@ -735,7 +732,7 @@ index 32215fd9..8c523e0b 100644
 +  const textures = {
      chrome: load('Chrome01.OZJ', false, false),
      shiny: load('Shiny01.OZJ', true, false),
-@@ -865,5 +892,6 @@ function getChromeTextures(scene: Scene) {
+@@ -865,5 +889,6 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  return chromeTextures;
@@ -743,7 +740,7 @@ index 32215fd9..8c523e0b 100644
 +  return textures;
  }
 
-@@ -871,7 +899,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
+@@ -871,7 +896,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
 
  /** The item-effect uniforms both variants share. */
 -function addItemUniforms(material: ItemMaterial, scene: Scene) {
@@ -752,7 +749,7 @@ index 32215fd9..8c523e0b 100644
 +function addItemUniforms(material: ItemMaterial) {
    material.AddUniform(ITEM_FX_UNIFORM, 'float', 0);
    material.AddUniform(SNOW_CAP_UNIFORM, 'float', 0);
-@@ -891,12 +917,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
+@@ -891,12 +914,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
    material.AddUniform('itemGlow', 'vec3', null);
    material.AddUniform(BODY_SHINE_UNIFORM, 'vec3', null);
 -  material.AddUniform(COVERAGE_UNIFORM, 'float', 1);
@@ -772,7 +769,7 @@ index 32215fd9..8c523e0b 100644
 +  }
  }
 
-@@ -909,10 +936,10 @@ function bindItemEffect(
+@@ -909,10 +933,10 @@ function bindItemEffect(
    effect: Effect,
    mesh: AbstractMesh,
 -  time: number
@@ -785,7 +782,7 @@ index 32215fd9..8c523e0b 100644
 -  effect.setFloat('time', time + (mesh.metadata?.timeOffset ?? 0));
    effect.setFloat(COVERAGE_UNIFORM, mesh.metadata?.coverage ?? 1);
    bindItemFrame(effect, frame);
-@@ -974,5 +1001,9 @@ function bindItemEffect(
+@@ -974,5 +998,9 @@ function bindItemEffect(
    }
 
 +  if (lava && !auraOn) fx |= FX_LAVA;
@@ -795,7 +792,7 @@ index 32215fd9..8c523e0b 100644
 +  }
 
    // Snow caps: only map props flagged for it, never a glow card. The mesh's
-@@ -1073,8 +1104,12 @@ export function packBodyLightFor(
+@@ -1073,8 +1101,12 @@ export function packBodyLightFor(
  const packedLight = [1, 1, 1];
 
 -function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
@@ -810,14 +807,14 @@ index 32215fd9..8c523e0b 100644
 +  } else if (bodyLight && UNIFIED_LIGHT_MODEL) {
      // `cardGain`: emissive effect art's exposure (effects/core `lightCardGain`),
      // which the cap above would otherwise fold back to 1.
-@@ -1085,5 +1120,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1085,5 +1117,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
 
      effect.setFloat4(
 -      uniform,
 +      BODY_LIGHT_UNIFORM,
        packedLight[0] * blend,
        packedLight[1] * blend,
-@@ -1091,24 +1126,54 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1091,24 +1123,54 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
        mesh.visibility
      );
 -  }
@@ -886,7 +883,7 @@ index 32215fd9..8c523e0b 100644
 +    bindBodyLight(effect, mesh);
    });
  }
-@@ -1219,7 +1284,7 @@ export function createItemMaterial(
+@@ -1219,7 +1281,7 @@ export function createItemMaterial(
    simpleMaterial.specularColor.setAll(0);
 
 -  simpleMaterial.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -896,7 +893,7 @@ index 32215fd9..8c523e0b 100644
 +  addItemUniforms(simpleMaterial);
    // Outside the Material UBO, so the per-mesh write below actually lands -
    // see bindBodyLight.
-@@ -1266,21 +1331,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
+@@ -1266,21 +1328,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
  `);
 
 -  trackTime(scene, now => {
@@ -917,14 +914,14 @@ index 32215fd9..8c523e0b 100644
 -      bindBodyLight(effect, mesh, BODY_LIGHT_UNIFORM);
 -    });
 +  bindItems(simpleMaterial, scene, (effect, mesh) => {
-+    effect.setTexture('diffuseSampler', mesh.metadata!.diffuseTexture);
++    effect.setTexture('diffuseSampler', darkSoulSurface(mesh)?.albedo ?? mesh.metadata!.diffuseTexture);
 +    if (withScroll) {
 +      const scroll = mesh.metadata!.uvScroll as UvScroll | undefined;
 +      effect.setFloat2(UV_SCROLL_UNIFORM, scroll?.u ?? 0, scroll?.v ?? 0);
 +    }
    });
 
-@@ -1335,9 +1389,10 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1335,9 +1386,10 @@ export function createItemPbrMaterial(scene: Scene) {
    const flat = pbrPlaceholders(scene);
 
 -  material.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -936,7 +933,7 @@ index 32215fd9..8c523e0b 100644
 +  material.onDisposeObservable.addOnce(() => pbrMaterials.delete(material));
    material.useMetallnessFromMetallicTextureBlue = true;
    material.useRoughnessFromMetallicTextureGreen = true;
-@@ -1375,8 +1430,8 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1375,8 +1427,8 @@ export function createItemPbrMaterial(scene: Scene) {
    applyPbrDetail(material);
 
 -  addItemUniforms(material, scene);
@@ -947,17 +944,14 @@ index 32215fd9..8c523e0b 100644
 +  material.AddUniform('muEmissiveSampler', 'sampler2D', null);
    addLitDefines(material, scene);
 
-@@ -1428,28 +1483,17 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
+@@ -1428,28 +1480,19 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
    material.Fragment_Before_FragColor(legacyPasses(PBR_VARS));
 
 -  trackTime(scene, now => {
 -    material.onBindObservable.add(mesh => {
 -      const effect = material.getEffect();
 -      if (!effect) return;
-+  bindItems(material, scene, (effect, mesh, frame) => {
-+    const diffuse = mesh.metadata!.diffuseTexture as Texture;
-+    const maps = pbrMapsFor(diffuse, scene);
-
+-
 -      const frame = bindItemEffect(effect, mesh, now());
 -
 -      const diffuse = mesh.metadata!.diffuseTexture as Texture;
@@ -977,6 +971,12 @@ index 32215fd9..8c523e0b 100644
 -      bindBodyLight(effect, mesh, BODY_LIGHT_UNIFORM);
 -    });
 -  });
++  bindItems(material, scene, (effect, mesh, frame) => {
++    const surface = darkSoulSurface(mesh);
++    const diffuse = surface?.albedo ?? mesh.metadata!.diffuseTexture as Texture;
++    // The A4 emission is already applied by lavaPass on both material paths.
++    const maps = surface ? darkSoulDetail(surface, frame.detail) : pbrMapsFor(diffuse, scene);
++
 +    effect.setFloat(DETAIL_UNIFORM, frame.detail);
 +    effect.setTexture('albedoSampler', diffuse);
 +    effect.setTexture('bumpSampler', maps?.normal ?? flat.normal);
