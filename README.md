@@ -24,6 +24,12 @@ bun run dev
 
 **编辑资源前**　请先阅读[模型和贴图的独立编辑](docs/asset-editing.md)，建立基线并核对依赖。
 
+### 离线试穿黑炎套装
+
+在 Season 6 开发服务器上打开[黑炎 +0](http://localhost:5173/offline?darkSoul=0)、[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0) 或[黑炎 +13](http://localhost:5173/offline?darkSoul=13)。`darkSoul` 接受 0 到 15 的整数，默认用魔导师试穿五件套。按 **O → 画面 → 物品特效**，选择「两者」或「增强」即可看到熔岩。选择「经典」或关闭特效可隐藏熔岩。
+
+发光只加在角色穿戴的模型副本上，原始 GLB、共用贴图和物品图标保持原样。调整裂纹时，编辑 [darkSoulLava.ts](client/src/common/darkSoulLava.ts) 中对应贴图的路径，每三个数依次表示横坐标、纵坐标和半径。重新运行 `python3 prepare.py` 后刷新页面。
+
 ## 当前进度与使用指南
 
 [R141 至 R155](docs/r141-r155.md) 基于已合入 main 的 R140（`4dd8587`）。重点清理天气、战斗特效与光照资源，限制跨地图缓存，减少打包和重复安装时的文件读取。记录中列出了缓存取舍、对照数据和真机验收步骤。

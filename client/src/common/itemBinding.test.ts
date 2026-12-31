@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine';
 import { Mesh, RawTexture, Scene, type Effect } from '../libs/babylon/exports';
 import { bindCloudTexture, disposeClouds } from '../lighting/clouds';
+import * as effects from './itemEffectMode';
 import { createItemMaterial, createItemPbrMaterial, livePbrMaterials } from './itemMaterial';
 
 vi.mock('../libs/mu/sprites', () => ({ loadMuSprite: () => new Promise(() => {}) }));
@@ -74,6 +75,37 @@ it.each([false, true])('binds coverage and emissive once, including before ready
   bind(0, maps.emissive);
   mesh.metadata = { diffuseTexture: {} };
   bind(1, flat);
+});
+
+it.each([false, true])('restores Shiny02 after lava (PBR %s)', pbr => {
+  vi.spyOn(engine, 'isWebGPU', 'get').mockReturnValue(true);
+  const improved = vi.spyOn(effects, 'improvedItemEffectsOn').mockReturnValue(true);
+  const material = pbr ? createItemPbrMaterial(scene) : createItemMaterial(scene);
+  const mesh = new Mesh('worn', scene);
+  const setFloat = vi.fn(), setTexture = vi.fn();
+  const fx = { setFloat, setTexture, setFloat2() {}, setFloat3() {}, setFloat4() {} } as unknown as Effect;
+  vi.spyOn(material, 'getEffect').mockReturnValue(fx);
+  const bind = (meta: object) => {
+    mesh.metadata = { diffuseTexture: flat, ...meta };
+    setFloat.mockClear();
+    setTexture.mockClear();
+    material.onBindObservable.notifyObservers(mesh);
+    const samplers = setTexture.mock.calls.filter(([k]) => k === 'shiny2Sampler');
+    expect(samplers).toHaveLength(1);
+    const flags = setFloat.mock.calls.find(([k]) => k === 'itemFx')![1];
+    return { sampler: samplers[0][1], lava: !!(flags & 0x8000) };
+  };
+  const original = bind({});
+  expect(original.lava).toBe(false);
+  expect(original.sampler.name).toBe('legacy_Shiny02.OZJ');
+  const worn = { darkSoulLava: flat };
+  expect(bind(worn)).toEqual({ sampler: flat, lava: true });
+  expect(setFloat).toHaveBeenCalledWith('time', expect.any(Number));
+  expect(bind({})).toEqual(original);
+  expect(bind({ ...worn, bodyShine: { star: true } })).toEqual(original);
+  expect(bind({ ...worn, bodyShine: { aura: { x: 1, y: 0, z: 0 } } }).lava).toBe(false);
+  improved.mockReturnValue(false);
+  expect(bind(worn)).toEqual(original);
 });
 
 it('releases callbacks and the PBR registry both before and after readiness', async () => {

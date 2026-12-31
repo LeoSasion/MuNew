@@ -635,10 +635,16 @@ index 4392ee5a..0d6df34f 100644
    for (const [t, v] of candidates) {
      if (hasItemIconFile(group, num, t, v)) urls.push(packUrl(group, num, t, v));
 diff --git a/src/common/itemMaterial.ts b/src/common/itemMaterial.ts
-index 32215fd9..165178df 100644
+index 32215fd9..8c523e0b 100644
 --- a/src/common/itemMaterial.ts
 +++ b/src/common/itemMaterial.ts
-@@ -552,9 +552,10 @@ function addLitDefines(material: ItemMaterial, scene: Scene): void {
+@@ -9,4 +9,5 @@ import {
+   type Scene,
+ } from '../libs/babylon/exports';
++import { darkSoulMask } from './darkSoulGear';
+ import type { BodyShine } from './modelObject';
+ import { pbrMapsFor, pbrPlaceholders } from './pbrMaps';
+@@ -552,9 +553,10 @@ function addLitDefines(material: ItemMaterial, scene: Scene): void {
    };
 
 -  scene.onBeforeRenderObservable.add(() => {
@@ -650,7 +656,49 @@ index 32215fd9..165178df 100644
 +  material.onDisposeObservable.addOnce(() => scene.onBeforeRenderObservable.remove(watch));
  }
 
-@@ -814,11 +815,10 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
+@@ -572,4 +574,5 @@ const FX_AURA = 0x1000; // Ultra's outlaw: black body, itemGlow on the edge and
+ const FX_AURA_WING = 0x2000; // ...a wing: the membrane's own pattern is the vein
+ const FX_AURA_BONE = 0x4000; // ...a wing's bone frame: lit red from its art
++const FX_LAVA = 0x8000; // worn Dark Soul, including +0
+
+ /** Tint of the body shine passes, per mesh (`ModelObject.BodyShine`). */
+@@ -677,6 +680,30 @@ const PBR_VARS: ShaderVars = {
+ };
+
++// Static UVs keep the fissures pinned to the armour. Animate heat inside
++// them, after the level passes so even polished metal has a warm core.
++const lavaPass = (color: string, pbr: boolean) => `
++  #ifdef ${pbr ? 'ALBEDO' : 'DIFFUSE'}
++    if ((fx & ${FX_LAVA}) != 0) {
++      vec2 lavaUV = ${pbr ? 'vAlbedoUV' : 'vDiffuseUV'};
++      vec3 lavaMask = texture2D(shiny2Sampler, lavaUV).rgb;
++      float phase = dot(lavaUV, vec2(18.0, 34.0)) + time * 1.65;
++      float flow = 0.87 + 0.19 * sin(phase + 1.3 * sin(lavaUV.x * 45.0 - time));
++      float core = lavaMask.b * flow;
++      vec3 hot = vec3(
++        0.65 * lavaMask.r + 1.1 * lavaMask.g,
++        0.24 * lavaMask.g + 0.84 * core,
++        0.44 * core * core
++      );
++      #ifdef IMAGEPROCESSINGPOSTPROCESS
++        hot *= vec3(2.1, 1.1, 0.46);
++      #endif
++      ${color}.rgb = ${color}.rgb * (1.0 - 0.87 * lavaMask.g) + hot * flow;
++    }
++  #endif
++`;
++
+ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
+-    int fx = int(${ITEM_FX_UNIFORM});
++    // The lava bit is beyond the positive range of a mediump signed int.
++    highp int fx = int(${ITEM_FX_UNIFORM});
+     int fxLevel = fx & ${FX_LEVEL_MASK};
+     bool fxExc = (fx & ${FX_EXCELLENT}) != 0;
+@@ -811,14 +838,14 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
+     }
+
++  ${lavaPass(color, color === PBR_VARS.color)}
+     ${color}.a = min(${color}.a * ${COVERAGE_UNIFORM}, 1.0);
  `;
 
 -let chromeTextures: {
@@ -664,7 +712,7 @@ index 32215fd9..165178df 100644
 +}>();
 
  /**
-@@ -833,5 +833,6 @@ let chromeScene: Scene | null = null;
+@@ -833,5 +860,6 @@ let chromeScene: Scene | null = null;
   */
  function getChromeTextures(scene: Scene) {
 -  if (chromeTextures && chromeScene === scene) return chromeTextures;
@@ -672,14 +720,14 @@ index 32215fd9..165178df 100644
 +  if (cached) return cached;
 
    const load = (file: string, clamp: boolean, nearest: boolean) => {
-@@ -850,5 +851,5 @@ function getChromeTextures(scene: Scene) {
+@@ -850,5 +878,5 @@ function getChromeTextures(scene: Scene) {
 
      void loadMuSprite(`Effect/${file}`).then(
 -      sprite => texture.updateURL(sprite.url),
 +      sprite => { if (!scene.isDisposed) texture.updateURL(sprite.url); },
        error => console.error(`Could not load item chrome map ${file}:`, error)
      );
-@@ -857,6 +858,5 @@ function getChromeTextures(scene: Scene) {
+@@ -857,6 +885,5 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  chromeScene = scene;
@@ -687,7 +735,7 @@ index 32215fd9..165178df 100644
 +  const textures = {
      chrome: load('Chrome01.OZJ', false, false),
      shiny: load('Shiny01.OZJ', true, false),
-@@ -865,5 +865,6 @@ function getChromeTextures(scene: Scene) {
+@@ -865,5 +892,6 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  return chromeTextures;
@@ -695,7 +743,7 @@ index 32215fd9..165178df 100644
 +  return textures;
  }
 
-@@ -871,7 +872,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
+@@ -871,7 +899,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
 
  /** The item-effect uniforms both variants share. */
 -function addItemUniforms(material: ItemMaterial, scene: Scene) {
@@ -704,7 +752,7 @@ index 32215fd9..165178df 100644
 +function addItemUniforms(material: ItemMaterial) {
    material.AddUniform(ITEM_FX_UNIFORM, 'float', 0);
    material.AddUniform(SNOW_CAP_UNIFORM, 'float', 0);
-@@ -891,12 +890,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
+@@ -891,12 +917,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
    material.AddUniform('itemGlow', 'vec3', null);
    material.AddUniform(BODY_SHINE_UNIFORM, 'vec3', null);
 -  material.AddUniform(COVERAGE_UNIFORM, 'float', 1);
@@ -724,22 +772,30 @@ index 32215fd9..165178df 100644
 +  }
  }
 
-@@ -914,5 +914,4 @@ function bindItemEffect(
+@@ -909,10 +936,10 @@ function bindItemEffect(
+   effect: Effect,
+   mesh: AbstractMesh,
+-  time: number
++  time: number,
++  lava: boolean
+ ): ItemFrame {
+   const scene = mesh.getScene();
    const frame = itemFrame(scene);
 
 -  effect.setFloat('time', time + (mesh.metadata?.timeOffset ?? 0));
    effect.setFloat(COVERAGE_UNIFORM, mesh.metadata?.coverage ?? 1);
    bindItemFrame(effect, frame);
-@@ -975,4 +974,8 @@ function bindItemEffect(
+@@ -974,5 +1001,9 @@ function bindItemEffect(
+   }
 
++  if (lava && !auraOn) fx |= FX_LAVA;
    effect.setFloat(ITEM_FX_UNIFORM, fx);
-+  // Only these two branches in legacyPasses read the clock.
-+  if (fx & (FX_LEGACY | FX_BODY_SHINE)) {
++  if (fx & (FX_LEGACY | FX_BODY_SHINE | FX_LAVA)) {
 +    effect.setFloat('time', time + (mesh.metadata?.timeOffset ?? 0));
 +  }
 
    // Snow caps: only map props flagged for it, never a glow card. The mesh's
-@@ -1073,8 +1076,12 @@ export function packBodyLightFor(
+@@ -1073,8 +1104,12 @@ export function packBodyLightFor(
  const packedLight = [1, 1, 1];
 
 -function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
@@ -754,14 +810,14 @@ index 32215fd9..165178df 100644
 +  } else if (bodyLight && UNIFIED_LIGHT_MODEL) {
      // `cardGain`: emissive effect art's exposure (effects/core `lightCardGain`),
      // which the cap above would otherwise fold back to 1.
-@@ -1085,5 +1092,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1085,5 +1120,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
 
      effect.setFloat4(
 -      uniform,
 +      BODY_LIGHT_UNIFORM,
        packedLight[0] * blend,
        packedLight[1] * blend,
-@@ -1091,24 +1098,49 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1091,24 +1126,54 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
        mesh.visibility
      );
 -  }
@@ -811,7 +867,12 @@ index 32215fd9..165178df 100644
 +    // WebGPU needs complete bind groups even while the images are loading.
 +    if (gpu || t.chrome.isReady()) effect.setTexture('chromeSampler', t.chrome);
 +    if (gpu || t.shiny.isReady()) effect.setTexture('shinySampler', t.shiny);
-+    if (gpu || t.shiny2.isReady()) effect.setTexture('shiny2Sampler', t.shiny2);
++    // Only FX_BODY_SHINE_STAR samples Shiny02. Reuse that slot on worn
++    // armour so neither renderer needs another sampler on every material.
++    const lava = ready ? darkSoulMask(mesh) : null;
++    const shiny2 = lava ?? t.shiny2;
++    if (gpu || shiny2.isReady()) effect.setTexture('shiny2Sampler', shiny2);
++    else if (mesh.metadata?.bodyShine?.star) effect.setTexture('shiny2Sampler', null);
 +    if (gpu || t.chrome2.isReady()) effect.setTexture('chrome2Sampler', t.chrome2);
 +    if (!ready) {
 +      effect.setFloat(COVERAGE_UNIFORM, 1);
@@ -820,12 +881,12 @@ index 32215fd9..165178df 100644
 +    }
 
 -    onReady(() => time);
-+    const frame = bindItemEffect(effect, mesh, time);
++    const frame = bindItemEffect(effect, mesh, time, !!lava);
 +    bindMaps(effect, mesh, frame);
 +    bindBodyLight(effect, mesh);
    });
  }
-@@ -1219,7 +1251,7 @@ export function createItemMaterial(
+@@ -1219,7 +1284,7 @@ export function createItemMaterial(
    simpleMaterial.specularColor.setAll(0);
 
 -  simpleMaterial.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -835,7 +896,7 @@ index 32215fd9..165178df 100644
 +  addItemUniforms(simpleMaterial);
    // Outside the Material UBO, so the per-mesh write below actually lands -
    // see bindBodyLight.
-@@ -1266,21 +1298,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
+@@ -1266,21 +1331,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
  `);
 
 -  trackTime(scene, now => {
@@ -863,7 +924,7 @@ index 32215fd9..165178df 100644
 +    }
    });
 
-@@ -1335,9 +1356,10 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1335,9 +1389,10 @@ export function createItemPbrMaterial(scene: Scene) {
    const flat = pbrPlaceholders(scene);
 
 -  material.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -875,7 +936,7 @@ index 32215fd9..165178df 100644
 +  material.onDisposeObservable.addOnce(() => pbrMaterials.delete(material));
    material.useMetallnessFromMetallicTextureBlue = true;
    material.useRoughnessFromMetallicTextureGreen = true;
-@@ -1375,8 +1397,8 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1375,8 +1430,8 @@ export function createItemPbrMaterial(scene: Scene) {
    applyPbrDetail(material);
 
 -  addItemUniforms(material, scene);
@@ -886,7 +947,7 @@ index 32215fd9..165178df 100644
 +  material.AddUniform('muEmissiveSampler', 'sampler2D', null);
    addLitDefines(material, scene);
 
-@@ -1428,28 +1450,17 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
+@@ -1428,28 +1483,17 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
    material.Fragment_Before_FragColor(legacyPasses(PBR_VARS));
 
 -  trackTime(scene, now => {
@@ -1791,10 +1852,10 @@ index 75a9e512..a4f7b918 100644
  }
 
 diff --git a/src/common/playerObject.ts b/src/common/playerObject.ts
-index e66b1b94..b78734b2 100644
+index e66b1b94..3463610b 100644
 --- a/src/common/playerObject.ts
 +++ b/src/common/playerObject.ts
-@@ -5,9 +5,11 @@ import {
+@@ -5,9 +5,12 @@ import {
    type TransformNode,
  } from '../libs/babylon/exports';
 -import { ModelObject } from './modelObject';
@@ -1803,12 +1864,13 @@ index e66b1b94..b78734b2 100644
  import { Entity, World, type Item } from '../ecs/world';
  import { PlayerAction } from './objects/enum';
 -import { loadGLTF } from './modelLoader';
++import { wearDarkSoulLava } from './darkSoulGear';
 +import { rememberModel } from './downloadProfiles';
 +import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
 +import { loadGLTF, type LoadedModel } from './modelLoader';
  import { Store } from '../store';
  import {
-@@ -33,4 +35,23 @@ import { playerPlaySpeed } from './playSpeed';
+@@ -33,4 +36,23 @@ import { playerPlaySpeed } from './playSpeed';
  import type { ShatterDeath } from './deathVisuals';
 
 +// Appearance packets reapply all slots even when only one item changed.
@@ -1832,7 +1894,7 @@ index e66b1b94..b78734b2 100644
 +
  export class PlayerObject extends ModelObject {
    /**
-@@ -291,6 +312,10 @@ export class PlayerObject extends ModelObject {
+@@ -291,6 +313,10 @@ export class PlayerObject extends ModelObject {
      const seq = ++this.Pet.loadSeq;
      const gltf = await loadGLTF(spec.model, Store.world!);
 -    if (seq !== this.Pet.loadSeq) return;
@@ -1844,7 +1906,7 @@ index e66b1b94..b78734b2 100644
 +    if (this.Pet.gltf !== gltf) return;
 
      for (const mesh of this.Pet.getMeshes(true)) {
-@@ -454,8 +479,23 @@ export class PlayerObject extends ModelObject {
+@@ -454,8 +480,26 @@ export class PlayerObject extends ModelObject {
      this.PartsPending++;
      try {
 -      const gltf = await loadGLTF(dir + modelPath, Store.world!);
@@ -1866,7 +1928,10 @@ index e66b1b94..b78734b2 100644
 +        part.load(gltf);
 +        if (part.gltf !== gltf) return; // disposed while the GLB was in flight
 +        const rig = armourRig(this, part);
-+        if (rig) wornParts.set(gltf, { slot: part, path, rig });
++        if (rig) {
++          wornParts.set(gltf, { slot: part, path, rig });
++          if (wearDarkSoulLava(gltf.mesh, path)) requestGlowProbe();
++        }
 +      }
 +
 +      if (Store.world?.playerEntity?.modelObject === this) rememberModel(resolveUrlToDataFolder(path), true);
@@ -4098,3 +4163,39 @@ index b30009f7..42f2142f 100644
 +    expect(pf.generateString()).toBe('1'.repeat(30));
 +  }
 +});
+diff --git a/src/store.ts b/src/store.ts
+index ac65cd9a..40e9e44a 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -64,4 +64,5 @@ import { NetStats } from './common/netStats';
+ import { ServerAccounts } from './common/serverAccounts';
+ import { createSocket } from './libs/sockets/createSocket';
++import { devQuery } from './common/devSeams';
+ import { ensureActiveVersion, gameVersion } from './version';
+ import {
+@@ -1183,5 +1184,9 @@ export const Store = new (class _Store {
+
+     const map = offlineMapFromUrl();
+-    const cls = offlineClassFromUrl() ?? CharacterClassNumber.DarkKnight;
++    // Dev-only fitting room. A missing or invalid level leaves the demo alone.
++    const level = gameVersion.id === 'season6' ? devQuery('darkSoul') : null;
++    const darkSoul = level !== null && /^(?:[0-9]|1[0-5])$/.test(level);
++    const cls = offlineClassFromUrl() ??
++      (darkSoul ? CharacterClassNumber.SoulMaster : CharacterClassNumber.DarkKnight);
+
+     // Keep the query: a dev-server reload must land on the same map.
+@@ -1198,5 +1203,13 @@ export const Store = new (class _Store {
+       bare = false;
+     }
+-    if (!bare) this.setTestItems();
++    if (darkSoul) {
++      const items = this.playerData.items;
++      const piece = (group: number) => ({ group, num: 22, lvl: Number(level) });
++      items[InventoryConstants.HelmSlot] = piece(ItemGroups.Helm);
++      items[InventoryConstants.ArmorSlot] = piece(ItemGroups.Armor);
++      items[InventoryConstants.PantsSlot] = piece(ItemGroups.Pants);
++      items[InventoryConstants.GlovesSlot] = piece(ItemGroups.Gloves);
++      items[InventoryConstants.BootsSlot] = piece(ItemGroups.Boots);
++    } else if (!bare) this.setTestItems();
+     applyOfflineHandOverrides(this.playerData.items);
+
