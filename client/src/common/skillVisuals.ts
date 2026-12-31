@@ -408,9 +408,16 @@ function fanArrows(at: Vector3, c: SkillContext, n: number, m: string, colour: R
   const dz = at.z - from.z;
   const dist = Math.hypot(dx, dz) || 1;
   const base = Math.atan2(dx, dz);
-  const own = SKILL_VISUALS[c.skill];
+  const own = SKILL_VISUALS[c.base];
   const impact = (own && forTier(own).impact) ?? steelHit;
-  const model = { model: m, colour, scale };
+  // Resolve the launcher once for the whole volley. Phoenix Shot also
+  // uses this fan but always carries its own model, even on a bow user.
+  const shot = c.base === 24 || c.base === 235 || c.base === 52 ? launcherArrow(c.caster) : undefined;
+  const model = {
+    model: shot?.model ?? m,
+    colour: shot && c.base !== 52 ? shot.colour : colour,
+    scale,
+  };
   const onArrive = (hit: Vector3) => impact(hit, c);
   for (let i = 0; i < n; i++) {
     const a = base + (typeof spread === 'number' ? (i - (n - 1) / 2) * spread : spread[i] ?? 0);
@@ -523,6 +530,12 @@ function runTravel(row: SkillVisual, ctx: SkillContext, target: Entity): void {
     const dir = to.subtractInPlace(from).normalize();
     from.addInPlace(dir.scaleInPlace(0.4));
   }
+  // Keep the skill's elemental tint, motes, timing and arrival callback.
+  // Never mutate the shared travel recipe when two archers cast together.
+  if (travel.model && (ctx.base === 46 || ctx.base === 51 || ctx.base === 427 || ctx.base === 434)) {
+    const shot = launcherArrow(ctx.caster);
+    if (shot) travel.model = { ...travel.model, model: shot.model };
+  }
   shoot(ctx.scene, from, ctx.base, {
     ...travel,
     to: followEntity(target, IMPACT_HEIGHT),
@@ -629,6 +642,14 @@ const PLAIN_ARROW = { model: MODEL.arrow, colour: RGBS.steel };
 
 /** The Aquagold Crossbow's bolt bursts where it lands (`CreateBomb`). */
 const ARROW_BURST = bomb(RGBS.fire);
+
+const originalArrows = new URLSearchParams(globalThis.location?.search).get('originalArrows') === '1';
+
+function launcherArrow(shooter: Entity) {
+  if (originalArrows) return;
+  const launcher = combat.equippedLauncher(weaponsOf(shooter));
+  return launcher && LAUNCHER_ARROWS[launcher.num];
+}
 
 /**
  * The arrow a plain bow / crossbow attack throws. The original fires it from
