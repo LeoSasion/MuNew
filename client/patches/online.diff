@@ -280,6 +280,76 @@ index d25ac398..049bca7d 100644
 +    if (this.step === 'logging-in') this.forget();
      return false;
    }
+diff --git a/src/logic.ts b/src/logic.ts
+index e766eab8..3e4f05ca 100644
+--- a/src/logic.ts
++++ b/src/logic.ts
+@@ -254,4 +254,5 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
+ import { chatEmojiBubbleOf, type ChatEmojiBubble } from './common/chatEmojis';
+ import { EMOJI_CATALOG } from './emojis';
++import { replaceInventory } from './common/inventorySnapshot';
+ import { fromChatWire } from './common/chatWire';
+ import {
+@@ -269,15 +270,15 @@ import { classWorldScale } from './common/characterScale';
+ import { skillDefinition } from './common/skillsDatabase';
+ import { traceHeroInstantMove } from './common/heroMoveTrace';
+-import { advancesSwordCount, chooseSkillAction, isTeleportSkill, TELEPORT } from './common/skillCasting';
+-import { skillClip } from './combat/skillClips';
+-import { teleportGate } from './common/teleportRules';
+-import {
+-  beginTeleport,
+-  cancelTeleport,
+-  deferLeave,
+-  endTeleport,
+-  justArrived,
+-  noteScopeEntry,
+-} from './ecs/systems/teleportSystem';
++import { advancesSwordCount, chooseSkillAction, isTeleportSkill, TELEPORT } from './common/skillCasting';
++import { skillClip } from './combat/skillClips';
++import { teleportGate } from './common/teleportRules';
++import {
++  beginTeleport,
++  cancelTeleport,
++  deferLeave,
++  endTeleport,
++  justArrived,
++  noteScopeEntry,
++} from './ecs/systems/teleportSystem';
+ import { getBaseClass, BaseClass } from './common/characterStats';
+ import { SKILL_TO_EFFECT } from './common/magicEffects';
+@@ -798,5 +799,10 @@ function placeHero(world: World, hero: Entity, pos: { x: number; y: number }): v
+ 
+ EventBus.on('CharacterInventory', packet => {
+-  const p = new CharacterInventoryPacket(packet);
++  if (packet.byteLength < 6) return;
++  // The generated item reader slices its backing buffer at packet-relative offsets.
++  const p = new CharacterInventoryPacket(packet.byteOffset
++    ? new DataView(packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength))
++    : packet);
++  if (packet.byteLength < 6 + p.ItemCount * 13) return;
+   const entries = p.getItems(p.ItemCount).map(item => ({
+     slot: item.ItemSlot,
+@@ -804,16 +810,8 @@ EventBus.on('CharacterInventory', packet => {
+   }));
+ 
+-  runInAction(() => {
+-    const items = Store.playerData.items;
+-    for (const { slot, item } of entries) {
+-      // The personal store lives behind `FirstStoreItemSlotIndex` in the
+-      // same storage (OpenMU) - those squares belong to the stall grid.
+-      if (slot >= InventoryConstants.FirstStoreItemSlotIndex) {
+-        Economy.myShopItems[localIndexOf(StorageKind.PersonalShop, slot)] = item;
+-        continue;
+-      }
+-      items[slot] = item;
+-    }
+-  });
++  const accepted = runInAction(() => replaceInventory(
++    entries, Store.playerData.items, Economy.myShopItems, InventoryConstants.FirstStoreItemSlotIndex
++  ));
++  if (!accepted) return;
+ 
+   Store.syncPlayerAppearance();
 diff --git a/src/store.ts b/src/store.ts
 index ac65cd9a..43c97276 100644
 --- a/src/store.ts
