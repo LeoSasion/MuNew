@@ -1,13 +1,15 @@
 import { modelPath, modelScope } from './modelPath.ts';
 import { dropGearImage, gearImage } from './texturePool.ts';
 import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
-import { assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256 } from './sharedCache.ts';
+import { assetResponse, catalogCache, decodeSized, fetchShared, hasCacheWorker, matchLocal, matchesSha256, recentEntries } from './sharedCache.ts';
 import { type Recipe, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
-const previous = new Map<string, Promise<Catalog | undefined>>();
+// Six common directories (NPC, Monster and four pickup/effect folders)
+// leave room for six recent maps in both the current and previous indexes.
+const previous = catalogCache<Catalog>(12);
 
 const scope = (() => {
   if (typeof location === 'undefined' || typeof DecompressionStream === 'undefined' ||
@@ -16,39 +18,26 @@ const scope = (() => {
 })();
 export const sharedModelsEnabled = !!scope;
 
-const catalogs = new Map<string, Promise<Catalog | null> | number>();
+const catalogs = catalogCache<Catalog>(12);
 // An isolated prop (for example a preview outside a world) should not pay
 // for the whole map index. A second distinct request starts sharing normally.
-const firstProps = new Map<string, string>();
+const firstProps = recentEntries<string>(16);
 const bodies = chunkCache(6 * 1024 * 1024, true);
 const images = chunkCache(8 * 1024 * 1024, false);
 
-function catalog(folder: string, entering = false, localOnly = false) {
-  const hit = catalogs.get(folder);
-  if (typeof hit === 'number') {
-    if (!entering && Date.now() < hit) return;
-  } else if (hit) return hit;
-  firstProps.delete(folder);
-  // A normal worker fetch revalidates mutable manifests on the network.
-  // Only consult the pre-downloaded copy for incidental pickups and effects.
-  const load = localOnly ? localCatalog(matchLocal, root + folder + '.json').then(data => data ?? null)
-    : fetchShared(root + folder + '.json').then(decodeCatalog);
-  const pending = load.then(data => {
-    if (!data) catalogs.delete(folder);
-    return data;
-  }).catch(() => {
-    // Character folders have no map entry event. Allow another attempt
-    // after a short cooldown, without retrying once per visible monster.
-    catalogs.set(folder, Date.now() + 30000);
-    return null;
-  });
-  catalogs.set(folder, pending);
-  return pending;
+function downloadIndex(folder: string) {
+  firstProps.drop(folder);
+  return fetchShared(root + folder + '.json').then(decodeCatalog);
 }
+
+// A pickup must never trigger a network request for its whole directory.
+const savedIndex = (folder: string) => localCatalog(matchLocal, root + folder + '.json');
+const savedPrior = async (folder: string) =>
+  await localCatalog(matchLocal, root + folder + '.json' + reuseSuffix) ?? {};
 
 export function warmModelCatalog(world: number) {
   if (scope === true && Number.isSafeInteger(world) && world > 0)
-    void catalog('Object' + world, true);
+    void catalogs.get('Object' + world, downloadIndex, true);
 }
 
 // Bound both the cache and decompression. Stop at the declared size even
@@ -63,24 +52,12 @@ async function bytes(path: string, size: number, packed: boolean, localOnly: boo
 // exceeds the retention budget. Evict only completed, least-recently used data.
 function chunkCache(limit: number, packed: boolean) {
   const pending = new Map<string, { size: number; bytes: Promise<Uint8Array> }>();
-  const ready = new Map<string, Uint8Array>();
-  let retained = 0;
-
-  function drop(key: string, data: Uint8Array) {
-    // A late failure must not evict a newer, successful retry.
-    if (ready.get(key) !== data) return;
-    ready.delete(key);
-    retained -= data.byteLength;
-  }
+  const ready = recentEntries<Uint8Array>(512, limit, data => data.byteLength);
 
   async function get(key: string, size: number, localOnly = false) {
-    const hit = ready.get(key);
-    if (hit) {
-      if (hit.byteLength !== size) throw Error('Inconsistent model chunk length');
-      ready.delete(key);
-      ready.set(key, hit);
-      return hit;
-    }
+    const hit = ready.get(key, size);
+    if (hit) return hit;
+    if (ready.has(key)) throw Error('Inconsistent model chunk length');
     const loading = pending.get(key);
     if (loading) {
       if (loading.size !== size) throw Error('Inconsistent model chunk length');
@@ -90,22 +67,14 @@ function chunkCache(limit: number, packed: boolean) {
     pending.set(key, { size, bytes: request });
     try {
       const data = await request;
-      if (size <= limit) {
-        // Also bound bookkeeping for catalogs with unusually small chunks.
-        while (retained + size > limit || ready.size >= 512) {
-          const [old, value] = ready.entries().next().value!;
-          drop(old, value);
-        }
-        ready.set(key, data);
-        retained += size;
-      }
+      ready.set(key, data);
       return data;
     } finally {
       pending.delete(key);
     }
   }
 
-  return { get, drop, has: (key: string) => pending.has(key) || ready.has(key) };
+  return { get, drop: ready.drop, has: (key: string) => pending.has(key) || ready.has(key) };
 }
 
 async function restore(entry: Recipe, localOnly: boolean) {
@@ -164,15 +133,6 @@ async function singleIsCheaper(path: string, entry: Recipe, worker: boolean) {
   }
 }
 
-function priorCatalog(folder: string) {
-  let lookup = previous.get(folder);
-  if (!lookup) {
-    lookup = localCatalog(matchLocal, root + folder + '.json' + reuseSuffix);
-    previous.set(folder, lookup);
-  }
-  return lookup;
-}
-
 // Called only for standard map tiles in the outer streaming ring. Do not
 // instantiate the model or read external images until the normal near pass.
 // A foreground read that catches up shares the in-flight body promise.
@@ -183,7 +143,7 @@ export async function primeMapBody(world: number, type: number, current?: () => 
   const name = 'Object' + String(type + 1).padStart(2, '0') + '.glb';
   const path = './game-assets/' + folder + '/' + name;
   try {
-    const entry = (await catalog(folder))?.[name];
+    const entry = (await catalogs.get(folder, downloadIndex))?.[name];
     if (!valid(entry)) return false;
     const [, body, size, parts] = entry;
     if (!parts.some(part => typeof part[2] === 'string' &&
@@ -192,9 +152,9 @@ export async function primeMapBody(world: number, type: number, current?: () => 
     // A costly bundle is worth requesting only once the loader knows
     // which members are actually needed.
     if (typeof body !== 'string' && body.length === 4 && !bodies.has(id)) return true;
-    if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches) {
+    if (hasCacheWorker()) {
       if (await matchLocal(path + '.gz') || await matchLocal(path) ||
-          (await priorCatalog(folder))?.[name]) return false;
+          (await previous.get(folder, savedPrior))?.[name]) return false;
     }
     if (!current || current()) await bodies.get(id, bodySize(body, size));
     return true;
@@ -210,7 +170,7 @@ export async function sharedModel(path: string, sidecars = false): Promise<Uint8
   const { folder, name, predownloadOnly } = model;
   try {
     // A single pickup or effect should never trigger a directory download.
-    const worker = !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
+    const worker = hasCacheWorker();
     if (predownloadOnly && !worker) return;
     if (worker && (await matchLocal(path + '.gz') || await matchLocal(path))) return;
     if (sidecars && folder.startsWith('Object') && !catalogs.has(folder) &&
@@ -221,10 +181,10 @@ export async function sharedModel(path: string, sidecars = false): Promise<Uint8
       const cached = worker ? await matchLocal(root + folder + '.json') : await Promise.resolve();
       if (!cached && !catalogs.has(folder)) return;
     }
-    const entry = (await catalog(folder, false, predownloadOnly))?.[name];
+    const entry = (await catalogs.get(folder, predownloadOnly ? savedIndex : downloadIndex))?.[name];
     if (!valid(entry)) return;
     if (worker) {
-      const old = (await priorCatalog(folder))?.[name];
+      const old = (await previous.get(folder, savedPrior))?.[name];
       if (old) {
         const bytes = await localModel(old, entry, matchLocal);
         if (bytes) return bytes;

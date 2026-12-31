@@ -1,5 +1,5 @@
 import {
-  assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256, readBounded, verifiedBytes,
+  assetResponse, catalogCache, decodeSized, fetchShared, hasCacheWorker, matchLocal, matchesSha256, readBounded, verifiedBytes,
 } from './sharedCache.ts';
 import { rememberGearImage } from './texturePool.ts';
 
@@ -19,7 +19,7 @@ type Part = number | [length: number, stride: number, unique: number, relative?:
 type Recipe = [length: number, hash: string, ids: number[]];
 type Requests = Map<string, number>;
 type Models = Map<string, Uint8Array>;
-const catalogs = new Map<string, Promise<Catalog>>();
+const catalogs = catalogCache<Catalog>(15);
 const batches = new Map<string, { names: Requests; result: Promise<Models | undefined> }>();
 
 function check(ok: unknown): asserts ok {
@@ -36,15 +36,7 @@ async function parseIndex(response: Response): Promise<Catalog> {
   return { sets: JSON.parse(new TextDecoder().decode(bytes)), bytes: bytes.length };
 }
 
-function catalog(family: string) {
-  let pending = catalogs.get(family);
-  if (!pending) {
-    pending = fetchShared(root + family + '.json').then(parseIndex);
-    catalogs.set(family, pending);
-    pending.catch(() => catalogs.delete(family));
-  }
-  return pending;
-}
+const downloadIndex = (family: string) => fetchShared(root + family + '.json').then(parseIndex);
 
 // Invert gear.py's row dictionary and byte ranges without interpreting floats.
 function blocks(data: Uint8Array, offset: number, layout: Part[]) {
@@ -147,7 +139,7 @@ async function restore(data: Uint8Array, names: Requests) {
 async function load(family: string, number: string, names: Requests) {
   // A warm set can also serve a single slot without a network request.
   // Never fetch a catalog or a whole set over the network for one swap.
-  const local = !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
+  const local = hasCacheWorker();
   if (local) {
     await Promise.all([...names.keys()].map(async name => {
       if (await matchLocal(player + name + '.gz') ||
@@ -158,7 +150,9 @@ async function load(family: string, number: string, names: Requests) {
   const single = names.size === 1;
   const saved = single && local && await matchLocal(root + family + '.json');
   if (single && !saved) return;
-  const { sets, bytes } = saved ? await parseIndex(saved) : await catalog(family);
+  const catalog = saved ? await parseIndex(saved) : await catalogs.get(family, downloadIndex, true);
+  if (!catalog) return;
+  const { sets, bytes } = catalog;
   if (sets[number]) return readPack(sets[number], names, local, single, bytes);
   // A missing or damaged slot only falls back for its own GLB. The catalog
   // has already been fetched and is shared across all simultaneous misses.

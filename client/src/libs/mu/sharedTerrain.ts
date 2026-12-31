@@ -3,7 +3,7 @@
 import { layerPlan } from './terrainLayers.ts';
 import { localGrass } from './localGrass.ts';
 import { gameVersion } from '../../version';
-import { assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256 } from '../../common/sharedCache.ts';
+import { assetResponse, catalogCache, decodeSized, fetchShared, hasCacheWorker, matchLocal, matchesSha256 } from '../../common/sharedCache.ts';
 
 const root = './munew-terrain/';
 const limit = 2 * 1024 * 1024;
@@ -11,8 +11,8 @@ const prefix = 16 * 1024;
 const options = new URLSearchParams(globalThis.location?.search);
 type Tile = [key: string, total: number, sha: string, size: number, head: number, tail: number, worlds: number];
 type Catalog = { files: Record<string, Tile>; grass?: [string, string]; layers?: unknown };
-const indexes = new Map<string, Promise<Catalog | undefined>>();
-type Pack = { size: number; worlds: number; pending: Promise<Uint8Array>; ready: boolean };
+const indexes = catalogCache<Catalog>(16);
+type Pack = { key: string; size: number; worlds: number; pending: Promise<Uint8Array>; ready: boolean };
 const packs = new Map<string, Pack>();
 
 function enabled() {
@@ -27,50 +27,47 @@ async function read(name: string) {
   return response;
 }
 
-function catalog(world: string) {
-  let pending = indexes.get(world);
-  if (!pending) {
-    pending = read(world + '.json').then(r => r.json() as Promise<Catalog>).catch(() => undefined);
-    indexes.set(world, pending);
-  }
-  return pending;
+async function downloadIndex(world: string): Promise<Catalog> {
+  const index = await (await read(world + '.json')).json();
+  if (!index || typeof index !== 'object' || Array.isArray(index)) throw Error('Invalid terrain index');
+  return index;
 }
 
 export function terrainPlan(names: string[], pos?: { x: number; y: number }) {
   if (!enabled()) return;
   const world = /^(World[0-9]+)\//.exec(names[0])?.[1];
-  if (world) return catalog(world).then(index => layerPlan(names, index?.layers, pos));
+  if (world) return indexes.get(world, downloadIndex).then(index => layerPlan(names, index?.layers, pos));
 }
 
 // Bound retained data to 8 MiB. Drop private packs first, then the
 // least widely shared, oldest pack. Don't split an in-flight read.
 function trimPacks(newest: Pack) {
-  let used = 0;
-  const ready = [];
-  for (const [name, item] of packs) {
-    if (!item.ready) continue;
+  // A light map can finish before the first tiles in its pack. Keep the
+  // newest pack through this trim; break other ties by last use.
+  let used = newest.size;
+  const older = [];
+  for (const item of packs.values()) {
+    if (!item.ready || item === newest) continue;
     used += item.size;
-    // The light map can finish before the next three hints reach tiles in
-    // this same pack. Don't immediately evict the newly completed read.
-    ready.push({ name, item, priority: item === newest ? Infinity : item.worlds });
+    older.push(item);
   }
-  if (used <= 8 * 1024 * 1024 && ready.length <= 64) return;
-  ready.sort((a, b) => a.priority - b.priority);
-  for (let i = 0; i < ready.length && (used > 8 * 1024 * 1024 || ready.length - i > 64); i++) {
-    packs.delete(ready[i].name);
-    used -= ready[i].item.size;
+  if (used <= 8 * 1024 * 1024 && older.length < 64) return;
+  older.sort((a, b) => a.worlds - b.worlds);
+  for (let i = 0; used > 8 * 1024 * 1024 || older.length - i >= 64; i++) {
+    packs.delete(older[i].key);
+    used -= older[i].size;
   }
 }
 
-function pack(key: string, size: number, worlds: number) {
+function pack(key: string, size: number, worlds: number, saved?: Response) {
   const hit = packs.get(key);
   if (hit) {
     packs.delete(key);
     packs.set(key, hit);
     return hit.pending;
   }
-  const pending = read(key + '.bin').then(r => decodeSized(r, size, true));
-  const item = { size, worlds, pending, ready: false };
+  const pending = saved ? decodeSized(saved, size, true) : read(key + '.bin').then(r => decodeSized(r, size, true));
+  const item = { key, size, worlds, pending, ready: false };
   packs.set(key, item);
   pending.then(() => {
     item.ready = true;
@@ -80,9 +77,8 @@ function pack(key: string, size: number, worlds: number) {
 }
 
 async function unpack(world: string, file: string, requested: ReadonlySet<string>) {
-  if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches &&
-      await matchLocal('./game-assets/' + world + '/' + file)) return;
-  const files = (await catalog(world))?.files;
+  if (hasCacheWorker() && await matchLocal('./game-assets/' + world + '/' + file)) return;
+  const files = (await indexes.get(world, downloadIndex))?.files;
   if (!files || !Array.isArray(files[file])) return;
   const [key, total, sha, size, head, tail, worlds] = files[file];
   const first = Math.min(size, prefix);
@@ -92,17 +88,17 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
       worlds < 1 || size < 28 || total > limit || head < 0 || head + first > tail || tail + size - first > total) return;
   // A single-tile pack has no extra bytes to fetch, even when another
   // unrequested filename points to that same tile.
-  const partial = size < total && Object.entries(files).some(([name, tile]) =>
-    tile[0] === key && !requested.has(world + '/' + name));
-  let pending: Promise<Uint8Array>;
-  if (partial && packs.get(key)?.size !== total) {
-    if (!globalThis.navigator?.serviceWorker?.controller || !globalThis.caches) return;
-    const saved = await matchLocal(root + key + '.bin');
-    if (!saved || !assetResponse(saved)) return;
-    pending = decodeSized(saved, total, true);
-  } else {
-    pending = pack(key, total, worlds);
+  let saved: Response | undefined;
+  if (size < total && !packs.has(key)) {
+    for (const name in files) {
+      if (files[name][0] !== key || requested.has(world + '/' + name)) continue;
+      if (!hasCacheWorker()) return;
+      saved = await matchLocal(root + key + '.bin');
+      if (!saved || !assetResponse(saved)) return;
+      break;
+    }
   }
+  const pending = pack(key, total, worlds, saved);
   const data = await pending;
   if (data.length !== total) return;
   const out = new Uint8Array(size);
@@ -123,7 +119,7 @@ export async function getGrassRamp(world: number) {
   if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') ||
       gameVersion.id !== 'season6' || gameVersion.data.assets !== './game-assets/') return;
   if (!enabled()) return localGrass(world);
-  const grass = (await catalog('World' + world))?.grass;
+  const grass = (await indexes.get('World' + world, downloadIndex))?.grass;
   if (!Array.isArray(grass)) return;
   const [data, sha] = grass;
   if (typeof data !== 'string' || (data.length !== 0 && data.length !== 1024)) return;

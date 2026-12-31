@@ -271,3 +271,45 @@ test('a newly fetched private pack survives its first trim until later hints can
   assert.ok(bytes.equals(await read(1)));
   assert.equal(calls.length, 11);
 });
+
+test('a failed directory cools down, then one retry can restore grass and tiles', async t => {
+  let now = 1;
+  t.mock.method(Date, 'now', () => now);
+  const { getGrassRamp, sharedTerrainImage: load, calls, responses } = await setup(t);
+  responses.push(() => { throw Error('temporary outage'); });
+  assert.equal(await getGrassRamp(1), undefined);
+  assert.equal(await load(path, files), undefined);
+  assert.equal(calls.length, 1);
+  now += 30001;
+  const [grass, image] = await Promise.all([getGrassRamp(1), load(path, files)]);
+  assert.deepEqual([grass, image], [new Uint8Array(ramp), new Uint8Array(tile)]);
+  assert.equal(calls.filter(p => p.endsWith('.json')).length, 2);
+});
+
+test('terrain retains the sixteen most recent directories, including hits', async t => {
+  const { getGrassRamp, calls, responses, index } = await setup(t);
+  for (let i = 0; i < 18; i++) responses.push(() => Response.json(index));
+  for (let i = 1; i <= 16; i++) await getGrassRamp(i);
+  for (const i of [1, 17, 1, 2]) assert.ok(ramp.equals(await getGrassRamp(i)));
+  assert.equal(calls.length, 18);
+  assert.equal(calls.at(-1), './munew-terrain/World2.json');
+});
+
+test('partial terrain reads share one local decode without fetching the full pack', async t => {
+  const { sharedTerrainImage: load, calls } = await setup(t);
+  let decodes = 0;
+  const Decoder = globalThis.DecompressionStream;
+  globalThis.DecompressionStream = class extends Decoder {
+    constructor(format) { super(format); decodes++; }
+  };
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => url.endsWith('.bin') ? new Response(gzipSync(raw)) : undefined };
+  t.after(() => { globalThis.DecompressionStream = Decoder; delete navigator.serviceWorker; delete globalThis.caches; });
+  const first = load(path, new Set([path]));
+  const second = load(other, new Set([other]));
+  assert.ok(tile.equals(await first));
+  assert.ok(light.equals(await second));
+  assert.ok(tile.equals(await load(path, new Set([path]))));
+  assert.equal(decodes, 1);
+  assert.deepEqual(calls, ['./munew-terrain/World1.json']);
+});

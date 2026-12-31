@@ -525,3 +525,50 @@ test('nested S6 pickups can use a warmed cache without any catalog or chunk fetc
   assert.equal(await sharedModel(url), undefined);
   assert.deepEqual(seen, []);
 });
+
+test('model directories age out without splitting in-flight reads or displacing hot chunks', async t => {
+  const slow = Promise.withResolvers();
+  const data = JSON.stringify({ 'tree.glb': recipe });
+  const indexes = Object.fromEntries(Array.from({ length: 14 }, (_, i) => ['Object' + (i + 1) + '.json', data]));
+  indexes['Object1.json'] = () => slow.promise;
+  const { sharedModel, seen } = await setup(t, indexes);
+  const load = n => sharedModel(path.replace('Object1', 'Object' + n));
+  const first = load(1);
+  for (let i = 2; i <= 13; i++) assert.deepEqual(await load(i), raw);
+  assert.deepEqual(await load(2), raw);
+  assert.deepEqual(await load(14), raw);
+  const joined = load(1);
+  slow.resolve(new Response(data));
+  assert.deepEqual(await Promise.all([first, joined]), [raw, raw]);
+  assert.deepEqual(await load(2), raw);
+  assert.deepEqual(await load(3), raw);
+  assert.equal(seen.filter(x => x === 'Object1.json').length, 1);
+  assert.equal(seen.filter(x => x === 'Object2.json').length, 1);
+  assert.equal(seen.filter(x => x === 'Object3.json').length, 2);
+  assert.equal(seen.filter(x => !x.endsWith('.json')).length, 2);
+});
+
+test('single-prop hints expire instead of accumulating across maps', async t => {
+  const { sharedModel, seen } = await setup(t);
+  for (let i = 1; i <= 17; i++) await sharedModel(path.replace('Object1', 'Object' + i), true);
+  assert.equal(await sharedModel(path.replace('tree', 'leaf'), true), undefined);
+  assert.deepEqual(seen, []);
+});
+
+test('six common directories stay hot across repeated visits to three maps', async t => {
+  const data = JSON.stringify({ 'tree.glb': recipe });
+  const { sharedModel, seen } = await setup(t, { 'Object3.json': data, 'Monster.json': data, 'NPC.json': data });
+  let local = 0, prior = 0;
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { controller: {} } });
+  globalThis.caches = { match: async url => {
+    if (url.endsWith('?mu-reuse')) { prior++; return new Response('{}'); }
+    if (url.endsWith('.json')) { local++; return new Response(data); }
+  } };
+  t.after(() => { delete navigator.serviceWorker; delete globalThis.caches; });
+  for (const n of [1, 2, 3, 1, 2, 3]) {
+    for (const folder of ['Object' + n, 'Monster', 'NPC', 'Item', 'Effect', 'Skill', 'Logo'])
+      assert.deepEqual(await sharedModel(path.replace('Object1', folder)), raw);
+  }
+  assert.equal(seen.filter(name => name.endsWith('.json')).length, 5);
+  assert.deepEqual([local, prior], [4, 9]);
+});

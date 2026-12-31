@@ -1,6 +1,10 @@
 export const ASSET_CACHE = 'mu-assets-v1';
 const cacheOptions = { cacheName: ASSET_CACHE };
 
+export function hasCacheWorker() {
+  return !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
+}
+
 export function matchLocal(path: string) {
   return caches.match(path, cacheOptions);
 }
@@ -63,4 +67,61 @@ export async function verifiedBytes(
   if (digest !== undefined && !(await sha256Hex(data)).startsWith(digest)) throw Error('Corrupt ' + label);
   signal?.throwIfAborted();
   return data;
+}
+
+// Completed values only. Callers keep in-flight reads separate so eviction
+// never duplicates an active transfer. A late failure cannot drop a retry.
+export function recentEntries<T>(count: number, budget = Infinity, sizeOf: (value: T) => number = () => 0) {
+  const entries = new Map<string, T>();
+  let used = 0;
+  function drop(key: string, expected?: T) {
+    const old = entries.get(key);
+    if (old === undefined || (expected !== undefined && old !== expected)) return;
+    entries.delete(key);
+    used -= sizeOf(old);
+  }
+  function set(key: string, value: T) {
+    const size = sizeOf(value);
+    if (size > budget) return;
+    drop(key);
+    entries.set(key, value);
+    used += size;
+    while (used > budget || entries.size > count) drop(entries.keys().next().value!);
+  }
+  function get(key: string, size?: number) {
+    const value = entries.get(key);
+    if (value === undefined || (size !== undefined && sizeOf(value) !== size)) return;
+    entries.delete(key);
+    entries.set(key, value);
+    return value;
+  }
+  return { drop, get, set, has: (key: string) => entries.has(key) };
+}
+
+// Suppress repeated probes of a failed directory for 30 seconds. Explicit
+// map entry can retry sooner. A local miss can be filled by the next download.
+export function catalogCache<T extends object>(count: number) {
+  type Task = Promise<T | undefined>;
+  const ready = recentEntries<Task | number>(count);
+  const pending = new Map<string, Task>();
+  const missing = Promise.resolve(undefined);
+  function get(key: string, read: (name: string) => Promise<T | undefined>, retry = false) {
+    const loading = pending.get(key);
+    if (loading) return loading;
+    const hit = ready.get(key);
+    if (typeof hit === 'number') {
+      if (!retry && Date.now() < hit) return missing;
+    } else if (hit) return hit;
+    const task: Task = read(key).then(value => {
+      if (value) ready.set(key, task);
+      return value;
+    }, () => {
+      ready.set(key, Date.now() + 30000);
+      return undefined;
+    });
+    pending.set(key, task);
+    void task.then(() => pending.delete(key));
+    return task;
+  }
+  return { get, has: (key: string) => ready.has(key) || pending.has(key) };
 }
