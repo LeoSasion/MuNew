@@ -79,3 +79,34 @@ test('a reload from disposal cannot be taken by the previous sweep', t => {
   assert.deepEqual(events, ['unlink', 'dispose']);
   assert.equal(next.disposed, 0);
 });
+import { clearSigns, clearSignLanguages, signCache, signsCurrent } from '../client/src/common/signCache.ts';
+
+test('plates are scoped to a scene and late decodes cannot resurrect released labels', () => {
+  function scene() {
+    const disposals = [];
+    return { disposals, onDisposeObservable: {addOnce(f) {disposals.push(f)}} };
+  }
+  const a = scene(), b = scene();
+  const first = signCache(a), parallel = signCache(b);
+  assert.equal(signCache(a), first);
+  let releases = 0;
+  const texture = () => ({dispose() {releases++}});
+  first.set('sign', texture());
+  parallel.set('sign', texture());
+  clearSigns(a);
+  clearSigns(a);
+  assert.equal(releases,1);
+  assert.ok(signsCurrent(b, parallel));
+  const second = signCache(a);
+  assert.ok(!signsCurrent(a, first));
+  second.set('sign', texture());
+  assert.ok(signsCurrent(a, second));
+  clearSignLanguages();
+  assert.equal(releases,3);
+  assert.ok(!signsCurrent(b, parallel));
+  assert.ok(!signsCurrent(a, second));
+  const current = signCache(a);
+  assert.equal(a.disposals.length,1);
+  a.disposals[0]();
+  assert.ok(!signsCurrent(a, current));
+});

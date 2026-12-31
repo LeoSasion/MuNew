@@ -14,6 +14,7 @@ import {
 } from './getTerrainData';
 import { applyMapObjectFixups } from './mapObjectFixups';
 import { evictContainers, trimActorModels } from '../../common/modelLoader';
+import { clearSigns } from '../../common/signCache';
 import { primeMapBody, sharedModelsEnabled, warmModelCatalog } from '../../common/sharedModels';
 import { gameVersion } from '../../version';
 import { assetWorldNum } from '../../common/worldAssets';
@@ -437,6 +438,7 @@ async function runLoad(
     sound.reset();
     // Whatever a map entry kept for the world just left.
     maps.reset();
+    clearSigns(world.scene);
     trimActorModels(world.scene);
     // Before the new map's terrain material binds the mask: otherwise the
     // first frames of a snow map would be masked by the last map's roofs.

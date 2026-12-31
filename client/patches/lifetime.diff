@@ -1,0 +1,47 @@
+diff --git a/src/common/signPlates.ts b/src/common/signPlates.ts
+index 3fc5c44e..620d54c8 100644
+--- a/src/common/signPlates.ts
++++ b/src/common/signPlates.ts
+@@ -2,4 +2,5 @@ import { DynamicTexture, Texture } from '../libs/babylon/exports';
+ import type { Scene } from '../libs/babylon/exports';
+ import { downloadDataFile } from '../libs/mu/dataFolder';
++import { clearSignLanguages, signCache, signsCurrent } from './signCache';
+ import { onLanguageChanged } from '../i18n';
+
+@@ -152,12 +153,5 @@ export function prefetchSignPlates(objectDir: string): void {
+
+ const sources = new Map<string, Promise<ImageBitmap | null>>();
+-const textures = new Map<string, Texture>();
+-
+-onLanguageChanged(() => {
+-  // The labels are localised; the drawn copies are not reusable across a
+-  // language change. The sources (the untouched originals) still are.
+-  for (const texture of textures.values()) texture.dispose();
+-  textures.clear();
+-});
++onLanguageChanged(clearSignLanguages);
+
+ /** The untouched original, decoded once per plate and kept for the session. */
+@@ -171,4 +165,7 @@ function plateSource(key: string): Promise<ImageBitmap | null> {
+     });
+     sources.set(key, pending);
++    void pending.then(result => {
++      if (!result && sources.get(key) === pending) sources.delete(key);
++    });
+   }
+
+@@ -200,5 +197,6 @@ export async function labelledPlate(
+ ): Promise<Texture | null> {
+   const plate = PLATES[key.toLowerCase()];
+-  if (!plate) return null;
++  if (!plate || scene.isDisposed) return null;
++  const textures = signCache(scene);
+
+   const cacheKey = `${key.toLowerCase()}|${label}`;
+@@ -207,5 +205,5 @@ export async function labelledPlate(
+
+   const source = await plateSource(key.toLowerCase());
+-  if (!source) return null;
++  if (!source || !signsCurrent(scene, textures)) return null;
+
+   // Two signs with the same label can both get here while the source decodes.
