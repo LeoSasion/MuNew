@@ -59,6 +59,7 @@ let deltaDirty = false;
 
 // The map also preserves registration order for additive and negative lights.
 type LampState = {
+  emitter: TerrainLightEmitter;
   tile: number;
   radial?: { x: number; z: number; power: number; weights: Float64Array };
 };
@@ -84,9 +85,8 @@ const tileKey = (x: number, y: number): number =>
 export function initTerrainDynamicLight(liftedBaked: Float32Array): void {
   resetEmitters();
   baked = liftedBaked;
-  primary = liftedBaked.slice();
-  // Maps with no active lamps only need the bake and openness mask.
-  floor = bodyLift = null;
+  // Sample the read-only bake directly until the first active lamp.
+  primary = floor = bodyLift = null;
   deltaBytes = new Uint8Array(TERRAIN_SIZE * TERRAIN_SIZE * 4);
   // Alpha is not light (see writeTerrainOpenness). Open sky until something
   // says otherwise, so a map whose mask has not been built yet reads as
@@ -219,7 +219,7 @@ export function terrainLightTouchesSample(x: number, z: number): boolean {
 }
 
 export function registerTerrainLight(emitter: TerrainLightEmitter): () => void {
-  emitterTiles.set(emitter, { tile: NaN });
+  emitterTiles.set(emitter, { emitter, tile: NaN });
   touchedDirty = true;
 
   return () => {
@@ -234,13 +234,14 @@ function rebuildTouched(): void {
   for (let i = 0; i < touchedCount; i++) touchedMask[touched[i]] = 0;
   touchedCount = 0;
 
-  for (const emitter of emitterTiles.keys()) {
+  for (const lamp of emitterTiles.values()) {
+    const { emitter } = lamp;
     const { x, z } = emitter.position;
     const xi = Math.floor(x);
     const yi = Math.floor(z);
     const range = Math.ceil(emitter.range) + TOUCHED_MARGIN;
 
-    emitterTiles.get(emitter)!.tile = tileKey(x, z);
+    lamp.tile = tileKey(x, z);
 
     for (let y = yi - range; y <= yi + range; y++) {
       for (let x = xi - range; x <= xi + range; x++) {
@@ -286,12 +287,12 @@ function resetTouched(clearTexture: boolean): void {
  * a multiplier (`requestBodyTerrainLight`).
  */
 function addTerrainLight(
-  emitter: TerrainLightEmitter,
+  state: LampState,
   { r, g, b }: TerrainLightColor,
   share: number
 ): void {
   if (!primary || !floor) return;
-  const { position: { x: xf, z: yf }, range, falloff = 1, floorGain = 1 } = emitter;
+  const { position: { x: xf, z: yf }, range, falloff = 1, floorGain = 1 } = state.emitter;
   const xi = Math.floor(xf);
   const yi = Math.floor(yf);
 
@@ -300,7 +301,7 @@ function addTerrainLight(
   // Small integer and half-tile radii give a fixed traversal length.
   const width = range * 2 + 1;
   const lamp = falloff !== 1 && range > 0 && range <= 8 && Number.isInteger(width)
-    ? emitterTiles.get(emitter) : undefined;
+    ? state : undefined;
   let radial = lamp?.radial;
   if (lamp && (!radial || radial.weights.length !== width * width)) {
     radial = lamp.radial = { x: NaN, z: NaN, power: NaN, weights: new Float64Array(width * width) };
@@ -360,7 +361,7 @@ export function updateTerrainDynamicLight(
    */
   held?: ReadonlyMap<TerrainLightEmitter, number>
 ): void {
-  if (!primary || !baked) return;
+  if (!baked) return;
 
   const active = enabled && emitterTiles.size > 0;
 
@@ -373,15 +374,16 @@ export function updateTerrainDynamicLight(
     return;
   }
 
+  primary ??= baked.slice();
   floor ??= new Float32Array(baked.length);
   bodyLift ??= new Float32Array(baked.length);
   if (!wasActive) touchedVersion++;
   wasActive = true;
 
   if (!touchedDirty) {
-    for (const emitter of emitterTiles.keys()) {
+    for (const { emitter, tile } of emitterTiles.values()) {
       const { x, z } = emitter.position;
-      if (emitterTiles.get(emitter)?.tile !== tileKey(x, z)) {
+      if (tile !== tileKey(x, z)) {
         touchedDirty = true;
         break;
       }
@@ -394,10 +396,11 @@ export function updateTerrainDynamicLight(
   if (touchedDirty) rebuildTouched();
   stamped = true;
 
-  for (const emitter of emitterTiles.keys()) {
+  for (const lamp of emitterTiles.values()) {
+    const { emitter } = lamp;
     const share = 1 - (held?.get(emitter) ?? 0);
 
-    addTerrainLight(emitter, emitter.color(elapsedMs), share);
+    addTerrainLight(lamp, emitter.color(elapsedMs), share);
   }
 
   if (deltaBytes && floor) {
@@ -447,14 +450,15 @@ export function updateTerrainDynamicLight(
  * +9…+15 item lamps, skills), the original's `PrimaryTerrainLight`. This is
  * what BodyLight reads, so a character standing by a torch or next to a
  * glowing drop warms up on every tier, exactly like the ground under them.
- * When the dynamic layer is idle `primary` equals `baked` (resetTouched).
+ * Before the first stamp, sample the bake. Later idle frames restore it in place.
  */
 export function requestTerrainLight(
   x: number,
   y: number,
   out: { x: number; y: number; z: number }
 ): boolean {
-  return primary ? sampleBilinear(primary, x, y, out) : false;
+  const field = primary ?? baked;
+  return field ? sampleBilinear(field, x, y, out) : false;
 }
 
 /**

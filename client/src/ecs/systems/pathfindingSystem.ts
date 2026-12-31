@@ -27,21 +27,13 @@ export const PathfindingSystem: ISystemFactory = world => {
       if (!init) {
         init = true;
 
+        const { graph } = world.pathfinder;
         world.pathfinder.clear();
-
-        const ids: number[] = [];
-
         for (let x = 0; x < TERRAIN_SIZE; x++) {
           for (let y = 0; y < TERRAIN_SIZE; y++) {
-            const isWalkable = world.isWalkable(x, y);
-
-            if (!isWalkable) {
-              ids.push(x * TERRAIN_SIZE + y);
-            }
+            if (!world.isWalkable(x, y)) graph.setWeight(x, y, 0);
           }
         }
-
-        world.pathfinder.applyClosedPatch(ids);
 
         if (DEBUG_PATHFINDING) {
           createDebugCells(world);
@@ -87,9 +79,7 @@ function createDebugCells(world: World) {
 
   for (let x = 0; x < TERRAIN_SIZE; x++) {
     for (let y = 0; y < TERRAIN_SIZE; y++) {
-      const node = world.pathfinder.getNode(x, y);
-
-      if (node && node.weight < 1) {
+      if (world.pathfinder.graph.getWeight(x, y) < 1) {
         box.thinInstanceAdd(Matrix.Translation(x, 0, y), false);
       }
     }

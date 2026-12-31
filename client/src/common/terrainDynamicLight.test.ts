@@ -204,22 +204,40 @@ it('skips unchanged uploads and preserves alpha when moving or clearing the last
 
 it('keeps the idle bake intact until first light and drops fields on a map change', () => {
   const value = { x: 0, y: 0, z: 0 };
+  const bake = new Float32Array(TERRAIN_SIZE ** 2 * 3);
+  const copy = vi.spyOn(bake, 'slice');
   try {
-    initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3));
+    initTerrainDynamicLight(bake);
     registerTerrainLight(emitter(7, 8, 2));
     updateTerrainDynamicLight(1, false);
+    expect(requestTerrainLight(7, 8, value)).toBe(true);
+    expect(value.x).toBe(0);
     expect(requestBodyTerrainLight(7, 8, value)).toBe(true);
     expect(value.x).toBe(0);
+    expect(copy).not.toHaveBeenCalled();
     updateTerrainDynamicLight(2);
+    requestTerrainLight(7, 8, value);
+    expect(value.x).toBe(Math.fround(.8));
+    requestBakedTerrainLight(7, 8, value);
+    expect(value.x).toBe(0);
     requestBodyTerrainLight(7, 8, value);
     expect(value.x).toBeGreaterThan(0);
+    updateTerrainDynamicLight(3, false);
+    requestTerrainLight(7, 8, value);
+    expect(value.x).toBe(0);
+    updateTerrainDynamicLight(4);
+    expect(copy).toHaveBeenCalledTimes(1);
     initTerrainDynamicLight(new Float32Array(TERRAIN_SIZE ** 2 * 3).fill(.25));
-    updateTerrainDynamicLight(3);
+    updateTerrainDynamicLight(5);
+    expect(requestTerrainLight(7, 8, value)).toBe(true);
+    expect(value).toEqual({ x: .25, y: .25, z: .25 });
     requestBodyTerrainLight(7, 8, value);
     expect(value).toEqual({ x: .25, y: .25, z: .25 });
   } finally {
+    copy.mockRestore();
     disposeTerrainDynamicLight();
   }
+  expect(requestTerrainLight(7, 8, value)).toBe(false);
 });
 
 it('reuses nonlinear falloff while still recomputing color, share and sub-tile motion', () => {
