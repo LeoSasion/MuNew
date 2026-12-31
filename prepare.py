@@ -24,7 +24,7 @@ WORK = ROOT / "runtime" / "client"
 UPSTREAM = "https://github.com/Ignies/OpenMu-Client-Babylon.git"
 REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
-PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui")
+PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui", "online", "graphics", "lifetime")
 BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
 
