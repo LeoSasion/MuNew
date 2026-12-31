@@ -1535,7 +1535,7 @@ index 0eaf4b55..a86cd43b 100644
      }
 
 diff --git a/src/libs/mu/terrainGrass.ts b/src/libs/mu/terrainGrass.ts
-index 9a4c2c1f..62464901 100644
+index 9a4c2c1f..9bd03e01 100644
 --- a/src/libs/mu/terrainGrass.ts
 +++ b/src/libs/mu/terrainGrass.ts
 @@ -1,9 +1,8 @@
@@ -1838,18 +1838,24 @@ index 9a4c2c1f..62464901 100644
 +    out[2] = src.light[i + 2];
    }
 
-@@ -1163,8 +1239,5 @@ export function createGrassField(
-     const tints: number[] = [];
-     const bake: [number, number, number] = [0, 0, 0];
+@@ -1160,27 +1236,37 @@ export function createGrassField(
+     const bz = Math.floor(key / BLOCKS_PER_SIDE) * BLOCK_TILES;
+
+-    const roots: number[] = [];
+-    const tints: number[] = [];
+-    const bake: [number, number, number] = [0, 0, 0];
 -    const tile = { weight: 0, slot: 0 };
 -
 -    let minY = Infinity;
 -    let maxY = -Infinity;
-+    const tiles: Tile[] = [];
-
-     for (let z = bz; z < bz + BLOCK_TILES; z++) {
-@@ -1173,14 +1246,11 @@ export function createGrassField(
-         if (x >= TERRAIN_SIZE - 1 || z >= TERRAIN_SIZE - 1) continue;
+-
+-    for (let z = bz; z < bz + BLOCK_TILES; z++) {
+-      for (let x = bx; x < bx + BLOCK_TILES; x++) {
+-        // The last row and column have no far corner to interpolate to.
+-        if (x >= TERRAIN_SIZE - 1 || z >= TERRAIN_SIZE - 1) continue;
++    // The last row and column have no far corner to interpolate to.
++    const endX = Math.min(bx + BLOCK_TILES, TERRAIN_SIZE - 1);
++    const endZ = Math.min(bz + BLOCK_TILES, TERRAIN_SIZE - 1);
 
 -        grassAt(x, z, tile);
 -
@@ -1857,10 +1863,31 @@ index 9a4c2c1f..62464901 100644
 -
 -        const slot = tile.slot;
 -        const count = Math.round(tile.weight * perTile);
--
++    // Count at most 16 × 16 tiles so both attributes can be written directly
++    // to their final buffers, even in a dense block with 46,080 blades.
++    let count = 0;
++    for (let z = bz; z < endZ; z++) {
++      for (let x = bx; x < endX; x++) {
++        if (grassSlot(x, z) >= 0) count++;
++      }
++    }
++    if (!count) {
++      // Remember empty blocks so residency does not retry them every frame.
++      blocks.set(key, null);
++      return;
++    }
+
++    const roots = new Float32Array(count * perTile * 4);
++    const tints = new Float32Array(roots.length);
++    const bake: [number, number, number] = [0, 0, 0];
++    const tiles: Tile[] = [];
++    let offset = 0;
++
++    for (let z = bz; z < endZ; z++) {
++      for (let x = bx; x < endX; x++) {
 +        const slot = grassSlot(x, z);
 +        if (slot < 0) continue;
-+        const start = roots.length;
++        const start = offset;
 +        let low = Infinity, high = -Infinity;
          bakeAt(x, z, bake);
 
@@ -1868,20 +1895,38 @@ index 9a4c2c1f..62464901 100644
 +        for (let b = 0; b < perTile; b++) {
            const hx = hash01(x, z, b * 3);
            const hz = hash01(x, z, b * 3 + 1);
-@@ -1205,7 +1275,8 @@ export function createGrassField(
-           tints.push(bake[0], bake[1], bake[2], height);
-
+@@ -1202,56 +1288,23 @@ export function createGrassField(
+           // one attribute carries which tile texture tints the blade and
+           // every per-blade random the vertex shader needs.
+-          roots.push(fx, y, fz, slot + Math.min(hh, 0.999999));
+-          tints.push(bake[0], bake[1], bake[2], height);
+-
 -          if (y < minY) minY = y;
 -          if (y + height > maxY) maxY = y + height;
++          roots[offset] = fx;
++          roots[offset + 1] = y;
++          roots[offset + 2] = fz;
++          roots[offset + 3] = slot + Math.min(hh, 0.999999);
++          tints[offset] = bake[0];
++          tints[offset + 1] = bake[1];
++          tints[offset + 2] = bake[2];
++          tints[offset + 3] = height;
++          offset += 4;
++
 +          if (y < low) low = y;
 +          if (y + height > high) high = y + height;
          }
-+        tiles.push({ key, x, z, low, high, start, end: roots.length });
++        tiles.push({ key, x, z, low, high, start, end: offset });
        }
      }
-@@ -1218,40 +1289,6 @@ export function createGrassField(
-     }
 
+-    if (!roots.length) {
+-      // Nothing grows here. Recorded so residency does not retry it every
+-      // frame for as long as the player stands nearby.
+-      blocks.set(key, null);
+-      return;
+-    }
+-
 -    const mesh = new Mesh(`_grass_${key}`, scene);
 -    blade.applyToMesh(mesh, false);
 -
@@ -1918,18 +1963,18 @@ index 9a4c2c1f..62464901 100644
 -    );
 -
 -    blocks.set(key, mesh);
-+    blocks.set(key, {roots:new Float32Array(roots), tints:new Float32Array(tints), tiles});
++    blocks.set(key, { roots, tints, tiles });
 +    dirty = true;
    }
 
-@@ -1268,5 +1305,5 @@ export function createGrassField(
+@@ -1268,5 +1321,5 @@ export function createGrassField(
 
    function dropBlock(key: number): void {
 -    blocks.get(key)?.dispose();
 +    if (blocks.get(key)) dirty = true;
      blocks.delete(key);
    }
-@@ -1277,13 +1314,9 @@ export function createGrassField(
+@@ -1277,13 +1330,9 @@ export function createGrassField(
    // walk into a second time. Fire therefore crosses a field and stops at the
    // flagstones, on the original's own rule for where grass grows, for free.
 -  const fuel = { weight: 0, slot: 0 };
@@ -1945,7 +1990,7 @@ index 9a4c2c1f..62464901 100644
 +    actorBudget: src.blade === 'detailed' ? ACTOR_BUDGET : 0,
      setCenter(x, z) {
        centerX = x;
-@@ -1301,14 +1334,4 @@ export function createGrassField(
+@@ -1301,14 +1350,4 @@ export function createGrassField(
        }
 
 -      // Nearest to the centre first, and only that many stamp anything.
@@ -1960,14 +2005,14 @@ index 9a4c2c1f..62464901 100644
 -
        actorSlots.fill(0);
 
-@@ -1329,5 +1352,5 @@ export function createGrassField(
+@@ -1329,5 +1368,5 @@ export function createGrassField(
        }
 
 -      for (const a of near) {
 +      for (const a of actors) {
          // Flying is measured against the ground the blade grows from, not
          // read off a state flag: anything far enough above it is overhead.
-@@ -1458,5 +1481,7 @@ export function createGrassField(
+@@ -1458,5 +1497,7 @@ export function createGrassField(
 
      dispose() {
 -      for (const mesh of blocks.values()) mesh?.dispose();
