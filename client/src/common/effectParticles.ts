@@ -1,8 +1,8 @@
 import { TILE_CM } from './terrain/consts';
-import { Color4, Sprite, type Scene, type Observer } from '../libs/babylon/exports';
+import { Sprite, type Scene, type Observer } from '../libs/babylon/exports';
 import { EffectSheets, type Sheet, type Blend, type Pool } from './effectSheets';
 import { maps } from '../maps';
-import { darkCardGain, spriteLevel } from '../effects/core';
+import { darkCardGain, spriteGain } from '../effects/core';
 import { devQuery, devQueryNumber } from './devSeams';
 import { viewDepth } from './viewPlanes';
 
@@ -56,19 +56,25 @@ type Particle = {
   frame: number;
 };
 
+// Shared only during one synchronous update. Avoid evaluating smoke or
+// waterfall factors on frames with no such particles.
+type ParticleFrame = {
+  time: number;
+  wind?: number | undefined;
+  brighten?: number | undefined;
+  dim?: number | undefined;
+};
+
 type ParticleKind = {
   readonly texture: TextureKey;
   readonly blend: Blend;
   init(p: Particle, scale: number, angleZ: number): void;
-  update(p: Particle, f: number, worldTimeMs: number): void;
-  color(p: Particle, out: Color4): void;
+  update(p: Particle, f: number, frame: ParticleFrame): void;
 };
 
 const rand = (n: number) => Math.floor(Math.random() * n);
 
 const WHITE: readonly [number, number, number] = [1, 1, 1];
-
-const plainColor = (p: Particle, out: Color4) => out.set(p.lr, p.lg, p.lb, 1);
 
 function fireKind(
   texture: TextureKey,
@@ -126,7 +132,6 @@ function fireKind(
       p.pz += p.gravity * f;
       p.rotation += 3 * f;
     },
-    color: plainColor,
   };
 }
 
@@ -154,7 +159,27 @@ function stripFireKind(texture: TextureKey): ParticleKind {
       p.lg = p.tg * luminosity;
       p.lb = p.tb * luminosity;
     },
-    color: plainColor,
+  };
+}
+
+function darkSmoke(scaled: boolean): ParticleKind {
+  return {
+    texture: 'smoke',
+    blend: 'subtract',
+    init(p, scale) {
+      p.lifeTime = scaled ? 80 : 50;
+      const size = rand(64) + 64;
+      p.scale = scaled ? scale * size * 0.005 : size * 0.01;
+      p.rotation = rand(360);
+      p.gravity = (rand(32) + 60) * 0.1;
+    },
+    update(p, f) {
+      p.lr = p.lg = p.lb = p.lifeTime / 50;
+      p.gravity -= 0.1 * f;
+      p.px -= p.gravity * 0.2 * f;
+      p.pz += p.gravity * f;
+      p.scale -= f * 0.01;
+    },
   };
 }
 
@@ -171,16 +196,15 @@ function driftingSmoke(warm: boolean): ParticleKind {
       p.gravity = (rand(32) + 60) * 0.1;
       if (!warm) p.lr = p.lg = p.lb = 0.4;
     },
-    update(p, f, t) {
+    update(p, f, frame) {
       const lum = p.lifeTime / 50;
       p.lr = lum * red;
       p.lg = p.lb = lum * greenBlue;
       p.gravity -= 0.1 * f;
-      p.px += p.gravity * Math.sin(t) * 0.05 * f;
+      p.px += p.gravity * (frame.wind ??= Math.sin(frame.time)) * 0.05 * f;
       p.pz += p.gravity * f;
       p.scale += f * 0.04;
     },
-    color: plainColor,
   };
 }
 
@@ -199,7 +223,6 @@ function wingMote(texture: TextureKey, life: number, spin: boolean): ParticleKin
       p.lg = p.tg * t;
       p.lb = p.tb * t;
     },
-    color: plainColor,
   };
 }
 
@@ -270,7 +293,6 @@ const KINDS = {
       p.lg = p.tg * t * t * flicker;
       p.lb = p.tb * t * t * t * flicker;
     },
-    color: plainColor,
   },
 
   fire0: stripFireKind('fire01'),
@@ -308,30 +330,9 @@ const KINDS = {
       p.pz += p.gravity * fps;
       p.scale += fps * 0.05;
     },
-    color: plainColor,
   },
 
-  smoke2: {
-    texture: 'smoke',
-    blend: 'subtract',
-    init(p) {
-      p.lifeTime = 50;
-      p.scale = (rand(64) + 64) * 0.01;
-      p.rotation = rand(360);
-      p.gravity = (rand(32) + 60) * 0.1;
-    },
-    update(p, fps) {
-      const luminosity = p.lifeTime / 50;
-
-      p.lr = p.lg = p.lb = luminosity;
-
-      p.gravity -= 0.1 * fps;
-      p.px -= p.gravity * 0.2 * fps;
-      p.pz += p.gravity * fps;
-      p.scale -= fps * 0.01;
-    },
-    color: plainColor,
-  },
+  smoke2: darkSmoke(false),
 
   smoke65: {
     texture: 'smoke',
@@ -342,16 +343,15 @@ const KINDS = {
       p.rotation = rand(360);
       p.gravity = (rand(10) + 18) * 0.1;
     },
-    update(p, f, worldTimeMs) {
+    update(p, f, frame) {
       const luminosity = p.lifeTime / 40;
 
       p.lr = p.lg = p.lb = luminosity * 0.4;
 
       p.gravity -= 0.05 * f;
-      p.px += p.gravity * Math.sin(worldTimeMs) * 0.05 * f;
+      p.px += p.gravity * (frame.wind ??= Math.sin(frame.time)) * 0.05 * f;
       p.pz += p.gravity * f;
     },
-    color: plainColor,
   },
 
   cloud21: {
@@ -369,41 +369,20 @@ const KINDS = {
       p.scale = (rand(20) + 180) * 0.01 * scale;
     },
     update(p, f) {
-      if (p.lifeTime <= 0) {
-        p.live = false;
-      } else if (p.lifeTime > 50) {
+      if (p.lifeTime > 50) {
         if (p.alpha < 1) p.alpha += f * 0.04;
         p.pz += 2 * f;
       } else {
         if (p.alpha > 0.1) p.alpha -= f * 0.005;
-        p.pz -= 1 * f;
+        p.pz -= f;
       }
+      p.lr = p.tr * p.alpha;
+      p.lg = p.tg * p.alpha;
+      p.lb = p.tb * p.alpha;
     },
-    color: (p, out) =>
-      out.set(p.lr * p.alpha, p.lg * p.alpha, p.lb * p.alpha, 1),
   },
 
-  smoke21: {
-    texture: 'smoke',
-    blend: 'subtract',
-    init(p, scale) {
-      p.lifeTime = 80;
-      p.scale = scale * (rand(64) + 64) * 0.005;
-      p.rotation = rand(360);
-      p.gravity = (rand(32) + 60) * 0.1;
-    },
-    update(p, f) {
-      const lum = p.lifeTime / 50;
-      p.lr = p.lg = p.lb = lum;
-
-      p.gravity -= 0.1 * f;
-      p.px -= p.gravity * 0.2 * f;
-      p.pz += p.gravity * f;
-      p.scale -= f * 0.01;
-    },
-    color: plainColor,
-  },
-
+  smoke21: darkSmoke(true),
   smoke22: driftingSmoke(true),
   smoke60: driftingSmoke(false),
 
@@ -417,22 +396,21 @@ const KINDS = {
       p.vz = -(rand(5) + 7);
       p.lr = p.lg = p.lb = 0.2;
     },
-    update(p, f) {
+    update(p, f, frame) {
       p.scale -= f * 0.005;
       p.vz += 0.1 * f;
 
       const gain =
         p.lifeTime < 8
-          ? Math.pow(1 / 1.2, f)
+          ? (frame.dim ??= Math.pow(1 / 1.2, f))
           : p.lifeTime > 20
-            ? Math.pow(1.1, f)
+            ? (frame.brighten ??= Math.pow(1.1, f))
             : 1;
 
       p.lr *= gain;
       p.lg *= gain;
       p.lb *= gain;
     },
-    color: plainColor,
   },
 
   spark03_24: {
@@ -472,7 +450,6 @@ const KINDS = {
 
       p.scale -= f * 0.02;
     },
-    color: plainColor,
   },
 
   /**
@@ -516,7 +493,6 @@ export function emissionsFor(
 
 const pools = new EffectSheets(POOL_SIZE, disposeEffectParticles);
 const particles: Particle[] = [];
-let worldTimeMs = 0;
 let tickObserver: Observer<Scene> | null = null;
 let scene: Scene | null = null;
 
@@ -548,14 +524,17 @@ function ensureTicking(target: Scene) {
 
   scene = target;
 
-  const color = new Color4(1, 1, 1, 1);
+  const frame: ParticleFrame = { time: 0 };
   tickObserver = target.onBeforeRenderObservable.add(() => {
     const deltaMs = target.getEngine().getDeltaTime();
-    worldTimeMs += deltaMs;
+    frame.time += deltaMs;
+    if (!particles.length) return;
+    frame.wind = frame.dim = frame.brighten = undefined;
 
     const f = Math.min(1, (deltaMs / 1000) * TICKS_PER_SECOND);
 
-    let expired = false;
+    let firstDead = particles.length;
+    let gain: number | undefined;
 
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
@@ -569,13 +548,13 @@ function ensureTicking(target: Scene) {
           p.py += p.vy * f;
           p.pz += p.vz * f;
         }
-        p.kind.update(p, f, worldTimeMs);
+        p.kind.update(p, f, frame);
       }
 
       if (!p.live || p.scale <= 0) {
         p.live = false;
         release(p.sprite, p.pool);
-        expired = true;
+        firstDead = i;
         continue;
       }
 
@@ -597,16 +576,17 @@ function ensureTicking(target: Scene) {
         sprite.cellIndex = ((p.frame % frames) + frames) % frames;
       }
 
-      p.kind.color(p, color);
-      sprite.color.copyFrom(spriteLevel(target, color));
+      gain ??= spriteGain(target);
+      sprite.color.set(p.lr * gain, p.lg * gain, p.lb * gain, 1);
     }
 
-    // Keep update and RNG order, but move survivors only once after a burst expires.
-    if (expired) {
-      let n = 0;
-      for (const particle of particles) if (particle.live) particles[n++] = particle;
-      particles.length = n;
+    // Preserve update and RNG order. Everything before the first gap lives.
+    let n = firstDead;
+    for (let i = firstDead + 1; i < particles.length; i++) {
+      const p = particles[i];
+      if (p.live) particles[n++] = p;
     }
+    if (n < particles.length) particles.length = n;
   });
 }
 
@@ -894,7 +874,6 @@ export class HeldSprites {
   readonly #owners: (Pool | null)[];
   readonly #keys: string[];
   readonly #look: HeldLook = { scale: 1, r: 1, g: 1, b: 1, rotation: 0 };
-  readonly #color = new Color4(1, 1, 1, 1);
 
   constructor(
     private readonly target: Scene,
@@ -907,7 +886,7 @@ export class HeldSprites {
 
   /** Places every sprite, or hides them all; `look(i, out)` fills point i's look. */
   update(visible: boolean, look: (i: number, out: HeldLook) => void): void {
-    const darkGain = darkCardGain(this.target);
+    let darkGain: number | undefined, gain: number | undefined;
 
     for (let i = 0; i < this.points.length; i++) {
       const point = this.points[i];
@@ -935,7 +914,7 @@ export class HeldSprites {
         this.#owners[i] = pool;
       }
 
-      sprite.isVisible = visible;
+      if (sprite.isVisible !== visible) sprite.isVisible = visible;
       if (!visible) continue;
 
       const out = this.#look;
@@ -951,9 +930,11 @@ export class HeldSprites {
 
       if (blend === 'dark') {
         const luma = 0.2126 * out.r + 0.7152 * out.g + 0.0722 * out.b;
+        darkGain ??= darkCardGain(this.target);
         sprite.color.set(0, 0, 0, Math.min(1, luma * darkGain * pool.cover));
       } else {
-        sprite.color.copyFrom(spriteLevel(this.target, this.#color.set(out.r, out.g, out.b, 1)));
+        gain ??= spriteGain(this.target);
+        sprite.color.set(out.r * gain, out.g * gain, out.b * gain, 1);
       }
     }
   }
@@ -979,5 +960,4 @@ export function disposeEffectParticles(): void {
   pools.clear();
   if (tickObserver) scene?.onBeforeRenderObservable.remove(tickObserver);
   tickObserver = scene = null;
-  worldTimeMs = 0;
 }

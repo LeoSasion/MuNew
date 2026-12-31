@@ -217,9 +217,24 @@ export class TerrainDecal {
     for (let j = 0; j < this.#cols; j++) {
       const wy = this.#lineY[j];
 
+      const row = j * this.#cols;
+      // The fixed grid pads the last edge with repeated coordinates. Copy
+      // complete rows and columns without sampling that edge a second time.
+      // Keep callbacks in their original order for decals with a tile mask.
+      if (!open && wy === this.#lineY[j - 1]) {
+        positions.copyWithin(row * 3, (row - this.#cols) * 3, row * 3);
+        uvs.copyWithin(row * 2, (row - this.#cols) * 2, row * 2);
+        continue;
+      }
+      const dv = (wy - y0) / scale - 0.5;
       for (let i = 0; i < this.#cols; i++) {
         const wx = this.#lineX[i];
-        const v = i + j * this.#cols;
+        const v = i + row;
+        if (!open && wx === this.#lineX[i - 1]) {
+          positions.copyWithin(v * 3, (v - 1) * 3, v * 3);
+          uvs.copyWithin(v * 2, (v - 1) * 2, v * 2);
+          continue;
+        }
 
         positions[v * 3 + 0] = wx;
         positions[v * 3 + 1] =
@@ -227,7 +242,6 @@ export class TerrainDecal {
         positions[v * 3 + 2] = wy;
 
         const du = (wx - x0) / scale - 0.5;
-        const dv = (wy - y0) / scale - 0.5;
 
         if (open && !open(wx, wy)) {
           uvs[v * 2 + 0] = -1;
@@ -264,29 +278,18 @@ const RIBBON_LIFETIME = 100;
 
 class Ribbon {
   readonly #mesh: Mesh;
-  readonly #material: StandardMaterial;
-  readonly #positions: Float32Array;
-  readonly #uvs: Float32Array;
-
-  readonly #tails: Float32Array;
-  #numTails = 0;
-  #due = 0;
-  #seed = true;
+  readonly #positions = new Float32Array(RIBBON_TAILS * 4 * 3);
+  readonly #uvs = new Float32Array(RIBBON_TAILS * 4 * 2);
+  #uploaded = 0;
   #textured = false;
-  #lifeTime = 0;
 
-  constructor(world: World, index: number) {
-    this.#tails = new Float32Array(RIBBON_TAILS * 4 * 3);
-
-    const quads = (RIBBON_TAILS - 1) * 2;
-
-    this.#positions = new Float32Array(quads * 4 * 3);
-    this.#uvs = new Float32Array(quads * 4 * 2);
-
+  constructor(world: World, private readonly index: number) {
+    // Adjacent quads share a cross-section with the same U and V. Keep
+    // the two strips' winding, triangle order and opposite V directions.
     const indices: number[] = [];
-    for (let q = 0; q < quads; q++) {
-      const b = q * 4;
-      indices.push(b, b + 1, b + 2, b, b + 2, b + 3);
+    for (let b = 0; b < (RIBBON_TAILS - 1) * 4; b += 4) {
+      indices.push(b + 2, b + 3, b + 7, b + 2, b + 7, b + 6);
+      indices.push(b, b + 1, b + 5, b, b + 5, b + 4);
     }
 
     const mesh = new Mesh(`moveTargetRibbon${index}`, world.scene);
@@ -302,71 +305,47 @@ class Ribbon {
     mesh.alwaysSelectAsActiveMesh = true;
     mesh.setEnabled(false);
 
-    mesh.material = this.#material = createAdditiveMaterial(
-      world.scene,
-      `moveTargetRibbon${index}Material`
-    );
-
-    this.#material.emissiveColor.set(YELLOW[0], YELLOW[1], YELLOW[2]);
-
+    const material = createAdditiveMaterial(world.scene, `moveTargetRibbon${index}Material`);
+    material.emissiveColor.set(...YELLOW);
+    mesh.material = material;
     excludeFromGlow(world, mesh);
-
     this.#mesh = mesh;
 
     void loadEffectTexture(world.scene, FLARE01).then(texture => {
-      // Straight-alpha decals (blood, footprints) need the texture flagged,
-      // otherwise useAlphaFromDiffuseTexture is ignored and the black
-      // background of the TGA is drawn.
-      texture.hasAlpha = this.#material.alphaMode === Constants.ALPHA_COMBINE;
-      this.#material.diffuseTexture = texture;
+      if (mesh.isDisposed()) return;
+      texture.hasAlpha = material.alphaMode === Constants.ALPHA_COMBINE;
+      material.diffuseTexture = texture;
       this.#textured = true;
+    }).catch(error => {
+      if (!mesh.isDisposed()) console.warn('[effects] ribbon texture unavailable', FLARE01, error);
     });
   }
 
   reset(): void {
-    this.#numTails = 0;
-    this.#due = 0;
-    this.#seed = true;
-    this.#lifeTime = RIBBON_LIFETIME;
+    this.#uploaded = 0;
     this.#mesh.setEnabled(false);
   }
 
-  update(
-    f: number,
-    worldTimeMs: number,
-    index: number,
-    centre: Vector3,
-    yaw: number
-  ): void {
-    if (this.#lifeTime <= 0) return;
+  update(segments: number, sample: boolean, time: number, centre: Vector3, ax: number, az: number): void {
+    if (sample) this.#pushTail(time, centre, ax, az, segments === 1);
+    // A late texture must publish the retained trail even between samples.
+    if (!this.#textured || !segments || (!sample && this.#uploaded)) return;
+    this.#mesh.updateVerticesData('position', this.#positions);
+    if (this.#uploaded === segments) return;
 
-    this.#lifeTime -= f;
-
-    if (this.#lifeTime <= 0) {
-      this.#mesh.setEnabled(false);
-      return;
+    for (let j = 0; j <= segments; j++) {
+      const u = (segments - j) / (RIBBON_TAILS - 1);
+      const i = j * 8;
+      this.#uvs[i] = this.#uvs[i + 2] = this.#uvs[i + 4] = this.#uvs[i + 6] = u;
+      this.#uvs[i + 3] = this.#uvs[i + 5] = 1;
     }
-
-    this.#due += f;
-
-    if (this.#due > 4) this.#due = 4;
-
-    while (this.#due >= 1) {
-      this.#due -= 1;
-      this.#pushTail(worldTimeMs, index, centre, yaw);
-    }
-
-    this.#rebuild();
+    this.#mesh.updateVerticesData('uv', this.#uvs);
+    if (!this.#uploaded) this.#mesh.setEnabled(true);
+    this.#uploaded = segments;
   }
 
-  #pushTail(
-    worldTimeMs: number,
-    index: number,
-    centre: Vector3,
-    yaw: number
-  ): void {
-    let frame = Math.trunc(worldTimeMs / 40);
-    frame = (index % 2 ? frame : -frame) + index * 53731;
+  #pushTail(time: number, centre: Vector3, ax: number, az: number, seed: boolean): void {
+    const frame = (this.index % 2 ? time : -time) + this.index * 53731;
 
     const speed0 = 0.048;
     const speed1 = 0.0613;
@@ -388,19 +367,9 @@ class Ribbon {
     const pz = centre.z + (dirY * 20) / TILE_CM;
     const py = centre.y + (10 + 100 + dirZ * 40) / TILE_CM;
 
-    const tails = this.#tails;
-
-    if (!this.#seed) {
-      this.#numTails = Math.min(this.#numTails + 1, RIBBON_TAILS - 1);
-
-      tails.copyWithin(12, 0, this.#numTails * 12);
-    }
-
-    const half = RIBBON_SCALE * 0.5;
-
-    const ax = (half * Math.cos(yaw)) / TILE_CM;
-    const az = (half * Math.sin(yaw)) / TILE_CM;
-    const ay = half / TILE_CM;
+    const tails = this.#positions;
+    if (!seed) tails.copyWithin(12, 0);
+    const ay = RIBBON_SCALE * 0.5 / TILE_CM;
 
     tails[0] = px - ax;
     tails[1] = py;
@@ -418,78 +387,34 @@ class Ribbon {
     tails[10] = py + ay;
     tails[11] = pz;
 
-    if (this.#seed) {
-      for (let j = 1; j < RIBBON_TAILS; j++) {
-        tails.copyWithin(j * 12, 0, 12);
-      }
-
-      this.#numTails = 1;
-      this.#seed = false;
-    }
-  }
-
-  #rebuild(): void {
-    const segments = this.#textured ? this.#numTails : 0;
-
-    if (segments <= 0) {
-      this.#mesh.setEnabled(false);
-      return;
-    }
-
-    const tails = this.#tails;
-    const positions = this.#positions;
-    const uvs = this.#uvs;
-
-    let v = 0;
-
-    const emit = (tail: number, corner: number, u: number, vCoord: number) => {
-      const t = (tail * 4 + corner) * 3;
-
-      positions[v * 3 + 0] = tails[t + 0];
-      positions[v * 3 + 1] = tails[t + 1];
-      positions[v * 3 + 2] = tails[t + 2];
-
-      uvs[v * 2 + 0] = u;
-      uvs[v * 2 + 1] = vCoord;
-
-      v++;
-    };
-
-    for (let j = 0; j < segments; j++) {
-      const u1 = (segments - j) / (RIBBON_TAILS - 1);
-      const u2 = (segments - (j + 1)) / (RIBBON_TAILS - 1);
-
-      emit(j, 2, u1, 1);
-      emit(j, 3, u1, 0);
-      emit(j + 1, 3, u2, 0);
-      emit(j + 1, 2, u2, 1);
-
-      emit(j, 0, u1, 0);
-      emit(j, 1, u1, 1);
-      emit(j + 1, 1, u2, 1);
-      emit(j + 1, 0, u2, 0);
-    }
-
-    for (; v < positions.length / 3; v++) {
-      positions[v * 3 + 0] = positions[(v - 1) * 3 + 0];
-      positions[v * 3 + 1] = positions[(v - 1) * 3 + 1];
-      positions[v * 3 + 2] = positions[(v - 1) * 3 + 2];
-    }
-
-    this.#mesh.updateVerticesData('position', positions);
-    this.#mesh.updateVerticesData('uv', uvs);
-    this.#mesh.setEnabled(true);
+    // Duplicating the last section leaves every unused triangle degenerate.
+    if (seed) for (let i = 12; i < tails.length; i += 12) tails.copyWithin(i, 0, 12);
   }
 }
 
-type Pin1 = {
-  live: boolean;
-  lifeTime: number;
-  scale: number;
-  alpha: number;
-  light: [number, number, number];
-  decal: TerrainDecal;
-};
+class Flash {
+  lifeTime = 0;
+  scale = 0;
+  alpha = 1;
+  readonly light: [number, number, number] = [...ORANGE];
+
+  reset(ticks: number, scale: number): void {
+    this.lifeTime = ticks;
+    this.scale = scale;
+    this.alpha = 1;
+    for (let i = 0; i < 3; i++) this.light[i] = ORANGE[i];
+  }
+
+  step(f: number): boolean {
+    if (this.lifeTime <= 10) {
+      this.alpha = Math.max(0, this.alpha - 0.05 * f);
+      const gain = Math.pow(this.alpha, f);
+      for (let i = 0; i < 3; i++) this.light[i] *= gain;
+    }
+    this.lifeTime -= f;
+    return this.lifeTime > 0;
+  }
+}
 
 export class MoveTargetEffect {
   readonly #world: World;
@@ -509,25 +434,21 @@ export class MoveTargetEffect {
   #modelLight: Vector3 | null = null;
   #modelLoading = false;
 
-  #pin2Live = false;
-  #pin2LifeTime = 0;
-  #pin2Scale = 0;
-  #pin2Alpha = 1;
+  readonly #pin2 = new Flash();
   #pin2Growing = false;
-  readonly #pin2Light: [number, number, number] = [...ORANGE];
   readonly #pin2Decal: TerrainDecal;
-
-  #ringLive = false;
-  #ringLifeTime = 0;
-  #ringScale = 0;
-  #ringAlpha = 1;
-  readonly #ringHeadAngle: [number, number, number] = [0, 0, 0];
+  readonly #ring = new Flash();
+  #ringAngle = 0;
   readonly #ringLight: [number, number, number] = [...ORANGE];
   readonly #ringDecals: readonly [TerrainDecal, TerrainDecal];
-
-  readonly #pin1: readonly Pin1[];
+  readonly #pin1: readonly { flash: Flash; decal: TerrainDecal }[];
 
   readonly #ribbons: readonly Ribbon[];
+  #ribbonLife = 0;
+  #ribbonDue = 0;
+  #segments = 0;
+  #ax = 0;
+  #az = 0;
 
   constructor(world: World) {
     this.#world = world;
@@ -540,11 +461,7 @@ export class MoveTargetEffect {
     ];
 
     this.#pin1 = [0, 1, 2].map(i => ({
-      live: false,
-      lifeTime: 0,
-      scale: 0,
-      alpha: 1,
-      light: [...ORANGE] as [number, number, number],
+      flash: new Flash(),
       decal: new TerrainDecal(world, `moveTargetPin1_${i}`, CURSORPIN1, 1.2),
     }));
 
@@ -568,31 +485,20 @@ export class MoveTargetEffect {
 
     this.#loadModel();
 
-    this.#pin2Live = true;
-    this.#pin2LifeTime = 30;
-    this.#pin2Scale = 1.8;
-    this.#pin2Alpha = 1;
+    this.#pin2.reset(30, 1.8);
     this.#pin2Growing = false;
-    this.#pin2Light[0] = ORANGE[0];
-    this.#pin2Light[1] = ORANGE[1];
-    this.#pin2Light[2] = ORANGE[2];
-
-    this.#ringLive = true;
-    this.#ringLifeTime = 24;
-    this.#ringScale = 0.8;
-    this.#ringAlpha = 1;
-    this.#ringHeadAngle[0] = 0;
-    this.#ringHeadAngle[1] = 0;
-    this.#ringHeadAngle[2] = 0;
-    this.#ringLight[0] = ORANGE[0];
-    this.#ringLight[1] = ORANGE[1];
-    this.#ringLight[2] = ORANGE[2];
-
-    for (const pin of this.#pin1) {
-      pin.live = false;
-      pin.decal.hide();
+    this.#ring.reset(24, 0.8);
+    this.#ringAngle = 0;
+    for (const { flash, decal } of this.#pin1) {
+      flash.lifeTime = 0;
+      decal.hide();
     }
 
+    const half = RIBBON_SCALE * 0.5;
+    this.#ax = (half * Math.cos(yaw)) / TILE_CM;
+    this.#az = (half * Math.sin(yaw)) / TILE_CM;
+    this.#ribbonLife = RIBBON_LIFETIME;
+    this.#ribbonDue = this.#segments = 0;
     for (const ribbon of this.#ribbons) ribbon.reset();
   }
 
@@ -666,150 +572,67 @@ export class MoveTargetEffect {
   }
 
   #updatePin2(f: number): void {
-    if (!this.#pin2Live) return;
+    const pin = this.#pin2;
+    if (pin.lifeTime <= 0) return;
+    if (pin.scale >= 1.8) this.#pin2Growing = false;
+    else if (pin.scale <= 0.8) this.#pin2Growing = true;
+    pin.scale += (this.#pin2Growing ? 0.15 : -0.15) * f;
 
-    if (this.#pin2Scale >= 1.8) this.#pin2Growing = false;
-    else if (this.#pin2Scale <= 0.8) this.#pin2Growing = true;
-
-    this.#pin2Scale += (this.#pin2Growing ? 0.15 : -0.15) * f;
-
-    if (this.#pin2LifeTime <= 10) {
-      this.#pin2Alpha -= 0.05 * f;
-      if (this.#pin2Alpha < 0) this.#pin2Alpha = 0;
-
-      const gain = Math.pow(this.#pin2Alpha, f);
-      this.#pin2Light[0] *= gain;
-      this.#pin2Light[1] *= gain;
-      this.#pin2Light[2] *= gain;
-    }
-
-    this.#pin2LifeTime -= f;
-
-    if (this.#pin2LifeTime <= 0) {
-      this.#pin2Live = false;
-      this.#pin2Decal.hide();
-      return;
-    }
-
-    this.#pin2Decal.draw(
-      this.#world,
-      this.#position.x,
-      this.#position.z,
-      this.#pin2Scale,
-      0,
-      this.#pin2Light
-    );
+    if (!pin.step(f)) return this.#pin2Decal.hide();
+    this.#pin2Decal.draw(this.#world, this.#position.x, this.#position.z, pin.scale, 0, pin.light);
   }
 
   #updateRing(f: number): void {
-    if (!this.#ringLive) return;
-
-    this.#ringHeadAngle[0] += 2 * f;
-    this.#ringHeadAngle[1] -= 2 * f;
-    this.#ringHeadAngle[2] += 2 * f;
-
-    if (this.#ringLifeTime <= 10) {
-      this.#ringAlpha -= 0.05 * f;
-      if (this.#ringAlpha < 0) this.#ringAlpha = 0;
-
-      const gain = Math.pow(this.#ringAlpha, f);
-      this.#ringLight[0] *= gain;
-      this.#ringLight[1] *= gain;
-      this.#ringLight[2] *= gain;
-    }
-
-    this.#ringLifeTime -= f;
-
-    if (this.#ringLifeTime <= 0) {
-      this.#ringLive = false;
-      this.#ringDecals[0].hide();
-      this.#ringDecals[1].hide();
+    const ring = this.#ring;
+    if (ring.lifeTime <= 0) return;
+    this.#ringAngle += 2 * f;
+    const [inner, outer] = this.#ringDecals;
+    if (!ring.step(f)) {
+      inner.hide();
+      outer.hide();
       return;
     }
-
-    const light: [number, number, number] = [
-      this.#ringLight[0] * this.#ringAlpha,
-      this.#ringLight[1] * this.#ringAlpha,
-      this.#ringLight[2] * this.#ringAlpha,
-    ];
-
-    this.#ringDecals[0].draw(
-      this.#world,
-      this.#position.x,
-      this.#position.z,
-      this.#ringScale,
-      this.#ringHeadAngle[1],
-      light
-    );
-
-    this.#ringDecals[1].draw(
-      this.#world,
-      this.#position.x,
-      this.#position.z,
-      this.#ringScale * 1.2,
-      this.#ringHeadAngle[2],
-      light
-    );
+    const { x, z } = this.#position;
+    const light = this.#ringLight;
+    for (let i = 0; i < 3; i++) light[i] = ring.light[i] * ring.alpha;
+    inner.draw(this.#world, x, z, ring.scale, -this.#ringAngle, light);
+    outer.draw(this.#world, x, z, ring.scale * 1.2, this.#ringAngle, light);
   }
 
   #spawnPin1(): void {
-    const pin = this.#pin1.find(p => !p.live);
-    if (!pin) return;
-
-    pin.live = true;
-    pin.lifeTime = 20;
-    pin.scale = 1.2;
-    pin.alpha = 1;
-    pin.light[0] = ORANGE[0];
-    pin.light[1] = ORANGE[1];
-    pin.light[2] = ORANGE[2];
+    this.#pin1.find(pin => pin.flash.lifeTime <= 0)?.flash.reset(20, 1.2);
   }
 
   #updatePin1(f: number): void {
-    for (const pin of this.#pin1) {
-      if (!pin.live) continue;
-
-      pin.scale -= 0.04 * f;
-
-      if (pin.lifeTime <= 10) {
-        pin.alpha -= 0.05 * f;
-        if (pin.alpha < 0) pin.alpha = 0;
-
-        const gain = Math.pow(pin.alpha, f);
-        pin.light[0] *= gain;
-        pin.light[1] *= gain;
-        pin.light[2] *= gain;
+    for (const { flash, decal } of this.#pin1) {
+      if (flash.lifeTime <= 0) continue;
+      flash.scale -= 0.04 * f;
+      if (!flash.step(f) || flash.scale <= 0.2) {
+        flash.lifeTime = 0;
+        decal.hide();
+      } else {
+        decal.draw(this.#world, this.#position.x, this.#position.z, flash.scale, 0, flash.light);
       }
-
-      pin.lifeTime -= f;
-
-      if (pin.scale <= 0.2 || pin.lifeTime <= 0) {
-        pin.live = false;
-        pin.decal.hide();
-        continue;
-      }
-
-      pin.decal.draw(
-        this.#world,
-        this.#position.x,
-        this.#position.z,
-        pin.scale,
-        0,
-        pin.light
-      );
     }
   }
 
   #updateRibbons(f: number): void {
-    for (let i = 0; i < this.#ribbons.length; i++) {
-      this.#ribbons[i].update(
-        f,
-        this.#worldTimeMs,
-        i,
-        this.#position,
-        this.#yaw
-      );
+    if (this.#ribbonLife <= 0) return;
+    this.#ribbonLife -= f;
+    if (this.#ribbonLife <= 0) {
+      for (const ribbon of this.#ribbons) ribbon.reset();
+      return;
     }
+    // All four trails are born together. The frame step is capped at one tick.
+    this.#ribbonDue += f;
+    const sample = this.#ribbonDue >= 1;
+    if (sample) {
+      this.#ribbonDue--;
+      this.#segments = Math.min(this.#segments + 1, RIBBON_TAILS - 1);
+    }
+    const time = Math.trunc(this.#worldTimeMs / 40);
+    for (const ribbon of this.#ribbons)
+      ribbon.update(this.#segments, sample, time, this.#position, this.#ax, this.#az);
   }
 
   #loadModel(): void {
