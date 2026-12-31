@@ -67,3 +67,16 @@ test('optional actors can still time out on installed terrain', () => {
   assert.equal(store.sceneLoading, false);
   assert.equal(store.progress, 1);
 });
+
+test('a completion just before 30s leaves time to stage the hero', () => {
+  const { world, store, handlers, tick } = setup();
+  tick(29.9);
+  world.terrain = { map: 1 };
+  store.ready = false;
+  handlers.warpCompleted({ map: 1 });
+  tick(0.5);
+  assert.equal(store.sceneLoading, true);
+  store.ready = true;
+  tick(0.5);
+  assert.equal(store.sceneLoading, false);
+});

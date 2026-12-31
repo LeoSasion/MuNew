@@ -1523,7 +1523,7 @@ index 8628ab8c..a61993c5 100644
      },
    };
 diff --git a/src/ecs/systems/sceneReadySystem.ts b/src/ecs/systems/sceneReadySystem.ts
-index 01af7e4a..ac8e74c6 100644
+index 01af7e4a..41bc359c 100644
 --- a/src/ecs/systems/sceneReadySystem.ts
 +++ b/src/ecs/systems/sceneReadySystem.ts
 @@ -1,5 +1,5 @@
@@ -1533,22 +1533,23 @@ index 01af7e4a..ac8e74c6 100644
 +import { onWorldEvent } from '../worldEvents';
  import { isStaged, sceneHeld } from '../../common/sceneGate';
  import { packRepaintsPending } from '../../common/texturePacks';
-@@ -47,9 +47,12 @@ export const SceneReadySystem: ISystemFactory = world => {
+@@ -47,9 +47,13 @@ export const SceneReadySystem: ISystemFactory = world => {
    };
 
 -  EventBus.on('warpCompleted', () => {
 +  onWorldEvent(world, 'warpCompleted', ({ map }) => {
 +    if (map !== world.mapIndex) return;
      mapLoaded = true;
-+    // Give actors their staging window after a slow download or retry.
-+    if (waited >= MAX_WAIT_SECONDS) waited = 0;
++    // Credit time already shown towards the minimum, without spending
++    // the actor staging budget on downloading the map.
++    waited = Math.min(waited, MIN_SHOW_SECONDS);
    });
 
 -  EventBus.on('requestWarp', () => {
 +  onWorldEvent(world, 'requestWarp', () => {
      mapLoaded = false;
      waited = 0;
-@@ -95,4 +98,11 @@ export const SceneReadySystem: ISystemFactory = world => {
+@@ -95,4 +99,11 @@ export const SceneReadySystem: ISystemFactory = world => {
        waited += deltaTime;
 
 +      // Only the loader can finish or retry a map. The old terrain can
@@ -1560,7 +1561,7 @@ index 01af7e4a..ac8e74c6 100644
 +
        if (waited > MAX_WAIT_SECONDS) {
          const stuck: string[] = [];
-@@ -119,9 +129,4 @@ export const SceneReadySystem: ISystemFactory = world => {
+@@ -119,9 +130,4 @@ export const SceneReadySystem: ISystemFactory = world => {
        }
 
 -      if (!mapLoaded || !world.terrain) {
