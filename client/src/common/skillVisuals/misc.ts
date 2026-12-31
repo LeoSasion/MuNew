@@ -637,55 +637,49 @@ const darkPhoenix = (n: number, feet: Vector3, c: SkillContext, graded = false):
   }
 };
 
-/**
- * Hydra, tick 1 (ZzzCharacter.cpp:1903-1929): 9 BITMAP_BOSS_LASER sub0 from +50 cm at yaw + 60, + 100 ... + 380, a
- * full ring. Each is a row of 20 Spark03 cards of Scale 16 (5.12 tiles) 50 cm apart along its heading, for 20
- * ticks, and lights the ground under every card (ZzzEffect.cpp:978-996, :8967-9003).
- */
-const hydra = (n: number, feet: Vector3, c: SkillContext, graded = false): void => {
-  if (n !== 1) return;
-  if (graded) {
-    hydraGraded(feet, c);
-    return;
-  }
-  const yaw = entityYaw(c.caster);
-  for (let i = 1; i <= 9; i++) {
-    const f = forwardOf(yaw + (20 + 40 * i) * DEG);
-    for (let k = 0; k < 20; k++) {
-      const p = new Vector3(feet.x + f.x * cm(50) * k, feet.y + cm(50), feet.z + f.z * cm(50) * k);
-      effects.spawn('sprite', c.scene, p, { texture: TEX.spark3, colour: BOSS_LASER_TINT, size: cm(32) * 16, seconds: ticks(20), fadeTail: 0 });
-    }
-    for (const k of [5, 15]) lighting.flash(c.scene, BOSS_LASER_LIGHT, { position: { x: feet.x + f.x * cm(50) * k, y: feet.y, z: feet.z + f.z * cm(50) * k } });
-  }
-};
-
 /** A laser's light: along the middle of its 9.5 tiles, reaching both ends, for its 20 ticks. */
 const HYDRA_BEAM_LIGHT = effectLight(BOSS_LASER_TINT, 3, ticks(20), { release: ticks(6) });
 
 /**
+ * Hydra, tick 1 (ZzzCharacter.cpp:1903-1929): 9 BITMAP_BOSS_LASER sub0 from +50 cm at yaw + 60, + 100 ... + 380, a
+ * full ring. Each is a row of 20 Spark03 cards of Scale 16 (5.12 tiles) 50 cm apart along its heading, for 20
+ * ticks, and lights the ground under every card (ZzzEffect.cpp:978-996, :8967-9003).
+ *
  * Graded Hydra: the same nine lasers of 20 Spark03 cards, but each card 3 tiles and at 0.22 of the tint so the
  * ring reads as nine beams instead of one white disc (180 5-tile cards clip under the bloom), a straight
  * JointLaser core down each, a flash where they leave the body, and one light per beam.
  */
-function hydraGraded(feet: Vector3, c: SkillContext): void {
+const hydra = (n: number, feet: Vector3, c: SkillContext, graded = false): void => {
+  if (n !== 1) return;
+  const card = {
+    texture: TEX.spark3,
+    colour: graded ? scaleRGB(BOSS_LASER_TINT, 0.22) : BOSS_LASER_TINT,
+    size: graded ? 3 : cm(32) * 16,
+    seconds: ticks(20),
+    fadeTail: graded ? 0.3 : 0,
+  };
   const yaw = entityYaw(c.caster);
-  const halo = scaleRGB(BOSS_LASER_TINT, 0.22);
   for (let i = 1; i <= 9; i++) {
     const f = forwardOf(yaw + (20 + 40 * i) * DEG);
     for (let k = 0; k < 20; k++) {
       const p = new Vector3(feet.x + f.x * cm(50) * k, feet.y + cm(50), feet.z + f.z * cm(50) * k);
-      effects.spawn('sprite', c.scene, p, { texture: TEX.spark3, colour: halo, size: 3, seconds: ticks(20), fadeTail: 0.3 });
+      effects.spawn('sprite', c.scene, p, card);
+    }
+    if (!graded) {
+      for (const k of [5, 15]) lighting.flash(c.scene, BOSS_LASER_LIGHT, { position: { x: feet.x + f.x * cm(50) * k, y: feet.y, z: feet.z + f.z * cm(50) * k } });
+      continue;
     }
     const root = new Vector3(feet.x + f.x * cm(40), feet.y + cm(50), feet.z + f.z * cm(40));
     const tip = new Vector3(feet.x + f.x * cm(50) * 19, feet.y + cm(50), feet.z + f.z * cm(50) * 19);
     effects.spawn('joint', c.scene, root, { to: tip, jitter: 0, segments: 2, width: 0.7, colour: [0.6, 0.8, 1], texture: TEX.jointLaser, seconds: ticks(20), fadeTail: 0.3 });
     effects.spawn('sprite', c.scene, tip, { texture: TEX.flareBlue, colour: [0.4, 0.6, 1], size: 1.4, seconds: ticks(20), fadeTail: 0.3 });
-    lightHere(HYDRA_BEAM_LIGHT)(new Vector3(feet.x + f.x * cm(50) * 10, feet.y, feet.z + f.z * cm(50) * 10), c);
+    lighting.flash(c.scene, HYDRA_BEAM_LIGHT, { position: { x: feet.x + f.x * cm(50) * 10, y: feet.y, z: feet.z + f.z * cm(50) * 10 } });
   }
+  if (!graded) return;
   const core = new Vector3(feet.x, feet.y + cm(50), feet.z);
   effects.spawn('sprite', c.scene, core, { texture: TEX.flareBlue, colour: [0.45, 0.65, 1], size: 2.2, growFrom: 0.4, seconds: ticks(20), fadeTail: 0.5 });
   effects.spawn('particles', c.scene, core, { recipe: BLUE_SPARKS, count: 20 });
-}
+};
 
 /**
  * Death Gorgon, tick 1 (ZzzCharacter.cpp:1956-1970): 18 MODEL_FIRE sub1 at Angle (0, 0, i * 20) and SOUND_METEORITE01.

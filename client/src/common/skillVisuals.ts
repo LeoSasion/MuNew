@@ -520,7 +520,7 @@ function runTravel(row: SkillVisual, ctx: SkillContext, target: Entity): void {
   } else {
     // Leave from just in front of the hands, like the original's offset along the facing.
     const to = entityPos(target, IMPACT_HEIGHT, new Vector3());
-    const dir = to.subtract(from).normalize();
+    const dir = to.subtractInPlace(from).normalize();
     from.addInPlace(dir.scaleInPlace(0.4));
   }
   shoot(ctx.scene, from, ctx.base, {
@@ -625,6 +625,7 @@ const LAUNCHER_ARROWS: Partial<Record<number, { model: string; colour: RGB }>> =
 /** `ArrowPos`: the shot leaves 135 cm up and 60 cm ahead of the shooter. */
 const BOW_MUZZLE_HEIGHT = cm(135);
 const BOW_MUZZLE_FORWARD = cm(60);
+const PLAIN_ARROW = { model: MODEL.arrow, colour: RGBS.steel };
 
 /** The Aquagold Crossbow's bolt bursts where it lands (`CreateBomb`). */
 const ARROW_BURST = bomb(RGBS.fire);
@@ -644,19 +645,17 @@ export function playBowShotVisual(scene: Scene, shooter: Entity, target: Entity)
   const launcher = combat.equippedLauncher(weaponsOf(shooter));
   if (!launcher || entityGone(shooter) || entityGone(target)) return;
 
-  const shot = LAUNCHER_ARROWS[launcher.num] ?? { model: MODEL.arrow, colour: RGBS.steel };
+  const shot = LAUNCHER_ARROWS[launcher.num] ?? PLAIN_ARROW;
   const from = entityPos(shooter, BOW_MUZZLE_HEIGHT, new Vector3());
   const to = entityPos(target, IMPACT_HEIGHT, new Vector3());
-  from.addInPlace(to.subtract(from).normalize().scaleInPlace(BOW_MUZZLE_FORWARD));
+  from.addInPlace(to.subtractInPlace(from).normalize().scaleInPlace(BOW_MUZZLE_FORWARD));
 
-  const ctx = contextFor(scene, shooter, target);
+  const ctx = shot.model === MODEL.arrowBomb ? contextFor(scene, shooter, target) : null;
 
   shoot(scene, from, 0, {
     ...arrow(shot.model, shot.colour),
     to: followEntity(target, IMPACT_HEIGHT),
-    ...(shot.model === MODEL.arrowBomb
-      ? { onArrive: (at: Vector3) => ARROW_BURST(at, ctx) }
-      : {}),
+    ...(ctx && { onArrive: (at: Vector3) => ARROW_BURST(at, ctx) }),
   });
 }
 

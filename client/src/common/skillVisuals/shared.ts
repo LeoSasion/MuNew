@@ -383,9 +383,11 @@ export const streamerFan = (
 ): Step => (at, c) => {
   const base = entityYaw(c.caster);
   const pitch = o.pitch ?? 0;
+  const horizontal = Math.cos(pitch);
+  const up = Math.sin(pitch);
   for (let i = 0; i < n; i++) {
-    const f = forwardOf(base + i * step);
-    const heading = new Vector3(f.x * Math.cos(pitch), Math.sin(pitch), f.z * Math.cos(pitch));
+    const yaw = base + i * step;
+    const heading = new Vector3(Math.sin(yaw) * horizontal, up, -Math.cos(yaw) * horizontal);
     effects.spawn('joint', c.scene, at, { ...o, heading });
   }
 };
