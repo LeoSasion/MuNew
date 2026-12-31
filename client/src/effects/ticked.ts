@@ -42,7 +42,7 @@ import {
   type RGB,
   type SheetCells,
 } from './core';
-import { addEffectGlow, releaseEffectGlow } from './glow';
+import { addEffectGlow, dropEffectGlow, releaseEffectGlow } from './glow';
 import type { EffectHandle } from './layer';
 
 // ---- 1. tuning -------------------------------------------------------------
@@ -156,9 +156,6 @@ export function tickedCount(): number {
   return live.size;
 }
 
-/** Batch meshes waiting for reuse, by texture, tint, length, faces and batch size. */
-const pools = new Map<Scene, Map<string, Batch[]>>();
-
 function copy3(src: Float32Array, s: number, dst: Float32Array, d: number): void {
   dst[d] = src[s];
   dst[d + 1] = src[s + 1];
@@ -213,7 +210,7 @@ class Slot implements TailStrip {
   }
 }
 
-/** Dynamic strips and ribbons share one indexed quad layout. */
+/** Strips have per-face gain. Ribbons can share both vertices at each joint. */
 class QuadMesh {
   readonly mesh: Mesh;
   protected readonly positions: Float32Array;
@@ -226,21 +223,25 @@ class QuadMesh {
     readonly key: string,
     opts: StripOptions | RibbonOptions,
     name: 'fxTicked' | 'fxTickedRibbon',
-    verts: number
+    quads: number
   ) {
+    const ribbon = name === 'fxTickedRibbon';
+    const verts = ribbon ? (quads + 1) * 2 : quads * 4;
     this.positions = new Float32Array(verts * 3);
     this.uvs = new Float32Array(verts * 2);
     this.colors = new Float32Array(verts * 4);
     const normals = new Float32Array(verts * 3);
-    const indices = new Uint16Array((verts / 4) * 6);
-    for (let q = 0; q < verts / 4; q++) {
-      const v = q * 4;
+    const indices = new Uint16Array(quads * 6);
+    for (let q = 0; q < quads; q++) {
+      // Ribbons store top/bottom pairs. Keep the original diagonal and winding
+      // (first top, first bottom, second bottom, second top).
+      const v = q * (ribbon ? 2 : 4);
       indices[q * 6] = v;
       indices[q * 6 + 1] = v + 1;
-      indices[q * 6 + 2] = v + 2;
+      indices[q * 6 + 2] = v + (ribbon ? 3 : 2);
       indices[q * 6 + 3] = v;
-      indices[q * 6 + 4] = v + 2;
-      indices[q * 6 + 5] = v + 3;
+      indices[q * 6 + 4] = v + (ribbon ? 3 : 2);
+      indices[q * 6 + 5] = v + (ribbon ? 2 : 3);
     }
     for (let v = 0; v < verts; v++) normals[v * 3 + 1] = 1;
     // Preserve the original setup bounds used for transparent sorting.
@@ -274,11 +275,11 @@ class QuadMesh {
     this.mesh = mesh;
   }
 
-  protected submit(verts: number): void {
+  protected submit(verts: number, quads = verts / 4): void {
     const mesh = this.mesh;
     mesh.isVisible = verts > 0 && !!this.material.diffuseTexture;
     if (!mesh.isVisible) return;
-    mesh.subMeshes[0].indexCount = (verts / 4) * 6;
+    mesh.subMeshes[0].indexCount = quads * 6;
     // Keep the full arrays attached to Babylon for pool reuse and device
     // recovery. Only the dense prefix referenced by this draw crosses the bus.
     uploadPrefix(mesh, VertexBuffer.PositionKind, this.positions, verts * 3);
@@ -303,7 +304,7 @@ class Batch extends QuadMesh {
     // Corner pairs per face: RENDER_FACE_ONE draws 2/3, RENDER_FACE_TWO 0/1.
     const corners = faces === 'both' ? [2, 0] : faces === 'upright' ? [2] : [0];
     const count = Math.max(1, opts.batch ?? 1);
-    super(scene, key, opts, 'fxTicked', count * (opts.maxTails - 1) * corners.length * 4);
+    super(scene, key, opts, 'fxTicked', count * (opts.maxTails - 1) * corners.length);
     this.#faces = corners;
     for (let i = 0; i < count; i++) this.slots.push(new Slot(this, opts.maxTails));
   }
@@ -382,46 +383,14 @@ function batchKey(o: StripOptions): string {
   return `${o.texture}|${colourKey(o.colour ?? WHITE)}|${o.maxTails}|${o.faces ?? 'both'}|${o.batch ?? 1}`;
 }
 
-function acquireBatch(scene: Scene, opts: StripOptions): Batch {
-  const key = batchKey(opts);
-  const pool = pools.get(scene)?.get(key);
-  let b = pool?.pop();
-  while (b && b.mesh.isDisposed()) b = pool?.pop();
-  if (b) {
-    b.mesh.setEnabled(true);
-    return b;
-  }
-  return new Batch(scene, key, opts);
-}
-
-function releaseBatch(scene: Scene, b: Batch): void {
-  for (const s of b.slots) s.used = false;
-  b.mesh.setEnabled(false);
-  let byKey = pools.get(scene);
-  if (!byKey) {
-    byKey = new Map();
-    pools.set(scene, byKey);
-  }
-  let pool = byKey.get(b.key);
-  if (!pool) {
-    pool = [];
-    byKey.set(b.key, pool);
-  }
-  pool.push(b);
-}
-
 /** One object blur and its mesh (`RenderObjectBlurs` / `RenderBlurSegment`). */
 class RibbonMesh extends QuadMesh implements Ribbon {
   number = 0;
   light = 1;
   readonly #max: number;
-  readonly #p1: Float32Array;
-  readonly #p2: Float32Array;
   constructor(scene: Scene, key: string, opts: RibbonOptions) {
-    super(scene, key, opts, 'fxTickedRibbon', (opts.maxSamples - 1) * 4);
+    super(scene, key, opts, 'fxTickedRibbon', opts.maxSamples - 1);
     this.#max = opts.maxSamples;
-    this.#p1 = new Float32Array(this.#max * 3);
-    this.#p2 = new Float32Array(this.#max * 3);
   }
 
   reset(): void {
@@ -430,92 +399,86 @@ class RibbonMesh extends QuadMesh implements Ribbon {
   }
 
   add(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number): void {
-    const n = Math.min(this.number, this.#max - 1);
-    this.#p1.copyWithin(3, 0, n * 3);
-    this.#p2.copyWithin(3, 0, n * 3);
-    this.#p1[0] = x1;
-    this.#p1[1] = y1;
-    this.#p1[2] = z1;
-    this.#p2[0] = x2;
-    this.#p2[1] = y2;
-    this.#p2[2] = z2;
+    // The CPU position buffer is the sample history, newest pair first.
+    const p = this.positions;
+    p.copyWithin(6, 0, this.number * 6);
+    p[0] = x1;
+    p[1] = y1;
+    p[2] = z1;
+    p[3] = x2;
+    p[4] = y2;
+    p[5] = z2;
     this.number = Math.min(this.number + 1, this.#max - 1);
   }
 
   age(): void {
     this.number = Math.max(this.number - 1, 0);
-    this.#p1.copyWithin(3, 0, this.number * 3);
-    this.#p2.copyWithin(3, 0, this.number * 3);
+    this.positions.copyWithin(6, 0, this.number * 6);
   }
 
   commit(): void {
     if (!this.material.diffuseTexture || this.number < 2) return this.submit(0);
     const n = this.number;
-    const pos = this.positions;
     const uv = this.uvs;
     const col = this.colors;
-    const p1 = this.#p1;
-    const p2 = this.#p2;
-    for (let j = 0, v = 0; j < n - 1; j++, v += 4) {
-      // firstTop, firstBottom, secondBottom, secondTop (ZzzEffectBlurSpark.cpp:105-114)
-      copy3(p1, j * 3, pos, v * 3);
-      copy3(p2, j * 3, pos, (v + 1) * 3);
-      copy3(p2, (j + 1) * 3, pos, (v + 2) * 3);
-      copy3(p1, (j + 1) * 3, pos, (v + 3) * 3);
-      const u1 = j / n;
-      const u2 = (j + 1) / n;
-      const o = v * 2;
-      uv[o] = u1;
+    for (let j = 0; j < n; j++) {
+      const o = j * 4;
+      uv[o] = uv[o + 2] = j / n;
       uv[o + 1] = 1;
-      uv[o + 2] = u1;
       uv[o + 3] = 0;
-      uv[o + 4] = u2;
-      uv[o + 5] = 0;
-      uv[o + 6] = u2;
-      uv[o + 7] = 1;
-      const l1 = Math.min(1, (this.light * (n - j)) / n);
-      const l2 = Math.min(1, (this.light * (n - j - 1)) / n);
-      for (let k = 0; k < 4; k++) {
-        const l = k === 0 || k === 1 ? l1 : l2;
-        col[(v + k) * 4] = l;
-        col[(v + k) * 4 + 1] = l;
-        col[(v + k) * 4 + 2] = l;
-        col[(v + k) * 4 + 3] = 1;
-      }
+      const l = Math.min(1, (this.light * (n - j)) / n);
+      const c = j * 8;
+      col[c] = col[c + 1] = col[c + 2] = l;
+      col[c + 4] = col[c + 5] = col[c + 6] = l;
+      col[c + 3] = col[c + 7] = 1;
     }
-    this.submit((n - 1) * 4);
+    this.submit(n * 2, n - 1);
   }
 }
 
-/** Ribbons waiting for reuse, by texture, tint and length. */
-const ribbonPools = new Map<Scene, Map<string, RibbonMesh[]>>();
+/** Keep incompatible mesh layouts in separate pools, scoped to their scene. */
+class MeshPool<T extends QuadMesh> {
+  readonly #scenes = new Map<Scene, Map<string, T[]>>();
 
-function acquireRibbon(scene: Scene, opts: RibbonOptions): RibbonMesh {
-  const key = `${opts.texture}|${colourKey(opts.colour ?? WHITE)}|${opts.maxSamples}`;
-  const pool = ribbonPools.get(scene)?.get(key);
-  let r = pool?.pop();
-  while (r && r.mesh.isDisposed()) r = pool?.pop();
-  if (r) {
-    r.reset();
-    r.mesh.setEnabled(true);
-    return r;
+  take(scene: Scene, key: string): T | undefined {
+    const pool = this.#scenes.get(scene)?.get(key);
+    while (pool?.length) {
+      const item = pool.pop()!;
+      if (item.mesh.isDisposed()) {
+        releaseEffectGlow(item.mesh);
+        continue;
+      }
+      addEffectGlow(scene, item.mesh);
+      item.mesh.setEnabled(true);
+      return item;
+    }
   }
-  return new RibbonMesh(scene, key, opts);
+
+  put(scene: Scene, item: T): void {
+    if (item.mesh.isDisposed()) return releaseEffectGlow(item.mesh);
+    dropEffectGlow(item.mesh);
+    item.mesh.setEnabled(false);
+    let byKey = this.#scenes.get(scene);
+    if (!byKey) this.#scenes.set(scene, byKey = new Map());
+    let pool = byKey.get(item.key);
+    if (!pool) byKey.set(item.key, pool = []);
+    pool.push(item);
+  }
+
+  clear(): void {
+    for (const byKey of this.#scenes.values()) {
+      for (const pool of byKey.values()) for (const item of pool) item.dispose();
+    }
+    this.#scenes.clear();
+  }
 }
 
-function releaseRibbon(scene: Scene, r: RibbonMesh): void {
-  r.mesh.setEnabled(false);
-  let byKey = ribbonPools.get(scene);
-  if (!byKey) {
-    byKey = new Map();
-    ribbonPools.set(scene, byKey);
-  }
-  let pool = byKey.get(r.key);
-  if (!pool) {
-    pool = [];
-    byKey.set(r.key, pool);
-  }
-  pool.push(r);
+const batchPool = new MeshPool<Batch>();
+const ribbonPool = new MeshPool<RibbonMesh>();
+
+function releaseBatch(scene: Scene, batch: Batch): void {
+  for (const slot of batch.slots) slot.used = false;
+  batchPool.put(scene, batch);
 }
 
 /** Largest ticked decal (tiles): MAGIC+1 sub11 grows to 3. */
@@ -594,13 +557,15 @@ class Fx implements TickedFx {
       const s = b.take(opts);
       if (s) return s;
     }
-    const b = acquireBatch(this.scene, opts);
+    const b = batchPool.take(this.scene, key) ?? new Batch(this.scene, key, opts);
     this.batches.push(b);
     return b.take(opts)!;
   }
 
   ribbon(opts: RibbonOptions): Ribbon {
-    const r = acquireRibbon(this.scene, opts);
+    const key = `${opts.texture}|${colourKey(opts.colour ?? WHITE)}|${opts.maxSamples}`;
+    const r = ribbonPool.take(this.scene, key) ?? new RibbonMesh(this.scene, key, opts);
+    r.reset();
     this.ribbons.push(r);
     return r;
   }
@@ -660,7 +625,7 @@ class Fx implements TickedFx {
     this.trimSprites();
     for (const b of this.batches) releaseBatch(this.scene, b);
     this.batches.length = 0;
-    for (const r of this.ribbons) releaseRibbon(this.scene, r);
+    for (const r of this.ribbons) ribbonPool.put(this.scene, r);
     this.ribbons.length = 0;
   }
 }
@@ -697,10 +662,8 @@ function spawn(scene: Scene, _at: Vector3, opts: TickedOptions): EffectHandle {
 }
 
 export const tickedLayer = live.layer('ticked', spawn, () => {
-  for (const byKey of pools.values()) for (const pool of byKey.values()) for (const b of pool) b.dispose();
-  pools.clear();
-  for (const byKey of ribbonPools.values()) for (const pool of byKey.values()) for (const r of pool) r.dispose();
-  ribbonPools.clear();
+  batchPool.clear();
+  ribbonPool.clear();
   // The decal meshes belong to the map that is going away.
   for (const pool of decalPools.values()) for (const d of pool) d.dispose();
   decalPools.clear();
