@@ -1,10 +1,11 @@
 // A model is shared by every placement of its type. The nearest occupied
 // cell controls eligibility. Movement can only reorder background reads.
 type Point = { x: number; z: number };
+type Cell = { left: number; top: number; pass: number; distance: number; projected: number };
 type Entry<T> = {
   item: T;
-  cells: Set<number>;
-  always: boolean;
+  cells?: Set<number>;
+  near: boolean;
   distance: number;
   projected: number;
   started: boolean;
@@ -16,9 +17,17 @@ const WARM_LIMIT = 2;
 const MARGIN = 16;
 const HEADING_MS = 250;
 
+function distanceSquared(cell: Cell, side: number, x: number, z: number) {
+  const dx = Math.max(cell.left - x, 0, x - cell.left - side);
+  const dz = Math.max(cell.top - z, 0, z - cell.top - side);
+  return dx * dx + dz * dz;
+}
+
 export class PropRegions<T> {
   private readonly remaining = new Map<T, Entry<T>>();
-  private readonly near = new Set<T>();
+  private grid: Cell[] = [];
+  private pass = 0;
+  private near = 0;
   private readonly queue: Entry<T>[] = [];
   private readonly warm: Entry<T>[] = [];
   private dirty = false;
@@ -44,16 +53,16 @@ export class PropRegions<T> {
   add(item: T, cell: number, scale: number) {
     let job = this.remaining.get(item);
     if (!job) {
-      job = { item, cells: new Set(), always: false, distance: Infinity, projected: Infinity, started: false };
+      job = { item, cells: new Set(), near: false, distance: Infinity, projected: Infinity, started: false };
       this.remaining.set(item, job);
     }
     // A monument may reach well outside its cell even before we know its mesh.
-    if (!Number.isFinite(scale) || Math.abs(scale) > 2 || !Number.isFinite(cell)) job.always = true;
-    else job.cells.add(cell);
+    if (!Number.isFinite(scale) || Math.abs(scale) > 2 || !Number.isFinite(cell)) job.cells = undefined;
+    else job.cells?.add(cell);
     this.dirty = true;
   }
 
-  get blocking() { return this.dirty || this.near.size > 0; }
+  get blocking() { return this.dirty || this.near > 0; }
   get active() { return this.running; }
   get waiting() { return this.remaining.size - this.running; }
 
@@ -61,14 +70,18 @@ export class PropRegions<T> {
     const job = this.remaining.get(item);
     if (!job) return;
     if (job.started) this.running--;
-    this.near.delete(item);
+    else this.rerank = true;
+    if (job.near) this.near--;
     this.remaining.delete(item);
+    if (!this.remaining.size) this.clear();
   }
 
   clear() {
     this.priming.clear();
     this.remaining.clear();
-    this.near.clear();
+    this.grid = [];
+    this.rerank = false;
+    this.near = 0;
     this.queue.length = this.warm.length = this.running = 0;
     this.dirty = false;
     this.lastFrame = -Infinity;
@@ -96,30 +109,35 @@ export class PropRegions<T> {
     this.ring = ring;
     this.dirty = false;
     this.rerank = false;
-    this.near.clear();
+    this.near = 0;
+    this.pass++;
     this.queue.length = this.warm.length = 0;
     const inner = (ring + MARGIN) ** 2;
     const outer = (ring + MARGIN + this.side) ** 2;
     for (const job of this.remaining.values()) {
-      let distance = job.always ? 0 : Infinity;
+      let distance = job.cells ? Infinity : 0;
       let projected = Infinity;
-      for (const cell of job.cells) {
-        const left = (cell % this.columns) * this.side;
-        const top = Math.floor(cell / this.columns) * this.side;
-        const dx = Math.max(left - x, 0, x - left - this.side);
-        const dz = Math.max(top - z, 0, z - top - this.side);
-        const d = dx * dx + dz * dz;
-        distance = Math.min(distance, d);
-        if (distance === 0) break;
-        if (distance > inner && d <= outer && this.expires !== Infinity) {
-          const px = Math.max(left - this.lookX, 0, this.lookX - left - this.side);
-          const pz = Math.max(top - this.lookZ, 0, this.lookZ - top - this.side);
-          projected = Math.min(projected, px * px + pz * pz);
+      // A cell shared by many model types has one distance per ranking.
+      // Visit it lazily so sparse maps and the last few jobs stay cheap.
+      if (job.cells) for (const index of job.cells) {
+        const cell = this.grid[index] ??= {
+          left: (index % this.columns) * this.side, top: Math.floor(index / this.columns) * this.side,
+          pass: -1, distance: Infinity, projected: Infinity,
+        };
+        if (cell.pass !== this.pass) {
+          cell.pass = this.pass;
+          cell.distance = distanceSquared(cell, this.side, x, z);
+          cell.projected = cell.distance > inner && cell.distance <= outer && this.expires !== Infinity
+            ? distanceSquared(cell, this.side, this.lookX, this.lookZ) : Infinity;
         }
+        distance = Math.min(distance, cell.distance);
+        if (distance === 0) break;
+        projected = Math.min(projected, cell.projected);
       }
       job.distance = distance;
-      if (distance <= inner) {
-        this.near.add(job.item);
+      job.near = distance <= inner;
+      if (job.near) {
+        this.near++;
         if (!job.started) this.queue.push(job);
       } else if (distance <= outer && !job.started && !job.primed && !this.priming.has(job)) {
         job.projected = this.expires === Infinity ? distance : projected;
@@ -152,7 +170,7 @@ export class PropRegions<T> {
     if (this.dirty || this.rerank || x !== this.x || z !== this.z || ring !== this.ring || now >= this.expires)
       this.rank(x, z, ring, now);
     this.lastFrame = now;
-    const foreground = this.near.size > 0;
+    const foreground = this.near > 0;
     if (!foreground && !allowWarm) return;
     const list = foreground ? this.queue : this.warm;
     const limit = foreground ? NEAR_LIMIT : WARM_LIMIT;
