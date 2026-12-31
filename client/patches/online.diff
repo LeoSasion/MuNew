@@ -280,6 +280,51 @@ index d25ac398..049bca7d 100644
 +    if (this.step === 'logging-in') this.forget();
      return false;
    }
+diff --git a/src/ecs/systems/attackSystem.ts b/src/ecs/systems/attackSystem.ts
+index f8612bd6..a6305f1b 100644
+--- a/src/ecs/systems/attackSystem.ts
++++ b/src/ecs/systems/attackSystem.ts
+@@ -270,4 +270,9 @@ export const AttackSystem: ISystemFactory = world => {
+         pathfinding.from = { x: ~~playerPos.x, y: ~~playerPos.z };
+         pathfinding.to = { x: ~~playerPos.x, y: ~~playerPos.z };
++        // Signal the interruption immediately, including during cooldown.
++        // A key release earlier this frame may already have stopped this walk.
++        if (!Store.isOffline && Store.lastWalkRequest?.steps !== 0) {
++          Store.sendWalkStop(playerPos.x, playerPos.z, playerEntity.transform.rot.y);
++        }
+       }
+ 
+diff --git a/src/ecs/systems/playerControllerSystem.ts b/src/ecs/systems/playerControllerSystem.ts
+index 134cd8d1..dc91a8d1 100644
+--- a/src/ecs/systems/playerControllerSystem.ts
++++ b/src/ecs/systems/playerControllerSystem.ts
+@@ -139,10 +139,5 @@ export const PlayerControllerSystem: ISystemFactory = world => {
+   }
+ 
+-  /**
+-   * Keys let go of: stop at the next tile instead of finishing the run the
+-   * walk was aimed at. The server keeps walking its own copy to the end of
+-   * the chunk it was sent and the next walk request re-anchors it there -
+-   * the same short overshoot a path truncated for an attack already leaves.
+-   */
++  /** Finish just the current step and give the server the same endpoint. */
+   function stopWalking(playerEntity: World['playerEntity']): void {
+     if (!walking) return;
+@@ -152,6 +147,12 @@ export const PlayerControllerSystem: ISystemFactory = world => {
+     walkStepY = 0;
+ 
+-    const path = playerEntity?.pathfinding.path;
+-    if (path && path.length > 1) path.length = 1;
++    if (!playerEntity) return;
++    const path = playerEntity.pathfinding.path;
++    if (!path || path.length < 2) return;
++    path.length = 1;
++    if (!Store.isOffline && !playerEntity.dying && Store.uiState === UIState.World) {
++      const endpoint = path[0];
++      Store.sendWalkStop(endpoint.x, endpoint.y, playerEntity.transform.rot.y);
++    }
+   }
+ 
 diff --git a/src/logic.ts b/src/logic.ts
 index e766eab8..85c0b4d9 100644
 --- a/src/logic.ts
