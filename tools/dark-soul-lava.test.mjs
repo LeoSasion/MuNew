@@ -5,6 +5,7 @@ import test from 'node:test';
 
 const gear = new URL('../client/src/common/darkSoulGear.ts', import.meta.url);
 const maps = new URL('./munew-dark-soul/', gear);
+const manifest = JSON.parse(readFileSync(new URL('manifest.json', maps), 'utf8'));
 const panels = [
   ['Armor', 'upper_15m', 'armor'],
   ['Helm', 'head_15m', 'helm'],
@@ -14,7 +15,7 @@ const panels = [
   ['Pant', 'lower2_15m', 'mantle'],
 ];
 const files = panels.flatMap(([, , name]) =>
-  (name === 'mantle' ? ['', '-emit'] : ['', '-emit', '-normal', '-mr']).map(s => name + s + '.webp'));
+  ['', '-emit', '-normal', '-mr'].map(s => name + s + '.webp'));
 
 test('the six Dark Soul panels ship a complete WebP set', () => {
   assert.deepEqual(readdirSync(maps).filter(f => f.endsWith('.webp')).sort(), [...files].sort());
@@ -27,10 +28,10 @@ test('the six Dark Soul panels ship a complete WebP set', () => {
   }
 });
 
-test('emission stays lossless and the mantle uses a quarter-size map', () => {
+test('emission stays lossless with separate eyes and half-size mantle embroidery', () => {
   const sizes = {
-    armor: [384, 384], helm: [192, 192], gloves: [192, 192], boots: [160, 320],
-    pants: [256, 256], mantle: [112, 112],
+    armor: [384, 384], helm: [384, 384], gloves: [192, 192], boots: [160, 320],
+    pants: [256, 256], mantle: [224, 224],
   };
   for (const [name, expected] of Object.entries(sizes)) {
     const data = readFileSync(new URL(name + '-emit.webp', maps));
@@ -53,12 +54,20 @@ async function setup(t) {
   const uploads = [];
   class Texture {
     static TRILINEAR_SAMPLINGMODE = 3;
-    ready = false;
+    internal = { label: 'vite-hash.webp' };
+    onLoadObservable = { addOnce: cb => { this.loaded = cb; } };
+    getInternalTexture() { return this.internal; }
+    set ready(value) {
+      this.loadedOk = value;
+      if (value) { this.loaded?.(); this.loaded = undefined; }
+    }
+    get ready() { return this.loadedOk ?? false; }
     gammaSpace = true;
     constructor(url, scene, noMips, invertY, mode, onLoad, onError) {
       assert.deepEqual([noMips, invertY, mode], [false, false, Texture.TRILINEAR_SAMPLINGMODE]);
       const path = new URL(url, gear);
-      assert.equal(new URL('.', path).href, maps.href);
+      assert.ok([maps.href, new URL('./Data/PBR/munew-dark-soul/', gear).href].includes(new URL('.', path).href));
+      this.url = path.href;
       this.file = path.pathname.split('/').at(-1);
       this.scene = scene;
       this.fail = onError;
@@ -71,6 +80,8 @@ async function setup(t) {
   globalThis[key] = {
     Texture, filterAnisotropy: () => 4,
     textureSourceName: texture => texture.source,
+    resolveDataUrl: path => './Data/' + path,
+    authoredPbrEntry: async texture => manifest[texture.getInternalTexture().label],
     gameVersion: { get id() { return options.version; } },
     devQuery: key => options[key],
     improvedItemEffectsOn: () => options.improved,
@@ -106,6 +117,9 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.equal(surface.albedo, get(name + '.webp'));
     assert.equal(surface.albedo.gammaSpace, true);
     surface.albedo.ready = true;
+    await Promise.resolve();
+    assert.equal(surface.albedo.name, 'munew-dark-soul-' + name + '.webp');
+    assert.equal(surface.files, manifest[surface.albedo.name]);
     assert.equal(darkSoulSurface(clone), surface);
     options.improved = false;
     assert.equal(darkSoulMask(clone), null);
@@ -117,6 +131,8 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.equal(get(name + '-mr.webp'), undefined);
     const emit = get(name + '-emit.webp');
     assert.equal(emit.gammaSpace, false);
+    assert.equal(emit.name, 'pbr_' + surface.files.emissive);
+    assert.ok(emit.url.endsWith('/Data/PBR/' + surface.files.emissive));
     emit.ready = true;
     assert.equal(darkSoulMask(clone), emit);
     assert.equal(darkSoulMask(other), emit);
@@ -130,16 +146,11 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.equal(darkSoulMask(clone), null);
     assert.equal(darkSoulMask(other), emit);
 
-    if (name === 'mantle') {
-      assert.equal(darkSoulDetail(surface, 1), null);
-      assert.equal(get('mantle-normal.webp'), undefined);
-      assert.equal(get('mantle-mr.webp'), undefined);
-      continue;
-    }
-
     const pending = darkSoulDetail(surface, 1);
     assert.ok(!pending?.normal && !pending?.metallicRoughness);
     const normal = get(name + '-normal.webp'), mr = get(name + '-mr.webp');
+    assert.equal(normal.name, 'pbr_' + surface.files.normal);
+    assert.equal(mr.name, 'pbr_' + surface.files.metallicRoughness);
     for (const map of [normal, mr]) assert.equal(map.gammaSpace, false);
     normal.ready = mr.ready = true;
     const ready = darkSoulDetail(other.metadata.darkSoulLava, .5);
@@ -182,6 +193,7 @@ test('ignore unrelated panels and honor the development comparison switches', as
   assert.equal(face.metadata.darkSoulLava, undefined);
   const surface = armor.metadata.darkSoulLava;
   surface.albedo.ready = true;
+  await Promise.resolve();
   assert.ok(!darkSoulDetail(surface, 1)?.normal);
   assert.equal(get('armor-normal.webp'), undefined);
   const mr = get('armor-mr.webp');
@@ -196,6 +208,7 @@ test('an image failure keeps fallbacks and never retries per frame', async t => 
   wearDarkSoulLava(root(scene, boots), 'Player/BootMale23.glb');
   get('boots.webp').fail();
   get('armor.webp').ready = true;
+  await Promise.resolve();
   const surface = darkSoulSurface(armor);
   darkSoulMask(armor);
   darkSoulDetail(surface, 1);
@@ -213,4 +226,27 @@ test('an image failure keeps fallbacks and never retries per frame', async t => 
     assert.equal(darkSoulDetail(surface, 1).metallicRoughness, get('armor-mr.webp'));
   }
   assert.equal(uploads.length, count);
+});
+
+test('only the paired worn helmet tucks the plume and a chest swap restores it', async t => {
+  const { wearDarkSoulLava, syncDarkSoulPlume } = await setup(t);
+  const scene = {}, armor = root(scene, panel('upper_15m'));
+  const plume = Object.assign(panel('head_13m', { skinTexture: true }), {
+    enabled: true, isDisposed: () => false,
+    isEnabled() { return this.enabled; }, setEnabled(v) { this.enabled = v; },
+  });
+  const helm = root(scene, panel('head_15m'), plume);
+  wearDarkSoulLava(helm, 'Player/HelmMale23.glb');
+  syncDarkSoulPlume(helm, armor);
+  assert.ok(plume.enabled);
+  wearDarkSoulLava(armor, 'Player/ArmorMale23.glb');
+  syncDarkSoulPlume(helm, armor);
+  assert.equal(plume.enabled, false);
+  syncDarkSoulPlume(helm, root(scene, panel('upper_15m')));
+  assert.ok(plume.enabled);
+  plume.enabled = false; // disabled by an unrelated system
+  syncDarkSoulPlume(helm, armor);
+  syncDarkSoulPlume(helm);
+  assert.equal(plume.enabled, false);
+  assert.equal(plume.metadata.darkSoulLava, undefined);
 });

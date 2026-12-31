@@ -78,6 +78,52 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((self.work / name).read_bytes(), payload)
             self.assertIn(name, json.loads(self.state.read_text())['files'])
 
+    def stage_gear(self):
+        folder = prepare.SOURCE / prepare.DARK_SOUL
+        files = {f'{prepare.DARK_SOUL}/{f.name}': f for f in folder.glob('*.webp')}
+        return files, prepare.stage_dark_soul_pbr(files, self.root)
+
+    @patch('prepare.pack_art')
+    @patch('prepare.pack_rig')
+    def test_dark_soul_manifest_preserves_other_keys_and_snapshot(self, *_):
+        target = self.work / prepare.PBR_MANIFEST
+        target.parent.mkdir(parents=True)
+        other = {'upper_15m': {'normal': 'original.png'}}
+        target.write_text(json.dumps(other))
+        files, before = self.stage_gear()
+        self.assertEqual(sum(f.startswith('Data/PBR/munew-dark-soul/') for f in files), 18)
+        self.assertEqual(sum(f.startswith('src/') for f in files), 6)
+        prepare.install(files, self.old, True, manifest_base=before)
+        manifest = json.loads(target.read_text())
+        self.assertEqual(len(manifest), 7)
+        self.assertEqual(manifest['upper_15m'], other['upper_15m'])
+        for key, entry in manifest.items():
+            if key in other:
+                continue
+            self.assertEqual(set(entry), {'emissive', 'normal', 'metallicRoughness'})
+            for value in entry.values():
+                self.assertTrue((target.parent / value).is_file())
+        prepare.guard.verify(self.work)
+        files, before = self.stage_gear()
+        saved = target.stat().st_mtime_ns
+        prepare.install(files, json.loads(self.state.read_text()), True, manifest_base=before)
+        self.assertEqual(saved, target.stat().st_mtime_ns)
+        prepare.guard.verify(self.work)
+
+    def test_dark_soul_manifest_rejects_conflicts_and_concurrent_edits(self):
+        target = self.work / prepare.PBR_MANIFEST
+        target.parent.mkdir(parents=True)
+        target.write_text('{"munew-dark-soul-armor.webp": {"normal": "mine.png"}}')
+        with self.assertRaisesRegex(SystemExit, 'Conflicting PBR key'):
+            self.stage_gear()
+        target.unlink()
+        files, before = self.stage_gear()
+        target.write_text('{"other": {}}')
+        with self.assertRaisesRegex(SystemExit, 'Local change'):
+            prepare.install(files, self.old, True, manifest_base=before)
+        self.assertEqual(target.read_text(), '{"other": {}}')
+        self.assertFalse((target.parent / 'munew-dark-soul').exists())
+
     def test_unchanged_overlay_hashes_each_target_once(self):
         prepare.install(self.files, self.old, False)
         old = json.loads(self.state.read_text())

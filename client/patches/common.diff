@@ -1854,7 +1854,7 @@ index 75a9e512..a4f7b918 100644
  }
 
 diff --git a/src/common/playerObject.ts b/src/common/playerObject.ts
-index e66b1b94..3463610b 100644
+index e66b1b94..87a84936 100644
 --- a/src/common/playerObject.ts
 +++ b/src/common/playerObject.ts
 @@ -5,9 +5,12 @@ import {
@@ -1866,7 +1866,7 @@ index e66b1b94..3463610b 100644
  import { Entity, World, type Item } from '../ecs/world';
  import { PlayerAction } from './objects/enum';
 -import { loadGLTF } from './modelLoader';
-+import { wearDarkSoulLava } from './darkSoulGear';
++import { syncDarkSoulPlume, wearDarkSoulLava } from './darkSoulGear';
 +import { rememberModel } from './downloadProfiles';
 +import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
 +import { loadGLTF, type LoadedModel } from './modelLoader';
@@ -1908,7 +1908,7 @@ index e66b1b94..3463610b 100644
 +    if (this.Pet.gltf !== gltf) return;
 
      for (const mesh of this.Pet.getMeshes(true)) {
-@@ -454,8 +480,26 @@ export class PlayerObject extends ModelObject {
+@@ -454,8 +480,29 @@ export class PlayerObject extends ModelObject {
      this.PartsPending++;
      try {
 -      const gltf = await loadGLTF(dir + modelPath, Store.world!);
@@ -1933,6 +1933,9 @@ index e66b1b94..3463610b 100644
 +        if (rig) {
 +          wornParts.set(gltf, { slot: part, path, rig });
 +          if (wearDarkSoulLava(gltf.mesh, path)) requestGlowProbe();
++        }
++        if (part === this.HelmMask || part === this.Armor) {
++          syncDarkSoulPlume(this.HelmMask.gltf?.mesh, this.Armor.gltf?.mesh);
 +        }
 +      }
 +
@@ -4201,3 +4204,23 @@ index ac65cd9a..40e9e44a 100644
 +    } else if (!bare) this.setTestItems();
      applyOfflineHandOverrides(this.playerData.items);
 
+diff --git a/src/common/pbrMaps.ts b/src/common/pbrMaps.ts
+index d4a5d54b..646e43da 100644
+--- a/src/common/pbrMaps.ts
++++ b/src/common/pbrMaps.ts
+@@ -397,9 +397,14 @@ function authored(file: string, scene: Scene): Texture {
+ }
+
++// A worn item can share the authored lookup but load individual channels lazily.
++export async function authoredPbrEntry(texture: BaseTexture) {
++  return (await loadManifest())[textureSourceName(texture)];
++}
++
+ async function build(
+   texture: BaseTexture,
+   scene: Scene
+ ): Promise<PbrMapSet | null> {
+-  const entry = (await loadManifest())[textureSourceName(texture)];
++  const entry = await authoredPbrEntry(texture);
+
+   const needDerived =

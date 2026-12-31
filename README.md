@@ -26,24 +26,33 @@ bun run dev
 
 ### 离线试穿黑炎套装
 
-A6 在 [feat/black-flame-a6](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a6) 分支。若按上文首次下载，请给 `git clone` 加上 `--branch feat/black-flame-a6`。也可以直接下载 [A6 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a6.zip)。切换版本后重新执行 `python3 prepare.py`。[A5 的胸甲](https://github.com/LeoSasion/MuNew/tree/4d075ff8fccd98137ce174922686dfe362b0cf2a) 和 [A4 的肩甲](https://github.com/LeoSasion/MuNew/tree/33d21d050f6b02b3a76b396fbe84a8bd814dcc79) 可用于对照。
+使用 [A7 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a7) 或 [A7 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a7.zip)。切换分支后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。[A6](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a6) 保留了从 A5 胸口渐变至 A4 肩尖的基线。
 
-在 Season 6 开发服务器上用魔导师试穿全套。并排打开[黑炎 A6 +0](http://localhost:5173/offline?darkSoul=0)、[仅关法线](http://localhost:5173/offline?darkSoul=0&lavaNormal=0) 和[同级原版](http://localhost:5173/offline?darkSoul=0&lava=0)。在暗处转动视角，检查胸口的亮芯、从肩根向肩尖收细的裂隙、白发两侧的背甲，以及披风龙纹的微光。再看[黑炎 +13](http://localhost:5173/offline?darkSoul=13) 叠加强化效果后的表现。`darkSoul` 接受 0 到 15 的整数。这些对比参数仅供开发环境使用。
+在 Season 6 下打开[全套 +0](http://localhost:5173/offline?darkSoul=0)。按 **O → 画面**，物品特效选「两者」或「增强」，材质选「角色」或「增强」，细节先设为 6。转到正背面和斜侧，检查以下位置。
 
-在 **O → 画面** 下，物品特效选「两者」或「增强」可看到熔岩发光。选「经典」或关闭特效时保留新底色。材质选「角色」或「增强」且细节大于零时，沿用 PBR 通道加载法线和金属度／粗糙度图。经典材质跳过这两类图。法线表现裂口和金边的起伏，沿用已有绘制流程。光晕沿用场景的发光层。
+- 头盔的鹰眼紧贴眉甲。亮瞳和下弧之间有暗带，角色本人的眼睛沿用原贴图。
+- 从胸甲向外逐渐收窄的主裂隙延续 A6 的亮度。前后肩甲的分支在黑色甲片内折转，直至尖端消失。背部七节骨缝分别发光。
+- 黑炎头盔和胸甲同时穿戴时，穿戴副本会隐藏遮住背甲的长发片。换下胸甲时恢复。只穿头盔时保留原发片。
+- 护裆兽眼与下方两道窄槽发光。披风沿两角的金色卷纹叠加亮芯，火苗从纹饰内部向上收尖。正面露出的内侧和背面共用同一套 UV，龙纹与下摆之间留有暗色布面。
 
-[贴图绑定](client/src/common/darkSoulGear.ts)仅作用于角色穿戴的模型副本，保留原始 GLB、骨骼、共用贴图和物品图标。原 UV 的部分左右区域共用纹理。编辑[游戏贴图](client/src/common/munew-dark-soul/)后重新运行 `python3 prepare.py` 并刷新页面。
+用[仅关闭法线](http://localhost:5173/offline?darkSoul=0&lavaNormal=0)、[关闭黑炎替换](http://localhost:5173/offline?darkSoul=0&lava=0) 和[全套 +13](http://localhost:5173/offline?darkSoul=13) 分别检查细节、原装备和强化光晕。开发参数 `darkSoul` 接受 0 到 15 的整数。经典材质跳过法线和金属粗糙度。关闭物品特效时保留底色。
 
-| 文件名 | 用途 | 宽高相对底色 |
+#### 贴图接入
+
+[穿戴逻辑](client/src/common/darkSoulGear.ts) 同时匹配模型路径和底色标签。头、胸、手、腿、靴五件装备使用六组贴图，披风属于腿甲。未修改原 GLB、骨骼、共享底色或图标。修改[贴图源文件](client/src/common/munew-dark-soul/)后重新准备资源。
+
+按[装备 PBR 规范](https://github.com/LeoSasion/MuNew/blob/964088e59c8e1ce3953e4c1f6beb36388bad4c25/docs/equipment-pbr.md)使用独立底色标签，例如 `munew-dark-soul-armor.webp`。六张底色由 Vite 打包。资源准备时会把[六项清单](client/src/common/munew-dark-soul/manifest.json)合并进 `runtime/client/Data/PBR/manifest.json`，保留其他条目，同名冲突时停止。18 张数据贴图写入相邻的 `munew-dark-soul/` 目录。自定义数据地址也需发布这份清单和目录。
+
+| 贴图后缀 | 用途 | 宽、高相对底色 |
 | --- | --- | --- |
-| `helm`、`armor`、`gloves`、`pants`、`boots`、`mantle` 加 `.webp` | 头、胸、手、腿、靴和腿甲附带披风的 sRGB 底色 | 原尺寸 |
-| `-emit.webp` | RGB 熔岩强度，黑色不发光 | 甲片 1/2，披风 1/4 |
-| `-normal.webp` | 从纹理高度估算的切线空间法线 | 1/2 |
-| `-mr.webp` | G 粗糙度、B 金属度，R 为白色 | 1/4 |
+| `.webp` | sRGB 底色 | 原尺寸 |
+| `-emit.webp` | 线性 RGB 自发光，黑色不发光 | 头盔原尺寸，其他 1/2 |
+| `-normal.webp` | 线性切线空间法线，缩放后归一化 | 披风 1/4，其他 1/2 |
+| `-mr.webp` | R 固定 255，G 粗糙度，B 金属度 | 披风 1/8，其他 1/4 |
 
-所有贴图采用 `invertY=false`，仅底色使用 sRGB。披风使用底色和一张 112 × 112 的发光图。全套 22 张 WebP 共 980,118 字节。按 RGBA8 含 mip 估算，全部加载约 11.83 MiB，其中法线约 1.72 MiB。相较 A5，贴图文件合计减少约 10 KiB，尺寸和数量保持不变。同一场景内共用一套，实际显存取决于设备和引擎。
+所有贴图使用 `invertY=false`。运行 `muMat()` 核对档位。等资源加载后检查装备绑定，`bumpSampler` 和 `reflectivitySampler` 应分别指向 `pbr_munew-dark-soul/armor-normal.webp` 和 `pbr_munew-dark-soul/armor-mr.webp`。黑炎的经典与 PBR 材质沿用同一段熔岩明灭逻辑，清单的发光图在 `shiny2Sampler` 上采样，`muEmissiveSampler` 绑定黑图以免重复叠加。高级强化优先使用原强化光晕。
 
-A6 在胸甲底色、发光、法线和金属度／粗糙度四张贴图里烘焙了从胸口到双肩的过渡。胸口使用 A5，肩甲外侧使用 A4，其他部位沿用 A5。裂口的边缘余光烘在发光图里。着色器用同一张图的绿色通道调整脉动，亮芯变化小，橙色边缘变化大。沿用原有采样器和发光层。没有强化光晕时，披风会额外参与发光层绘制。已有强化光晕时仍以强化颜色为准，甲面保留裂口自发光。
+全套 24 张 WebP 共 1,053,800 字节。按 RGBA8 加各级 mip 估算，全部加载约 12.66 MiB，其中法线约 1.78 MiB。同场景共用，法线和金属粗糙度按需加载。A7 较 A6 增加约 0.83 MiB，主要用于保留鹰眼暗带和披风焰纹。火苗复用原有发光采样和光晕，不增加粒子、灯光或绘制通道。
 
 ## 当前进度与使用指南
 
