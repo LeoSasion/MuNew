@@ -22,7 +22,7 @@ class Color4 {
 const tier = { sparks: true, auraRate: 40, glow: 0, isAncient: true };
 const colour = [1, .5, .25];
 
-function runtime() {
+function runtime(director = null) {
   const stats = { loads: 0, visibility: 0, positions: 0, scales: 0 };
   const names = new Proxy({}, { get: (_, k) => k });
   class ParticleSystem {
@@ -36,6 +36,7 @@ function runtime() {
     return { stop() { scene.stopped++; } };
   };
   const deps = {
+    lookDirector: () => director, EFFECT_RENDERING_GROUP: 1, keepDepthForEffects() {},
     Vector3, Color4, installSpriteLinearDecode() {}, Constants: {}, ScenePools: class {}, ParticleSystem,
     GPUParticleSystem: class extends ParticleSystem { static IsSupported = true; },
     effectTexture: scene => scene.pending, reportTextureError: assert.fail,
@@ -78,6 +79,7 @@ function runtime() {
   }
   load('core', 'LiveList,TICK,entityPos,inWindow');
   load('../common/effectSheets', 'EffectSheets');
+  load('../common/effectLights', 'createEffectLight,createMovableFlare,disposeEffectLights');
   load('../common/ambientParticles', 'ambientGpuSupported');
   load('monsterGlow', 'glowMonster,monsterGlowLayer');
   load('monsterVisuals', 'visualMonster,monsterVisualsLayer,MONSTER_VISUALS');
@@ -85,6 +87,45 @@ function runtime() {
   load('itemAura', 'createItemAura,itemAuraCount,itemAuraLayer');
   return { ...deps, stats };
 }
+
+test('flare pulses and room changes each sample one light level and release their last observer', async () => {
+  let change, tick, reads = 0, keyGain = 1;
+  const director = {
+    state() { reads++; return { keyGain, key: { roomShare: .5 } }; },
+    onChange: {
+      add(fn) { assert.equal(change, undefined); change = fn; },
+      removeCallback(fn) { assert.equal(fn, change); change = undefined; },
+    },
+  };
+  const scene = {
+    sprites: [], getEngine: () => ({ getDeltaTime: () => 20 }),
+    onBeforeRenderObservable: {
+      add(fn) { assert.equal(tick, undefined); tick = fn; return { remove() { tick = undefined; } }; },
+    },
+  };
+  const { createEffectLight, createMovableFlare, disposeEffectLights } = runtime(director);
+  const pulse = { speed: .02, amount: .3, base: .2 };
+  const lights = await Promise.all(Array.from({ length: 32 }, () =>
+    createEffectLight(scene, { scale: 1, color: colour, pulse }, new Vector3(), 1)));
+  const moving = await createMovableFlare(scene, 1, colour);
+  moving.setLuminosity(.25);
+  reads = 0;
+  tick();
+  const red = (Math.sin(.4) + 1) * .3 + .2;
+  assert.equal(reads, 1);
+  assert.equal(scene.sprites[0].color.r, red / 2);
+  keyGain = 2;
+  change();
+  assert.equal(reads, 2);
+  assert.equal(scene.sprites[31].color.r, red);
+  assert.equal(scene.sprites[32].color.r, .25);
+  for (const light of lights) light.dispose();
+  assert.equal(tick, undefined);
+  assert.ok(change);
+  moving.dispose();
+  assert.equal(change, undefined);
+  disposeEffectLights();
+});
 
 test('late shared texture only reaches live wearers, using each scene’s GPU capabilities', async () => {
   const { createItemAura, itemAuraCount, itemAuraLayer, GPUParticleSystem } = runtime();
