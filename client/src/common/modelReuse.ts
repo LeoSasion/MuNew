@@ -11,17 +11,23 @@ export const reuseSuffix = '?mu-reuse';
 
 export async function decodeCatalog(response: Response): Promise<Catalog> {
   if (!assetResponse(response)) throw Error('Missing model catalog');
-  let value = await response.json();
-  if (typeof value?.gzip === 'string') {
-    const { size, gzip } = value;
-    if (!Number.isSafeInteger(size) || size < 1 || size > limit || gzip.length > size)
-      throw Error('Invalid model catalog size');
-    const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
-    const json = await decodeSized(new Response(data), size, true);
-    value = JSON.parse(new TextDecoder().decode(json));
-  }
+  return unpackCatalog(await response.json());
+}
+
+function asCatalog(value: unknown): Catalog {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid model catalog');
-  return value;
+  return value as Catalog;
+}
+
+async function unpackCatalog(value: unknown): Promise<Catalog> {
+  const record = asCatalog(value);
+  const { size, gzip } = record;
+  if (typeof gzip !== 'string') return record;
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1 || size > limit || gzip.length > size)
+    throw Error('Invalid model catalog size');
+  const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
+  const json = await decodeSized(new Response(data), size, true);
+  return asCatalog(JSON.parse(new TextDecoder().decode(json)));
 }
 
 export async function localCatalog(match: Match, path: string, expected?: string) {
@@ -31,7 +37,7 @@ export async function localCatalog(match: Match, path: string, expected?: string
     const bytes = await readBounded(response, limit);
     // Another tab may have updated this catalog since the downloader validated it.
     if (expected && !(await sha256Hex(bytes)).startsWith(expected)) return;
-    return await decodeCatalog(new Response(bytes as BodyInit));
+    return await unpackCatalog(JSON.parse(new TextDecoder().decode(bytes)));
   } catch { /* An old or interrupted download is optional. */ }
 }
 

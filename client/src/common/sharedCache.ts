@@ -22,11 +22,12 @@ export async function fetchShared(path: string) {
   });
 }
 
-// Bound the bytes we buffer even if the server omits Content-Length.
-export async function readBounded(response: Response, size: number, packed = false) {
+// The verified size of a chunk is exact. A catalog only has a ceiling,
+// so grow with its contents, independent of Content-Length.
+export async function readBounded(response: Response, size: number, packed = false, exact = false) {
   const stream = packed ? response.body!.pipeThrough(new DecompressionStream('gzip')) : response.body!;
   const reader = stream.getReader();
-  const out = new Uint8Array(size);
+  let out = new Uint8Array(exact ? size : 0);
   let offset = 0;
   for (;;) {
     const { done, value } = await reader.read();
@@ -35,14 +36,20 @@ export async function readBounded(response: Response, size: number, packed = fal
       await reader.cancel();
       throw Error('Oversized cache entry');
     }
+    if (offset + value.length > out.length) {
+      const capacity = Math.min(size, Math.max(offset + value.length, out.length * 2));
+      const grown = new Uint8Array(capacity);
+      grown.set(out);
+      out = grown;
+    }
     out.set(value, offset);
     offset += value.length;
   }
-  return out.subarray(0, offset);
+  return offset === out.length ? out : out.subarray(0, offset);
 }
 
 export async function decodeSized(response: Response, size: number, packed: boolean) {
-  const out = await readBounded(response, size, packed);
+  const out = await readBounded(response, size, packed, true);
   if (out.length !== size) throw Error('Truncated cache entry');
   return out;
 }

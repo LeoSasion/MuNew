@@ -4,6 +4,37 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { restoreModel, valid } from '../client/src/common/modelRecipe.ts';
+import { localCatalog } from '../client/src/common/modelReuse.ts';
+import { decodeSized, readBounded } from '../client/src/common/sharedCache.ts';
+
+test('small catalog buffers follow received bytes while declared chunks require the exact size', async () => {
+  const ceiling = 1024 * 1024;
+  const small = await readBounded(new Response('{}', { headers: { 'Content-Length': String(ceiling) } }), ceiling);
+  assert.equal(small.buffer.byteLength, 2);
+  const split = () => new Response(new ReadableStream({ start(controller) {
+    for (const n of [1, 5, 1, 11]) controller.enqueue(new Uint8Array(n).fill(n));
+    controller.close();
+  } }), { headers: { 'Content-Length': '1' } });
+  const result = await readBounded(split(), ceiling);
+  assert.equal(result.length, 18);
+  assert.ok(result.buffer.byteLength <= 36);
+  assert.deepEqual(result, await decodeSized(split(), 18, false));
+  await assert.rejects(readBounded(split(), 17), /Oversized/);
+  await assert.rejects(decodeSized(split(), 19, false), /Truncated/);
+});
+
+test('local catalogs verify original bytes, preserve UTF-8 names and reject non-object contents', async () => {
+  const record = { '角色.glb': 'x'.repeat(400) };
+  for (const obj of [record, ['bad']]) {
+    const raw = Buffer.from(JSON.stringify(obj));
+    for (const payload of [raw, Buffer.from(JSON.stringify({ size: raw.length, gzip: gzipSync(raw).toString('base64') }))]) {
+      const match = async () => new Response(payload);
+      const hash = createHash('sha256').update(payload).digest('hex');
+      assert.deepEqual(await localCatalog(match, 'slot', hash), obj === record ? obj : undefined);
+      assert.equal(await localCatalog(match, 'slot', '0'.repeat(64)), undefined);
+    }
+  }
+});
 
 const root = './munew-models/';
 const path = './game-assets/Object1/tree.glb';
