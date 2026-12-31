@@ -1,4 +1,6 @@
-import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
+import {
+  assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256, readBounded, verifiedBytes,
+} from './sharedCache.ts';
 import { rememberGearImage } from './texturePool.ts';
 
 const root = './munew-gear/';
@@ -28,16 +30,8 @@ function positive(value: number, max = limit) {
   check(Number.isSafeInteger(value) && value > 0 && value <= max);
 }
 
-async function read(path: string) {
-  const response = await fetch(root + path, {
-    cache: path.endsWith('.json') ? 'no-cache' : 'default',
-    signal: AbortSignal.timeout(8000),
-  });
-  check(response.ok && response.body && !response.headers.get('content-type')?.includes('text/html'));
-  return response;
-}
-
 async function parseIndex(response: Response): Promise<Catalog> {
+  check(assetResponse(response));
   const bytes = await readBounded(response, 64 * 1024);
   return { sets: JSON.parse(new TextDecoder().decode(bytes)), bytes: bytes.length };
 }
@@ -45,7 +39,7 @@ async function parseIndex(response: Response): Promise<Catalog> {
 function catalog(family: string) {
   let pending = catalogs.get(family);
   if (!pending) {
-    pending = read(family + '.json').then(parseIndex);
+    pending = fetchShared(root + family + '.json').then(parseIndex);
     catalogs.set(family, pending);
     pending.catch(() => catalogs.delete(family));
   }
@@ -153,17 +147,16 @@ async function restore(data: Uint8Array, names: Requests) {
 async function load(family: string, number: string, names: Requests) {
   // A warm set can also serve a single slot without a network request.
   // Never fetch a catalog or a whole set over the network for one swap.
-  const options = { cacheName: 'mu-assets-v1' };
   const local = !!globalThis.navigator?.serviceWorker?.controller && !!globalThis.caches;
   if (local) {
     await Promise.all([...names.keys()].map(async name => {
-      if (await caches.match(player + name + '.gz', options) ||
-          await caches.match(player + name, options)) names.delete(name);
+      if (await matchLocal(player + name + '.gz') ||
+          await matchLocal(player + name)) names.delete(name);
     }));
   }
   if (!names.size) return;
   const single = names.size === 1;
-  const saved = single && local && await caches.match(root + family + '.json', options);
+  const saved = single && local && await matchLocal(root + family + '.json');
   if (single && !saved) return;
   const { sets, bytes } = saved ? await parseIndex(saved) : await catalog(family);
   if (sets[number]) return readPack(sets[number], names, local, single, bytes);
@@ -183,7 +176,6 @@ async function load(family: string, number: string, names: Requests) {
 }
 
 async function readPack(entry: Entry, names: Requests, local: boolean, single: boolean, bytes: number) {
-  const options = { cacheName: 'mu-assets-v1' };
   const [key, size, packed, costs] = entry;
   check(typeof key === 'string' && /^[0-9a-f]{32}$/.test(key));
   positive(size);
@@ -196,11 +188,10 @@ async function readPack(entry: Entry, names: Requests, local: boolean, single: b
   }
   const cacheOnly = single || packed + bytes + 256 >= separate;
   const response = cacheOnly
-    ? local && await caches.match(root + key + '.bin', options)
-    : await read(key + '.bin');
+    ? local && await matchLocal(root + key + '.bin')
+    : await fetchShared(root + key + '.bin');
   if (!response) return;
-  const bytesOnDisk = await decodeSized(response, packed, false);
-  check((await sha256Hex(bytesOnDisk)).slice(0, 32) === key);
+  const bytesOnDisk = await verifiedBytes(response, packed, key, 'gear pack');
   const data = await decodeSized(new Response(bytesOnDisk as BodyInit), size, true);
   return restore(data, names);
 }

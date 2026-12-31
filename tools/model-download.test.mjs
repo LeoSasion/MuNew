@@ -92,6 +92,9 @@ test('shared model costs agree with the download, repeat requests and offline de
   const p = plan();
   assert.equal(p.models.size, 4);
   assert.equal(p.jobs.size, 3);
+  for (const [url, job] of p.jobs) {
+    assert.deepEqual(job, { url, bytes: read(url).length, modelPart: true });
+  }
   assert.equal(p.catalogs.size, 2);
   assert.equal(plan(index, undefined, true).total, p.total);
   assert.equal([...p.costs.values()].reduce((a, b) => a + b) - p.total, read(tile).length);

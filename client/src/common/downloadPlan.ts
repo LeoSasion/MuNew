@@ -57,7 +57,7 @@ function usable(url: string, prefs: Preferences) {
 }
 
 type Original = { url: string; gzip: boolean; compressed?: boolean };
-export type Job = {
+type AssetJob = {
   url: string;
   bytes: number;
   // An optimized request may replace many files, even across map groups.
@@ -66,9 +66,11 @@ export type Job = {
   originals: Map<string, Original>;
   groups: Set<string>;
   catalogs: Set<string>;
-  modelPart?: boolean;
-  hd?: HDGroup;
 };
+
+// HD groups already own their aliases; a shared model's originals are
+// tracked in models. Neither needs three empty collections per request.
+export type Job = AssetJob | HDGroup | { url: string; bytes: number; modelPart: true };
 
 type ModelDownload = Original & { group: string; catalog: string; parts: string[] };
 
@@ -124,12 +126,11 @@ export function downloadPlan(
   const seen = new Set<string>();
   let total = 0, listBytes = 0;
 
-  function add(url: string, bytes: number) {
-    let job = jobs.get(url);
-    if (!job) {
-      job = { url, bytes, originals: new Map(), groups: new Set(), catalogs: new Set() };
-      jobs.set(url, job);
-    }
+  function add(url: string, bytes: number): AssetJob {
+    const existing = jobs.get(url);
+    if (existing && 'originals' in existing) return existing;
+    const job: AssetJob = { url, bytes, originals: new Map(), groups: new Set(), catalogs: new Set() };
+    jobs.set(url, job);
     return job;
   }
 
@@ -181,13 +182,10 @@ export function downloadPlan(
           members.set(catalog, manifest[1]);
           for (const [path, size] of parts) {
             members.set(path, size);
-            if (!seen.has(path)) total += size;
+            if (seen.has(path)) continue;
+            total += size;
             seen.add(path);
-            if (estimate) continue;
-            const job = add(path, size);
-            job.modelPart = true;
-            job.groups.add(group.id);
-            job.catalogs.add(catalog);
+            if (!estimate) jobs.set(path, { url: path, bytes: size, modelPart: true });
           }
           if (!estimate) models.set(url, { url, gzip, compressed: !!packed || legacyCompressed(url),
             group: group.id, catalog, parts: parts.map(row => row[0]) });
@@ -220,16 +218,19 @@ export function downloadPlan(
         job.originals.set(url, { url, gzip, compressed: !!packed || (!!group.updates && legacyCompressed(url)) });
       }
     }
-    costs.set(group.id, [...members.values()].reduce((a, b) => a + b, (group.iconList?.[1] ?? 0) + updateBytes));
+    let cost = (group.iconList?.[1] ?? 0) + updateBytes;
+    for (const size of members.values()) cost += size;
+    costs.set(group.id, cost);
   }
   // Pack manifests only quote a total size. Apportion that weight once
   // across distinct URLs so progress includes the selected pack.
   const hd = hdPlan(extras);
-  const added: Job[] = [];
+  const added: AssetJob[] = [];
   for (const url of extras) {
     const group = hd?.groups.get(url);
     if (group) {
-      add(url, group.bytes).hd = group;
+      if (jobs.has(url)) continue;
+      jobs.set(url, group);
       total += group.bytes;
       continue;
     }
@@ -245,5 +246,5 @@ export function downloadPlan(
     added.forEach((job, i) => { job.bytes = average + Number(i < extraBytes % added.length); });
     total += extraBytes;
   }
-  return { jobs, catalogs, models, updates, total, costs, listBytes, deferred };
+  return { jobs, catalogs, models, updates, total, costs, listBytes, deferred, hdIndex: hd?.save };
 }

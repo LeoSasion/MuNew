@@ -2,7 +2,7 @@ import { warmHD } from './hdDownloads.ts';
 import { localCatalog, reuseModels, type Catalog } from './modelReuse.ts';
 import type { AssetGroup, AssetsIndex, downloadPlan, DownloadRow } from './downloadPlan.ts';
 import { currentAsset, discardStale, readUpdates, updateAsset, type Revisions } from './assetUpdates.ts';
-import { decodeSized, sha256Hex } from './sharedCache.ts';
+import { assetResponse, decodeSized, fetchShared, verifiedBytes } from './sharedCache.ts';
 
 // Only the opt-in model path needs these records. Validate every link
 // before attaching any of them to the fresh, unpublished picker index.
@@ -13,10 +13,7 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
     if (!/^[a-f0-9]{64}$/.test(key) || ![packed, decoded].every(n =>
         Number.isSafeInteger(n) && n > 0 && n <= 16 * 1024 * 1024)) return false;
     const path = indexUrl.slice(0, indexUrl.lastIndexOf('/') + 1) + 'models-index-' + key + '.bin';
-    const response = await fetch(path, { signal: AbortSignal.timeout(8000) });
-    if (response.status !== 200) return false;
-    const bytes = await decodeSized(response, packed, false);
-    if (await sha256Hex(bytes) !== key) return false;
+    const bytes = await verifiedBytes(await fetchShared(path), packed, key, 'model index');
     const raw = await decodeSized(new Response(bytes as BodyInit), decoded, true);
     const graph = JSON.parse(new TextDecoder().decode(raw));
     if (!Array.isArray(graph)) return false;
@@ -64,11 +61,8 @@ export async function expandIcons(
     throw Error('Invalid icon index');
   const url = indexUrl.slice(0, indexUrl.lastIndexOf('/') + 1) + 'items-index-' + key + '.json';
   async function parse(response: Response) {
-    if (!response.ok || response.headers.get('content-type')?.includes('text/html'))
-      throw Error('Missing item icon list');
-    const bytes = await decodeSized(response, size, false);
-    if (globalThis.crypto?.subtle && !(await sha256Hex(bytes)).startsWith(key))
-      throw Error('Invalid icon index digest');
+    const bytes = await verifiedBytes(response, size, globalThis.crypto?.subtle ? key : undefined,
+      'item icon list', signal);
     const dirs: AssetGroup['dirs'] = JSON.parse(new TextDecoder().decode(bytes));
     let files = 0;
     for (const [folder, rows] of dirs) {
@@ -86,6 +80,7 @@ export async function expandIcons(
   const hit = await cache.match(url);
   let list = hit && await parse(hit).catch(() => undefined);
   if (!list) {
+    signal.throwIfAborted();
     const response = await fetch(url, { signal });
     list = await parse(response);
     if (!signal.aborted) await cache.put(url, verifiedResponse(response, list.bytes));
@@ -130,6 +125,13 @@ export async function warmDownloads(
   });
   if (indexError && !signal.aborted) throw indexError;
 
+  if (plan.hdIndex && !signal.aborted) {
+    const { slot, data } = plan.hdIndex;
+    try {
+      await cache.put(slot, new Response(data as BodyInit));
+    } catch { /* The verified transfer plan remains usable without persistent metadata. */ }
+  }
+
   // A previous full download may still contain an older version of a
   // now-deferred file. Keep verified hits, retire stale entries without
   // downloading the replacement until it is actually requested.
@@ -156,12 +158,11 @@ export async function warmDownloads(
     if (signal.aborted) return false;
     const key = expected ?? /^\.\/munew-(?:sprites|terrain|gear|models)\/([a-f0-9]+)\./.exec(url)?.[1];
     async function validate(response: Response) {
-      if (!response.ok || response.headers.get('content-type')?.includes('text/html')) return;
-      if (!key || !size) return response;
+      if (!key || !size) return assetResponse(response) ? response : undefined;
       if (!Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024) return;
       try {
-        const bytes = await decodeSized(response, size, false);
-        if (globalThis.crypto?.subtle && !(await sha256Hex(bytes)).startsWith(key)) return;
+        const bytes = await verifiedBytes(response, size, globalThis.crypto?.subtle ? key : undefined,
+          'shared asset', signal);
         if (url.endsWith('.json')) {
           const parsed = JSON.parse(new TextDecoder().decode(bytes));
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
@@ -255,22 +256,26 @@ export async function warmDownloads(
   const unavailable = new Set<string>();
   const pending = new Set<string>();
   await workers(plan.jobs.values(), async job => {
-    if (job.hd) {
-      if (await warmHD(job.hd, cache, signal)) credit(job.bytes);
-      else if (!signal.aborted) failed.add(job.url);
+    if ('urls' in job) {
+      if (await warmHD(job, cache, signal)) credit(job.bytes);
+      else if (!signal.aborted) failed.add(job.urls[0]);
       return;
     }
-    if (job.modelPart) {
+    if ('modelPart' in job) {
       const users = needed.get(job.url);
-      if (users && (![...users].some(url => !missing.has(url)) || !await store(job.url, job.bytes)))
-        unavailable.add(job.url);
-      if (unavailable.has(job.url) || (users && [...users].some(url => missing.has(url))))
-        pending.add(job.url);
+      let usable = false, fallback = false;
+      if (users) for (const url of users) {
+        if (missing.has(url)) fallback = true;
+        else usable = true;
+      }
+      if (users && (!usable || !await store(job.url, job.bytes))) unavailable.add(job.url);
+      if (unavailable.has(job.url) || fallback) pending.add(job.url);
       else if (!signal.aborted) credit(job.bytes);
       return;
     }
-    const available = ![...job.catalogs].some(url => missing.has(url)) &&
-      await store(job.url, job.bytes, job.hash);
+    let available = true;
+    for (const url of job.catalogs) if (missing.has(url)) { available = false; break; }
+    if (available) available = await store(job.url, job.bytes, job.hash);
     let ok = true;
     for (const original of job.originals.values()) {
       if (!await finish(original, available, job.url)) ok = false;

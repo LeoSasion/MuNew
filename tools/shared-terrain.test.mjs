@@ -180,10 +180,12 @@ test('discards bad packs and retries without contaminating later warps', async t
     () => new Response(gzipSync(raw.slice(1))),
     () => new Response(gzipSync(Buffer.alloc(raw.length + 1))),
     () => new Response('missing', { headers: { 'content-type': 'text/html' } }),
+    () => new Response(gzipSync(raw), { status: 206 }),
+    () => new Response(gzipSync(raw), { headers: { 'content-type': 'Text/HTML; charset=utf-8' } }),
     () => new Response(null, { status: 404 }),
     () => { throw Error('timeout'); },
   );
-  for (let i = 0; i < 6; i++) assert.equal(await load(path, files), undefined);
+  for (let i = responses.length; i > 0; i--) assert.equal(await load(path, files), undefined);
   assert.ok(tile.equals(await load(path, files)));
 });
 

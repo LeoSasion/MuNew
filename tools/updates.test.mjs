@@ -241,6 +241,22 @@ test('bad revision lists stop before payloads, cached damage is repairable', asy
   await assert.rejects(warm(groups), /Invalid/);
 });
 
+test('full downloads reject partial responses and mixed-case HTML even with matching bytes', async t => {
+  const { group, net, stored, read, warm } = fixture(t);
+  const groups = [group([[tile, Buffer.from('data')]])];
+  for (const init of [{ status: 206 }, { headers: { 'Content-Type': 'Text/HTML; charset=UTF-8' } }]) {
+    stored.clear();
+    net.response = url => new Response(read(url), init);
+    await assert.rejects(warm(groups), /Missing asset update index/);
+    assert.equal(stored.size, 0);
+    net.response = url => new Response(read(url), url === tile ? init : {});
+    assert.deepEqual([...(await warm(groups)).failed], [tile]);
+    assert.equal(stored.has(tile), false);
+    net.response = null;
+    assert.equal((await warm(groups)).failed.size, 0);
+  }
+});
+
 test('accepts automatic gzip decoding and removes stale aliases only after success', async t => {
   const { group, warm, stored, calls, write } = fixture(t);
   const old = Buffer.from('old');

@@ -66,6 +66,141 @@ function storage() {
   return { cache, entries, puts };
 }
 
+function persistent(t) {
+  const state = storage();
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  const lookup = { match: (url, options) =>
+    options.cacheName === 'mu-assets-v1' ? state.cache.match(url) : undefined };
+  Object.defineProperty(globalThis, 'caches', { value: lookup, configurable: true });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'caches', original);
+    else delete globalThis.caches;
+  });
+  return { ...state, lookup };
+}
+
+const jobsFor = extras => downloadPlan({ groups: [] }, [], {}, () => false, { extras });
+
+test('one verified index per tier survives an unavailable server and repairs only changed images', async t => {
+  const { build, read, set } = fixture(t);
+  const { cache, entries, puts } = persistent(t);
+  const high = base.replace('512', '1024');
+  const calls = [];
+  let missing = false;
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    if (missing) return new Response(null, { status: 404 });
+    return new Response(read(url.replace(high, base)));
+  });
+  const signal = new AbortController().signal;
+  async function run(tier, pack) {
+    const urls = await loadHDUrls(tier, pack, signal);
+    const plan = jobsFor(urls);
+    for (const [url, job] of plan.jobs) {
+      assert.equal(job, hdPlan(urls).groups.get(url));
+      assert.ok(!('originals' in job || 'groups' in job || 'catalogs' in job));
+    }
+    let progress = 0;
+    const result = await warmDownloads(plan, cache, signal, 3, n => { progress += n; });
+    assert.equal(result.failed.size, 0);
+    assert.equal(progress, plan.total);
+  }
+  const first = build().pack;
+  await run(base, first);
+  await run(high, first);
+  assert.equal(entries.size, 10);
+  assert.equal(calls.length, 4);
+  calls.length = puts.length = 0;
+  missing = true;
+  await run(base, first);
+  await run(high, first);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(puts, []);
+
+  // Even exact cached bytes must agree with the current manifest's names.
+  const renamed = { ...first, textures: { ...textures, helm: 'new.webp' } };
+  assert.equal(hdPlan(await loadHDUrls(base, renamed, signal)), undefined);
+  set(files[0], red);
+  const next = build().pack;
+  assert.deepEqual(await loadHDUrls(base, next, signal), full);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(puts, []);
+  missing = false;
+  await run(base, next);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2], full[0]);
+  assert.equal(entries.size, 10);
+  assert.deepEqual(entries.get(full[0]).data, red);
+  calls.length = puts.length = 0;
+  await run(high, first);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(puts, []);
+});
+
+test('bad local index bytes are repaired and metadata storage failures leave verified jobs usable', async t => {
+  const { build, read } = fixture(t);
+  const { cache, entries, lookup, puts } = persistent(t);
+  const { pack } = build();
+  const signal = new AbortController().signal;
+  const fetch = t.mock.method(globalThis, 'fetch', async url => new Response(read(url)));
+  const plan = async () => jobsFor(await loadHDUrls(base, pack, signal));
+  const first = await plan();
+  const { slot } = first.hdIndex;
+  assert.equal(entries.size, 0); // loading URLs must be read-only
+  await warmDownloads(first, cache, signal, 2, () => {});
+  entries.get(slot).data[0] ^= 1;
+  puts.length = 0;
+  await warmDownloads(await plan(), cache, signal, 2, () => {});
+  assert.deepEqual(puts, [slot]);
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal((await plan()).hdIndex, undefined);
+  lookup.match = async () => { throw Error('unavailable'); };
+  const save = cache.put;
+  cache.put = async (key, response) => {
+    if (key === slot) throw Error('quota');
+    await save(key, response);
+  };
+  entries.clear();
+  const result = await warmDownloads(await plan(), cache, signal, 2, () => {});
+  assert.equal(result.failed.size, 0);
+  assert.equal(entries.size, full.length);
+  assert.ok(!entries.has(slot));
+  assert.equal(fetch.mock.callCount(), 5);
+});
+
+test('abandoned lookups cannot write and clearing drains an outstanding index save', async t => {
+  const { build, read } = fixture(t);
+  const { cache, lookup, entries, puts } = persistent(t);
+  const { pack } = build();
+  const fetch = t.mock.method(globalThis, 'fetch', async url => new Response(read(url)));
+  const a = new AbortController();
+  const lookupDone = Promise.withResolvers();
+  lookup.match = () => lookupDone.promise;
+  const pending = loadHDUrls(base, pack, a.signal);
+  a.abort();
+  lookupDone.resolve();
+  assert.deepEqual(await pending, full);
+  assert.equal(fetch.mock.callCount(), 0);
+  const b = new AbortController();
+  const plan = jobsFor(await loadHDUrls(base, pack, b.signal));
+  const writing = Promise.withResolvers(), finish = Promise.withResolvers();
+  const save = cache.put;
+  cache.put = async (url, response) => {
+    writing.resolve();
+    await finish.promise;
+    await save(url, response);
+  };
+  const active = warmDownloads(plan, cache, b.signal, 2, () => assert.fail('unexpected progress'));
+  await writing.promise;
+  b.abort();
+  const clearing = active.then(() => entries.clear());
+  finish.resolve();
+  await clearing;
+  assert.deepEqual(puts, [plan.hdIndex.slot]);
+  assert.equal(entries.size, 0);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test('HD planning preserves every URL, independent exceptions, and restores split aliases', async t => {
   const { set, read, build } = fixture(t, [files[3]]);
   const first = build();
@@ -251,7 +386,7 @@ test('corrupt, incomplete, offline and invalid detached maps keep the original p
   }
   for (const response of [new Response(null, { status: 404 }), new Response(data.subarray(1)),
     new Response(Buffer.concat([data, grey])), new Response(Buffer.alloc(data.length)),
-    new Response(data, { headers: { 'content-type': 'text/html' } })]) {
+    new Response(data, { status: 206 }), new Response(data, { headers: { 'content-type': 'Text/HTML' } })]) {
     fetch.mock.mockImplementation(async () => response);
     await check(pack);
   }

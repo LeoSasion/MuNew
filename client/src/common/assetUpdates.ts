@@ -2,7 +2,7 @@
 // For each original, then its optional .gz: one SHA-256 prefix for a small
 // file, otherwise one per fixed block. Lengths come from the picker.
 import type { AssetGroup } from './downloadPlan.ts';
-import { decodeSized, sha256Hex } from './sharedCache.ts';
+import { assetResponse, verifiedBytes } from './sharedCache.ts';
 
 export const BLOCK = 128 * 1024;
 export const DIGEST = 16;
@@ -17,10 +17,6 @@ type Revision = {
 
 export type Revisions = Map<string, Revision>;
 
-function usable(r: Response) {
-  return !r.headers.get('content-type')?.toLowerCase().includes('text/html');
-}
-
 export async function readUpdates(
   url: string, slot: string, groups: AssetGroup[], revisions: Revisions, cache: Cache, signal: AbortSignal
 ) {
@@ -29,13 +25,7 @@ export async function readUpdates(
       size < DIGEST || size > MAX_UPDATES || size % DIGEST) throw Error('Invalid asset update index');
   if (!globalThis.crypto?.subtle) throw Error('Asset verification requires HTTPS or localhost');
 
-  async function verify(response: Response) {
-    if (response.status !== 200 || !usable(response)) throw Error('Missing asset update index');
-    const bytes = await decodeSized(response, size, false);
-    if (await sha256Hex(bytes) !== key) throw Error('Corrupt asset update index');
-    return bytes;
-  }
-
+  const verify = (response: Response) => verifiedBytes(response, size, key, 'asset update index', signal);
   const hit = await cache.match(slot);
   const saved = hit && await verify(hit).catch(() => undefined);
   signal.throwIfAborted();
@@ -117,12 +107,12 @@ async function patch(
       cache: 'reload', signal, headers: { Range: `bytes=${start}-${end - 1}` },
     });
     // A static host can ignore Range. Use its full body without asking twice.
-    if (res.status === 200 && usable(res)) {
+    if (assetResponse(res)) {
       const body = await res.blob();
       if (await complete(body, rev, signal)) return body;
       return;
     }
-    if (res.status !== 206 || !usable(res) ||
+    if (!assetResponse(res, 206) ||
         res.headers.get('Content-Range') !== `bytes ${start}-${end - 1}/${rev.size}` ||
         !['identity', null].includes(res.headers.get('Content-Encoding'))) {
       await res.body?.cancel();
@@ -146,7 +136,7 @@ export async function currentAsset(
   const rev = revisions.get(url);
   if (!rev || signal.aborted) return false;
   const hit = await cache.match(url);
-  return hit?.status === 200 && usable(hit) && await complete(await hit.blob(), rev, signal);
+  return !!hit && assetResponse(hit) && await complete(await hit.blob(), rev, signal);
 }
 
 export async function updateAsset(
@@ -154,7 +144,7 @@ export async function updateAsset(
 ) {
   const hit = await cache.match(url);
   let replacement: Blob | undefined;
-  if (hit?.status === 200 && usable(hit)) {
+  if (hit && assetResponse(hit)) {
     const old = await hit.blob();
     if (blockCount(rev.size) === 1) {
       if (await complete(old, rev, signal)) return true;
@@ -171,7 +161,7 @@ export async function updateAsset(
   signal.throwIfAborted();
   if (!replacement) {
     const res = await fetch(url, { cache: 'reload', signal });
-    if (res.status !== 200 || !usable(res)) return false;
+    if (!assetResponse(res)) return false;
     replacement = await res.blob();
     if (!await complete(replacement, rev, signal)) return false;
   }
@@ -192,6 +182,6 @@ export async function discardStale(
   const hit = await cache.match(url);
   if (!hit || signal.aborted) return;
   const rev = revisions.get(url);
-  if (rev && hit.status === 200 && usable(hit) && await complete(await hit.blob(), rev, signal)) return;
+  if (rev && assetResponse(hit) && await complete(await hit.blob(), rev, signal)) return;
   if (!signal.aborted) await cache.delete(url);
 }

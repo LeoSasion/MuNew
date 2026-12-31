@@ -1,14 +1,13 @@
 import { modelPath, modelScope } from './modelPath.ts';
 import { dropGearImage, gearImage } from './texturePool.ts';
 import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
-import { decodeSized, matchesSha256 } from './sharedCache.ts';
+import { assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256 } from './sharedCache.ts';
 import { type Recipe, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
 const root = './munew-models/';
 const previous = new Map<string, Promise<Catalog | undefined>>();
-const matchLocal = (path: string) => caches.match(path, { cacheName: 'mu-assets-v1' });
 
 const scope = (() => {
   if (typeof location === 'undefined' || typeof DecompressionStream === 'undefined' ||
@@ -24,16 +23,6 @@ const firstProps = new Map<string, string>();
 const bodies = chunkCache(6 * 1024 * 1024, true);
 const images = chunkCache(8 * 1024 * 1024, false);
 
-async function read(path: string) {
-  const response = await fetch(root + path, {
-    cache: path.endsWith('.json') ? 'no-cache' : 'default',
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok || !response.body || response.headers.get('content-type')?.includes('text/html'))
-    throw Error('Missing model cache entry');
-  return response;
-}
-
 function catalog(folder: string, entering = false, localOnly = false) {
   const hit = catalogs.get(folder);
   if (typeof hit === 'number') {
@@ -43,7 +32,7 @@ function catalog(folder: string, entering = false, localOnly = false) {
   // A normal worker fetch revalidates mutable manifests on the network.
   // Only consult the pre-downloaded copy for incidental pickups and effects.
   const load = localOnly ? localCatalog(matchLocal, root + folder + '.json').then(data => data ?? null)
-    : read(folder + '.json').then(decodeCatalog);
+    : fetchShared(root + folder + '.json').then(decodeCatalog);
   const pending = load.then(data => {
     if (!data) catalogs.delete(folder);
     return data;
@@ -65,8 +54,8 @@ export function warmModelCatalog(world: number) {
 // Bound both the cache and decompression. Stop at the declared size even
 // when a host replies with a valid but unrelated file.
 async function bytes(path: string, size: number, packed: boolean, localOnly: boolean) {
-  const response = localOnly ? await matchLocal(root + path) : await read(path);
-  if (!response?.ok) throw Error('Missing model chunk');
+  const response = localOnly ? await matchLocal(root + path) : await fetchShared(root + path);
+  if (!response || !assetResponse(response)) throw Error('Missing model chunk');
   return decodeSized(response, size, packed);
 }
 

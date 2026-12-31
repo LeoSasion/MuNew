@@ -3,7 +3,7 @@
 import { layerPlan } from './terrainLayers.ts';
 import { localGrass } from './localGrass.ts';
 import { gameVersion } from '../../version';
-import { decodeSized, matchesSha256 } from '../../common/sharedCache.ts';
+import { assetResponse, decodeSized, fetchShared, matchLocal, matchesSha256 } from '../../common/sharedCache.ts';
 
 const root = './munew-terrain/';
 const limit = 2 * 1024 * 1024;
@@ -22,12 +22,8 @@ function enabled() {
 }
 
 async function read(name: string) {
-  const response = await fetch(root + name, {
-    cache: name.endsWith('.json') ? 'no-cache' : 'default',
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok || !response.body || response.headers.get('content-type')?.includes('text/html'))
-    throw Error('Missing terrain cache');
+  const response = await fetchShared(root + name);
+  if (!assetResponse(response)) throw Error('Missing terrain cache');
   return response;
 }
 
@@ -85,7 +81,7 @@ function pack(key: string, size: number, worlds: number) {
 
 async function unpack(world: string, file: string, requested: ReadonlySet<string>) {
   if (globalThis.navigator?.serviceWorker?.controller && globalThis.caches &&
-      await caches.match('./game-assets/' + world + '/' + file, { cacheName: 'mu-assets-v1' })) return;
+      await matchLocal('./game-assets/' + world + '/' + file)) return;
   const files = (await catalog(world))?.files;
   if (!files || !Array.isArray(files[file])) return;
   const [key, total, sha, size, head, tail, worlds] = files[file];
@@ -101,8 +97,8 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
   let pending: Promise<Uint8Array>;
   if (partial && packs.get(key)?.size !== total) {
     if (!globalThis.navigator?.serviceWorker?.controller || !globalThis.caches) return;
-    const saved = await caches.match(root + key + '.bin', { cacheName: 'mu-assets-v1' });
-    if (!saved) return;
+    const saved = await matchLocal(root + key + '.bin');
+    if (!saved || !assetResponse(saved)) return;
     pending = decodeSized(saved, total, true);
   } else {
     pending = pack(key, total, worlds);

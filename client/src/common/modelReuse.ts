@@ -1,7 +1,7 @@
 // A repack can change every chunk URL without changing one GLB. Keep only
 // recipes whose cached inputs still reconstruct the current file exactly.
 import { bodySize, imageSize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
-import { decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
+import { assetResponse, decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
 import { modelPath } from './modelPath.ts';
 
 export type Catalog = Record<string, unknown>;
@@ -10,6 +10,7 @@ const limit = 1024 * 1024;
 export const reuseSuffix = '?mu-reuse';
 
 export async function decodeCatalog(response: Response): Promise<Catalog> {
+  if (!assetResponse(response)) throw Error('Missing model catalog');
   let value = await response.json();
   if (typeof value?.gzip === 'string') {
     const { size, gzip } = value;
@@ -26,7 +27,7 @@ export async function decodeCatalog(response: Response): Promise<Catalog> {
 export async function localCatalog(match: Match, path: string, expected?: string) {
   try {
     const response = await match(path);
-    if (!response?.ok) return;
+    if (!response || !assetResponse(response)) return;
     const bytes = await readBounded(response, limit);
     // Another tab may have updated this catalog since the downloader validated it.
     if (expected && !(await sha256Hex(bytes)).startsWith(expected)) return;
@@ -46,7 +47,7 @@ export async function localModel(previous: unknown, current: Recipe, match: Matc
   if (!equivalent(previous, current)) return;
   async function chunk(key: string, size: number, packed: boolean) {
     const response = await match('./munew-models/' + key + (packed ? '.bin' : '.img'));
-    if (!response?.ok) throw Error('Missing local model chunk');
+    if (!response || !assetResponse(response)) throw Error('Missing local model chunk');
     return decodeSized(response, size, packed);
   }
   try {

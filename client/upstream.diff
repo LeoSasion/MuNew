@@ -231,10 +231,10 @@ index dd326d9c..14511e97 100644
    it('never lets Core be unticked', async () => {
      const { assetDownload } = await import('./assetDownload');
 diff --git a/src/common/assetDownload.ts b/src/common/assetDownload.ts
-index 3611725c..fcbc0845 100644
+index 3611725c..c29342cb 100644
 --- a/src/common/assetDownload.ts
 +++ b/src/common/assetDownload.ts
-@@ -1,12 +1,16 @@
+@@ -1,13 +1,18 @@
 -import { makeAutoObservable, runInAction } from 'mobx';
 +import { makeAutoObservable, observable, runInAction } from 'mobx';
  import { gameVersion } from '../version';
@@ -245,18 +245,21 @@ index 3611725c..fcbc0845 100644
 -  sidecarsAvailable,
  } from './compressedAssets';
  import { resolveDataUrl } from '../libs/mu/dataFolder';
-
+ 
 +import { asProfile, forgetRecent, recommendation, savedProfile, saveProfile } from './downloadProfiles';
 +import { i18n } from '../i18n';
 +import { downloadPlan, preferences, type AssetGroup, type AssetsIndex } from './downloadPlan';
++import { ASSET_CACHE as CACHE } from './sharedCache';
 +import { expandIcons, expandModels, warmDownloads } from './warmDownloads';
 +export type { AssetGroup } from './downloadPlan';
 +
  /**
   * Downloading the game's assets before entering the world.
-@@ -33,24 +37,4 @@ import { resolveDataUrl } from '../libs/mu/dataFolder';
+  *
+@@ -32,26 +37,6 @@ import { resolveDataUrl } from '../libs/mu/dataFolder';
+  *    of the cheapest group there is.
   */
-
+ 
 -export type AssetGroup = {
 -  id: string;
 -  kind: 'core' | 'monsters' | 'audio' | 'icons' | 'map';
@@ -279,17 +282,21 @@ index 3611725c..fcbc0845 100644
 -
  const CHOSEN_KEY = 'mu_download_groups';
  /** How many files are in flight at once. */
-@@ -60,5 +44,6 @@ function indexUrl(): string {
+ const CONCURRENCY = 6;
+@@ -59,7 +44,8 @@ const CONCURRENCY = 6;
+ function indexUrl(): string {
    // Beside the version's own assets, like the pack index.
    const assets = gameVersion.data.assets.replace(/\/+$/, '');
 -  return `${assets.replace(/game-assets.*/, '')}assets-index.json`;
 +  const suffix = assets.endsWith('game-assets-v097d') ? '-v097d' : '';
 +  return assets.replace(/game-assets.*/, '') + 'assets-index' + suffix + '.json';
  }
-
-@@ -72,10 +57,10 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
+ 
+ /** Every file in a group, as the plain (pre-sidecar) URL. */
+@@ -71,23 +57,24 @@ export function urlsOf(group: AssetGroup): { url: string; bytes: number }[] {
+   return out;
  }
-
+ 
 -/**
 - * The URL the game will actually request for this asset, which is the only
 - * one worth downloading.
@@ -303,8 +310,9 @@ index 3611725c..fcbc0845 100644
 +    includeCore: assetDownload.selection.includeCore,
 +  });
  }
-
-@@ -84,9 +69,10 @@ class AssetDownloadStore {
+ 
+ class AssetDownloadStore {
+   index: AssetsIndex | null = null;
    /** Group ids the player has ticked. */
    chosen: Set<string> = new Set(load());
 -  /** Pack id to download with them, or '' for none. */
@@ -317,8 +325,10 @@ index 3611725c..fcbc0845 100644
 +  /** Planned bytes completed, including already cached files. */
    received = 0;
    /** Denominator for this run. */
-@@ -98,30 +84,66 @@ class AssetDownloadStore {
-
+   expected = 0;
+@@ -97,32 +84,68 @@ class AssetDownloadStore {
+   done = false;
+ 
    constructor() {
 -    makeAutoObservable(this);
 +    makeAutoObservable(this, { index: observable.ref });
@@ -345,7 +355,7 @@ index 3611725c..fcbc0845 100644
 +    resetProgress();
 +    saveProfile(this.mode);
    }
-
+ 
    get groups(): AssetGroup[] {
 -    return this.index?.groups ?? [];
 +    const index = this.index;
@@ -354,7 +364,7 @@ index 3611725c..fcbc0845 100644
 +    const { costs } = plan(index, index.groups, index.sidecars);
 +    return index.groups.map(group => ({ ...group, transfer: costs.get(group.id)! }));
    }
-
+ 
    /** What the ticked groups cost over the wire. */
    get selectedTransfer(): number {
 -    return this.groups
@@ -371,7 +381,7 @@ index 3611725c..fcbc0845 100644
 +    return this.profile === 'full' || group.kind === 'core' ||
 +      (group.kind === 'language' && group.id === 'language:' + i18n.dataPack?.folder);
    }
-
+ 
    isChosen(group: AssetGroup): boolean {
 -    // Core is not optional: without it there is no game to enter.
 -    return group.kind === 'core' || this.chosen.has(group.id);
@@ -379,7 +389,7 @@ index 3611725c..fcbc0845 100644
 +    if (this.profile === 'custom') return this.chosen.has(group.id);
 +    return this.selection.suggested.has(group.id) !== this.overrides.has(group.id);
    }
-
+ 
    toggle(group: AssetGroup): void {
 -    if (group.kind === 'core') return;
 +    if (this.running || this.required(group)) return;
@@ -395,7 +405,9 @@ index 3611725c..fcbc0845 100644
 +    if (changed === this.chosen) save(this.chosen);
    }
  }
-@@ -131,5 +153,6 @@ export const assetDownload = new AssetDownloadStore();
+ 
+@@ -130,7 +153,8 @@ export const assetDownload = new AssetDownloadStore();
+ 
  function load(): string[] {
    try {
 -    return JSON.parse(localStorage.getItem(CHOSEN_KEY) ?? '[]');
@@ -403,13 +415,15 @@ index 3611725c..fcbc0845 100644
 +    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
    } catch {
      return [];
-@@ -146,4 +169,5 @@ function save(chosen: Set<string>): void {
-
+   }
+@@ -145,16 +169,28 @@ function save(chosen: Set<string>): void {
+ }
+ 
  let indexPending: Promise<AssetsIndex | null> | null = null;
 +let lastRecommendation: string | undefined;
-
+ 
  /** The catalogue, or null when the build did not write one. */
-@@ -151,9 +175,20 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
    indexPending ??= (async () => {
      try {
 -      const res = await fetch(indexUrl());
@@ -431,16 +445,20 @@ index 3611725c..fcbc0845 100644
 +        if (!assetDownload.running && (changed || signature !== lastRecommendation)) resetProgress();
        });
        return parsed;
-@@ -164,5 +199,5 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+     } catch {
+@@ -163,7 +199,7 @@ export function loadAssetsIndex(): Promise<AssetsIndex | null> {
+       // outcome rather than an error in the player's face.
        return null;
      }
 -  })();
 +  })().finally(() => { indexPending = null; });
    return indexPending;
  }
-@@ -193,27 +228,23 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
+ 
+@@ -192,29 +228,24 @@ export function ensureCacheWorker(): Promise<ServiceWorker | null> {
+   return workerReady;
  }
-
+ 
 -function ask<T>(worker: ServiceWorker, message: unknown): Promise<T | null> {
 -  return new Promise(resolve => {
 -    const channel = new MessageChannel();
@@ -453,7 +471,10 @@ index 3611725c..fcbc0845 100644
 -    setTimeout(() => resolve(null), 15000);
 -  });
 -}
--
++// The page and the service worker share the origin's CacheStorage.
++// Let any in-flight put finish before deleting the cache.
++let clearing: Promise<void> | undefined;
+ 
 -/** Wipe everything the player downloaded. */
 -export async function clearDownloaded(): Promise<void> {
 -  const worker = await ensureCacheWorker();
@@ -464,11 +485,6 @@ index 3611725c..fcbc0845 100644
 -    assetDownload.done = false;
 -    assetDownload.progress = 0;
 -  });
-+// The page and the service worker share the origin's CacheStorage.
-+// Let any in-flight put finish before deleting the cache.
-+const CACHE = 'mu-assets-v1';
-+let clearing: Promise<void> | undefined;
-+
 +export function clearDownloaded(): Promise<void> {
 +  cancelDownload();
 +  return clearing ??= Promise.resolve(active).then(async () => {
@@ -484,10 +500,12 @@ index 3611725c..fcbc0845 100644
 +    });
 +  }).catch(reportError).finally(() => { clearing = undefined; });
  }
-
-@@ -230,107 +261,86 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
+ 
+ /** Roughly how much of the origin's quota is in use, for the screen's footer. */
+@@ -229,108 +260,87 @@ export async function storageUsed(): Promise<{ usage: number; quota: number } |
+ 
  // ------------------------------------------------------------ downloading
-
+ 
 -let cancelled = false;
 +let lastAttempt: AssetsIndex | undefined;
 +let active: Promise<void> | undefined;
@@ -500,12 +518,12 @@ index 3611725c..fcbc0845 100644
 +function reportError(e: unknown) {
 +  runInAction(() => { assetDownload.error = e instanceof Error ? e.message : String(e); });
 +}
-
+ 
  export function cancelDownload(): void {
 -  cancelled = true;
 +  controller?.abort();
  }
-
+ 
 -/**
 - * Fetch every chosen group into the cache.
 - *
@@ -515,13 +533,13 @@ index 3611725c..fcbc0845 100644
 -export async function startDownload(extraUrls: string[] = []): Promise<void> {
 -  if (assetDownload.running) return;
 +type ExtraUrls = string[] | ((signal: AbortSignal) => Promise<string[]>);
-
+ 
 -  const index = assetDownload.index ?? (await loadAssetsIndex());
 -  if (!index) return;
 +export function startDownload(extraUrls: ExtraUrls = [], packBytes = 0): Promise<void> {
 +  if (clearing) return clearing.then(() => startDownload(extraUrls, packBytes));
 +  if (active) return active;
-
+ 
 -  cancelled = false;
 +  const { signal } = controller = new AbortController();
 +  active = Promise.resolve().then(() => download(extraUrls, signal, packBytes))
@@ -540,7 +558,7 @@ index 3611725c..fcbc0845 100644
    });
 +  return active;
 +}
-
+ 
 -  try {
 -    // Before anything else: decide which of the two URL shapes this
 -    // deployment serves, or the whole download goes to the wrong one.
