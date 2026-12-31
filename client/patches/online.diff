@@ -199,6 +199,87 @@ index 984674a6..b16b941d 100644
 -      password: login.password,
        remember: login.remember,
        lastLoginAt: Date.now(),
+diff --git a/src/common/serverConfig.test.ts b/src/common/serverConfig.test.ts
+index 73e51b48..6fcb85cd 100644
+--- a/src/common/serverConfig.test.ts
++++ b/src/common/serverConfig.test.ts
+@@ -1,4 +1,4 @@
+ import { describe, expect, it } from 'vitest';
+-import { matchesSearch, type ServerProfile } from './serverConfig';
++import { matchesSearch, urlOverride, type ServerProfile } from './serverConfig';
+ 
+ const world = (patch: Partial<ServerProfile> = {}): ServerProfile => ({
+@@ -68,2 +68,22 @@ describe('matchesSearch', () => {
+   });
+ });
++
++describe('URL entry with an empty server list', () => {
++  const saved = { profiles: [], activeId: '' };
++
++  it('accepts individual overrides without seeding a local world', () => {
++    expect(urlOverride(saved, '?cs=demo.invalid:44405').profile).toMatchObject({
++      csHost: 'demo.invalid', csPort: 44405,
++    });
++    expect(urlOverride(saved, '?ws=wss://demo.invalid').profile?.wsUrl).toContain('demo.invalid');
++    expect(urlOverride(saved, '?version=S6EP3').profile?.version).toBe('S6EP3');
++    expect(urlOverride(saved, '?server=none').profile).toBeNull();
++    expect(saved.profiles).toHaveLength(0);
++  });
++
++  it('still uses the selected world before the fallback', () => {
++    const profiles = [world(), world({ id: 'demo', gsAddress: 'csHost' })];
++    expect(urlOverride({ ...saved, profiles }, '?server=demo&version=S6EP3').profile?.gsAddress)
++      .toBe('csHost');
++  });
++});
+diff --git a/src/common/serverConfig.ts b/src/common/serverConfig.ts
+index 59d64de2..34bb7375 100644
+--- a/src/common/serverConfig.ts
++++ b/src/common/serverConfig.ts
+@@ -400,11 +400,12 @@ function load(): StoredState {
+  * (case-insensitive) name.
+  */
+-function urlOverride(saved: StoredState): {
++export function urlOverride(
++  saved: StoredState,
++  search = typeof location === 'undefined' ? '' : location.search
++): {
+   profile: ServerProfile | null;
+   selectId: string | null;
+ } {
+-  if (typeof location === 'undefined') return { profile: null, selectId: null };
+-
+-  const params = new URLSearchParams(location.search);
++  const params = new URLSearchParams(search);
+   const cs = params.get('cs');
+   const ws = params.get('ws');
+@@ -422,5 +423,5 @@ function urlOverride(saved: StoredState): {
+   if (!cs && !ws && !version) return { profile: null, selectId };
+ 
+-  const base = saved.profiles.find(p => p.id === selectId) ?? saved.profiles[0];
++  const base = saved.profiles.find(p => p.id === selectId) ?? saved.profiles[0] ?? NO_WORLD;
+   const [csHost, csPort] = (cs ?? '').split(':');
+ 
+diff --git a/src/common/sessionResume.ts b/src/common/sessionResume.ts
+index d25ac398..049bca7d 100644
+--- a/src/common/sessionResume.ts
++++ b/src/common/sessionResume.ts
+@@ -95,5 +95,5 @@ export const SessionResume = new (class _SessionResume {
+   /** Cancel plus the ordinary "start over at the server list" path. */
+   giveUp(reason: 'cancelled' | 'failed'): void {
+-    this.stop();
++    this.forget();
+     Store.addNotification(
+       t(reason === 'cancelled' ? 'resume.cancelled' : 'resume.failed'),
+@@ -153,6 +153,6 @@ export const SessionResume = new (class _SessionResume {
+    */
+   onLoginFailed(): boolean {
+-    if (this.step !== 'logging-in') return false;
+-    this.stop();
++    // A later socket failure must not revive a rejected character.
++    if (this.step === 'logging-in') this.forget();
+     return false;
+   }
 diff --git a/src/store.ts b/src/store.ts
 index ac65cd9a..43c97276 100644
 --- a/src/store.ts
