@@ -30,11 +30,16 @@ def encode(value):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
 
 
-def document(path):
+def read_document(path):
     check(location(path).is_file() and path.stat().st_size <= release.MAX_INDEX, f'Invalid index: {path}')
-    data = json.loads(path.read_bytes())
+    raw = path.read_bytes()
+    data = json.loads(raw)
     check(isinstance(data, dict), f'Invalid index: {path}')
-    return data
+    return data, raw
+
+
+def document(path):
+    return read_document(path)[0]
 
 
 def languages(catalog):
@@ -91,31 +96,31 @@ def hd_packages(root, files):
         yield HD[name]
 
 
+# Static routes are shared by validation and archive assignment. Language
+# and HD folders also depend on the build's installed packages.
+ROOTS = {folder + suffix: key for key, suffix in SUFFIX.items()
+         for folder in ('Data', 'game-assets')}
+ROOTS.update(dict.fromkeys(S6, 's6'))
+ROOTS['packs-v097d'] = 'v097d'
+CATALOGS = {catalog_name(key) + ext: key + '-index' for key in SUFFIX for ext in ('', '.gz', '.br')}
+
+
 def owner(path, packs):
-    """Include English, shared tables and unknown localizations in their edition."""
-    parts = path.split('/')
-    if parts[0] == 'packs-v097d':
-        return 'v097d'
-    if parts[0] == 'packs' and 'hd-index' in packs:
+    root, _, tail = path.partition('/')
+    if root == 'packs' and 'hd-index' in packs:
         if path in (HD_INDEX, HD_INDEX + '.gz', HD_INDEX + '.br'):
             return 'hd-index'
-        if len(parts) > 1 and HD.get(parts[1]) in packs:
-            return HD[parts[1]]
-    if parts[0] in S6:
-        return 's6'
-    for key, suffix in SUFFIX.items():
-        if parts[0] == 'Data' + suffix:
-            if (len(parts) >= 3 and parts[1] == 'Local' and LANG.fullmatch(parts[2])
-                    and key + '-' + parts[2] in packs):
-                return key + '-' + parts[2]
-            return key
-        if parts[0] == 'game-assets' + suffix:
-            return key
-        # Avoid invalidating the entire edition when one locale's update hash changes.
-        catalog = catalog_name(key)
-        if path in (catalog, catalog + '.gz', catalog + '.br'):
-            return key + '-index'
-    return 'common'
+        tier = HD.get(tail.partition('/')[0])
+        if tier in packs:
+            return tier
+    key = ROOTS.get(root)
+    if not key:
+        return CATALOGS.get(path, 'common')
+    if root.startswith('Data') and tail.startswith('Local/'):
+        lang = tail[6:].partition('/')[0]
+        if LANG.fullmatch(lang) and key + '-' + lang in packs:
+            return key + '-' + lang
+    return key
 
 
 def dependencies(root, files, catalogs, packs):
@@ -257,10 +262,9 @@ def selection(packs, edition=None, languages=None, hd=None):
     return ['common', *sorted(chosen), *sorted(catalogs), *sorted(available), *textures]
 
 
-def rewrite(path, data):
+def rewrite(path, data, original):
     # Only replace files in a fresh restore. Never leave a stale precompressed
     # response at a URL whose contents have changed.
-    original = path.read_bytes()
     if original == data:
         return
     gz = path.with_name(path.name + '.gz')
@@ -276,16 +280,16 @@ def project(target, packs, selected, *, restricted=False):
     installed = [key for key in SUFFIX if key in selected]
     if 's6' in installed and (target / HD_INDEX).exists():
         path = target / HD_INDEX
-        index = document(path)
+        index, original = read_document(path)
         ids = hd_entries(index)
         check({HD[name] for name in ids} == set(HD.values()).intersection(packs), 'Incomplete HD table')
         keep = [p for p in index['packs'] if p['id'] not in HD or HD[p['id']] in selected]
         if len(keep) != len(index['packs']):
-            rewrite(path, encode(dict(index, packs=keep)))
+            rewrite(path, encode(dict(index, packs=keep)), original)
     tags = [f'<meta name="munew-editions" content="{" ".join(installed)}">']
     for key in installed:
         path = target / catalog_name(key)
-        catalog = document(path)
+        catalog, original = read_document(path)
         all_languages = languages(catalog)
         expected = {k.partition('-')[2] for k in packs if k.startswith(key + '-') and k != key + '-index'}
         check(all_languages == expected, f'Incomplete language table for {key}')
@@ -297,16 +301,16 @@ def project(target, packs, selected, *, restricted=False):
                                  or g['id'].removeprefix('language:') in keep]
             catalog.pop('built', None)
             stamp = hashlib.sha256(encode(catalog)).hexdigest()[:32]
-            rewrite(path, encode(dict(built=stamp, **catalog)))
+            rewrite(path, encode(dict(built=stamp, **catalog)), original)
     if not restricted:
         return  # An unfiltered restore must remain byte-identical.
     page = target / 'index.html'
     check(page.stat().st_size <= release.MAX_INDEX, 'Oversized entry page')
-    html = page.read_bytes()
+    original = html = page.read_bytes()
     check(b'</head>' in html and b'name="munew-editions"' not in html, 'Expected an original Vite entry page')
     if 's6' not in installed:
         html = re.sub(rb'<meta name="munew-terrain-gzip" content="[0-9 ]*">', b'', html)
-    rewrite(page, html.replace(b'</head>', ''.join(tags).encode() + b'</head>', 1))
+    rewrite(page, html.replace(b'</head>', ''.join(tags).encode() + b'</head>', 1), original)
 
 
 def unpack(source, output, *, edition=None, languages=None, hd=None):
