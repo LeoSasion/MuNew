@@ -67,6 +67,22 @@ class ReleaseTests(unittest.TestCase):
         release.unpack(self.archive, self.out)
         self.assertEqual(snapshot(self.out), snapshot(self.dist))
 
+    def test_inventory_validates_each_component_once_including_empty_folders(self):
+        parent = self.dist / 'game-assets' / '世界 1'
+        (parent / 'empty').mkdir(parents=True)
+        (parent / 'one').write_bytes(b'1')
+        (parent / 'two').write_bytes(b'2')
+        with patch.object(release, 'safe', wraps=release.safe) as validate:
+            files, dirs = release.inventory(self.dist)
+        self.assertEqual(dirs, ['game-assets', 'game-assets/世界 1', 'game-assets/世界 1/empty'])
+        self.assertEqual(list(files), ['game-assets/世界 1/one', 'game-assets/世界 1/two'])
+        self.assertEqual([call.args[0] for call in validate.call_args_list],
+                         ['game-assets', '世界 1', 'empty', 'one', 'two'])
+        # A reserved Windows name must be rejected even on a POSIX builder.
+        with patch.object(Path, 'iterdir', return_value=[self.dist / 'AUX.txt']):
+            with self.assertRaisesRegex(ValueError, 'Unsafe path'):
+                release.inventory(self.dist)
+
     def test_existing_output_and_links_are_rejected(self):
         with self.assertRaises(ValueError):
             release.pack(self.dist, self.dist / 'bad.zip')

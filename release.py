@@ -90,14 +90,16 @@ def inventory(root, blocks=None):
     files, dirs = {}, []
     total = 0
 
-    def visit(folder):
+    def visit(folder, prefix=''):
         nonlocal total
         for path in sorted(folder.iterdir()):
-            name = safe(path.relative_to(root).as_posix())
+            # Every ancestor was validated before descent. Archive input
+            # still goes through safe() with the complete untrusted path.
+            name = prefix + safe(path.name)
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
                 dirs.append(name)
-                visit(path)
+                visit(path, name + '/')
             else:
                 check(stat.S_ISREG(info.st_mode), f'No links or special files: {path}')
                 total += info.st_size
