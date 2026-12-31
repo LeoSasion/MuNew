@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyHeadOffset } from '../client/src/ecs/systems/headPose.ts';
 import { maskUpload } from '../client/src/weather/maskUpload.ts';
+import { HoverBounds } from '../client/src/ecs/systems/hoverBounds.ts';
 
 // Rotations about Z form a two-component subset of unit quaternions.
 class Rotation {
@@ -77,5 +78,72 @@ test('weather masks wait until a texture and engine are ready before clearing a 
     const texture = { getInternalTexture: () => ({ isReady }), getScene: () => scene };
     if (scene) scene.getEngine = () => ({});
     assert.equal(upload(texture, new Uint8Array(4), { x0: 0, x1: 1, z0: 0, z1: 0 }), false);
+  }
+});
+
+function target(x, z) {
+  return {
+    modelObject: { gltf: { mesh: { uniqueId: 1 } }, CurrentAction: 0 },
+    transform: { pos: { x, y: 0, z }, scale: 1 },
+    min: { x: x - 0.5, y: 0, z: z - 0.5 }, max: { x: x + 0.5, y: 2, z: z + 0.5 },
+  };
+}
+
+test('hover skips only misses on 100 sweeps of 400 static targets with non-unit rays', () => {
+  const bounds = new HoverBounds();
+  const rows = Array.from({ length: 400 }, (_, i) => target(i % 20 - 10, Math.floor(i / 20) + 1));
+  const origin = { x: 0, y: 1, z: 0 };
+  let exact = 0, hits = 0;
+  for (let tick = 0; tick < 100; tick++) {
+    const slope = Math.sin(tick * 0.13) * 0.7;
+    const ray = { origin, direction: { x: slope * 4, y: 0, z: 4 } };
+    const now = tick * 50;
+    for (const e of rows) {
+      const { min, max } = e;
+      const a = slope * min.z, b = slope * max.z;
+      const hit = Math.min(a, b) <= max.x && Math.max(a, b) >= min.x;
+      if (bounds.skip(e, ray, now)) {
+        assert.equal(hit, false);
+      } else {
+        exact++;
+        if (hit) hits++;
+        bounds.measure(e, min, max, now);
+      }
+    }
+  }
+  assert.equal(hits, 2531);
+  assert.ok(exact < 20000);
+});
+
+test('hover never trusts expired, unready or changed outfits, mounts, poses or meshes', () => {
+  const bounds = new HoverBounds(), e = target(12, 13);
+  const ray = { origin: { x: 0, y: 1, z: 0 }, direction: { x: 0, y: 0, z: 1 } };
+  assert.equal(bounds.skip(e, ray, 0), false);
+  bounds.measure(e, e.min, e.max, 0);
+  assert.equal(bounds.skip(e, ray, 50), true);
+  assert.equal(bounds.skip(e, ray, 400), false);
+  for (const invalidate of [
+    () => { e.charAppearance = { changed: true, applied: 0 }; },
+    () => { e.charAppearance.changed = false; e.charAppearance.applied++; },
+    () => { e.transform.scale++; },
+    () => { e.modelObject.CurrentAction++; },
+    () => { e.transform.pos.z += 2; },
+    () => { e.modelObject.gltf.mesh.uniqueId++; },
+    () => { e.modelObject.gltf = null; },
+  ]) {
+    invalidate();
+    assert.equal(bounds.skip(e, ray, 50), false);
+    bounds.measure(e, e.min, e.max, 50);
+  }
+  assert.equal(bounds.skip(e, ray, 51), false);
+});
+
+test('hover rechecks on bad ray data and preserves hits on both sides of the camera', () => {
+  const bounds = new HoverBounds();
+  const e = target(10, 0);
+  bounds.measure(e, e.min, e.max, 0);
+  const origin = { x: 0, y: 1, z: 0 };
+  for (const [x, skip] of [[1,false], [0,false], [-1,true], [NaN,false]]) {
+    assert.equal(bounds.skip(e, { origin, direction: { x, y: 0, z: 0 } }, 100), skip);
   }
 });

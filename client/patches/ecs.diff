@@ -1443,14 +1443,42 @@ index 60a1cc1d..cd4b01ce 100644
    }
 
 diff --git a/src/ecs/systems/pointerInputSystem.ts b/src/ecs/systems/pointerInputSystem.ts
-index 8628ab8c..d314567a 100644
+index 8628ab8c..a61993c5 100644
 --- a/src/ecs/systems/pointerInputSystem.ts
 +++ b/src/ecs/systems/pointerInputSystem.ts
-@@ -1,2 +1,3 @@
+@@ -1,2 +1,5 @@
++import { HoverBounds } from './hoverBounds';
++import { devQuery } from '../../common/devSeams';
 +import { inputListeners } from '../worldEvents';
  import {
    Color3,
-@@ -273,13 +274,14 @@ export const PointerInputSystem: ISystemFactory = world => {
+@@ -47,4 +50,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+   type Selectable = EntityTypeFromQuery<typeof query>;
+
++  const hoverBounds = devQuery('hoverBounds') === '0' ? undefined : new HoverBounds();
+   const paddedMin = new Vector3();
+   const paddedMax = new Vector3();
+@@ -82,5 +86,6 @@ export const PointerInputSystem: ISystemFactory = world => {
+    * top of it and turn an attack into a walk-to-pick-up under its blows.
+    */
+-  function resolveTarget(): Selectable | null {
++  function resolveTarget(bounds?: HoverBounds): Selectable | null {
++    const now = bounds ? performance.now() : 0;
+     let best: Selectable | null = null;
+     let bestDistance = Number.MAX_VALUE;
+@@ -96,4 +101,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       if (e.dying) continue; // corpses are neither selectable nor show a name/HP bar
+
++      if (bounds?.skip(e, tmpCameraRay, now)) continue;
+       modelObject.UpdateBoundings();
+       const bb = modelObject.BoundingBoxLocal;
+@@ -118,4 +124,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       }
+
++      bounds?.measure(e, paddedMin, paddedMax, now);
+       if (!tmpCameraRay.intersectsBoxMinMax(paddedMin, paddedMax)) continue;
+
+@@ -273,13 +280,14 @@ export const PointerInputSystem: ISystemFactory = world => {
    });
 
 +  const listeners = inputListeners(world);
@@ -1467,6 +1495,13 @@ index 8628ab8c..d314567a 100644
 +    ?.addEventListener('contextmenu', e => e.preventDefault(), listeners);
 
    let delay = 0;
+@@ -301,5 +309,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       // from where it used to stand hovers whatever used to be there.
+       aimRay();
+-      applyTarget(resolveTarget());
++      applyTarget(resolveTarget(world.pointerPressed || world.rightPointerPressed ? undefined : hoverBounds));
+     },
+   };
 diff --git a/src/ecs/systems/sceneReadySystem.ts b/src/ecs/systems/sceneReadySystem.ts
 index 01af7e4a..b07964cb 100644
 --- a/src/ecs/systems/sceneReadySystem.ts
