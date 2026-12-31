@@ -126,6 +126,10 @@ export function getTerrainLightTexture(scene: Scene): RawTexture {
       Texture.BILINEAR_SAMPLINGMODE
     );
 
+    const owned = deltaTexture;
+    owned.onDisposeObservable?.addOnce(() => {
+      if (deltaTexture === owned) deltaTexture = null;
+    });
     deltaDirty = true;
     deltaTexture.name = 'terrainDynamicLight';
     deltaTexture.wrapU = Texture.CLAMP_ADDRESSMODE;

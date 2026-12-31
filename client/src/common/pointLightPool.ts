@@ -15,7 +15,7 @@ import {
 import { dynamicLightGain, pointLightBudget } from './lightingQuality';
 import { devQueryNumber } from './devSeams';
 import { lookDirector } from '../lighting/director';
-import type { TerrainLightColor, TerrainLightEmitter } from './terrainDynamicLight';
+import { disposeTerrainDynamicLight, type TerrainLightColor, type TerrainLightEmitter } from './terrainDynamicLight';
 
 /**
  * Torch slots this session, from the lighting tier - see `pointLightBudget`
@@ -129,13 +129,29 @@ function clearGroundLight(g: GroundLight): void {
 }
 let poolScene: Scene | null = null;
 
-export function initPointLightPool(scene: Scene): void {
-  if (poolScene === scene) return;
-  poolScene = scene;
+function retirePool(scene: Scene): void {
+  if (poolScene !== scene) return;
+  poolScene = null;
+  emitters.clear();
+  ranked.length = incoming.length = distances.length = 0;
   settled = false;
   slots.length = groundLights.length = pool.length = 0;
   heldTerrain.clear();
   lastElapsedMs = 0;
+  disposeTerrainDynamicLight();
+}
+
+export function initPointLightPool(scene: Scene): void {
+  if (poolScene === scene || scene.isDisposed) return;
+  if (poolScene) {
+    // The old scene can stay alive while the new one loads. Babylon
+    // still renders its lights even after the pool forgets them.
+    poolScene.onDisposeObservable.removeCallback(retirePool);
+    for (const light of pool) light.dispose();
+    retirePool(poolScene);
+  }
+  poolScene = scene;
+  scene.onDisposeObservable.addOnce(retirePool);
 
   const size = pointLightPoolSize(scene);
   for (let i = 0; i < size; i++) {

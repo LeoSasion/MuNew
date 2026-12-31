@@ -68,7 +68,7 @@ export type AmbientBlend = 'alpha' | 'add';
  * (ZzzEffectParticle.cpp:8945), and a recipe has no cell remap to read it
  * with. A drawn ring costs nothing and needs no remap.
  */
-const procedural = new Map<string, RawTexture>();
+const procedural = new WeakMap<Scene, Map<string, RawTexture>>();
 
 type Pixels = {
   w: number;
@@ -191,8 +191,9 @@ function bubblePixels(): Pixels {
 }
 
 function proceduralTexture(scene: Scene, key: string): RawTexture {
-  const have = procedural.get(key);
-  if (have && have.getScene() === scene) return have;
+  const sprites = procedural.get(scene) ?? new Map<string, RawTexture>();
+  const have = sprites.get(key);
+  if (have) return have;
 
   const { w, h, data, mips } =
     key === 'proc:bubble' ? bubblePixels() : streakPixels();
@@ -210,9 +211,10 @@ function proceduralTexture(scene: Scene, key: string): RawTexture {
   texture.wrapU = Texture.CLAMP_ADDRESSMODE;
   texture.wrapV = Texture.CLAMP_ADDRESSMODE;
   texture.onDisposeObservable.addOnce(() => {
-    if (procedural.get(key) === texture) procedural.delete(key);
+    if (sprites.get(key) === texture) sprites.delete(key);
   });
-  procedural.set(key, texture);
+  sprites.set(key, texture);
+  procedural.set(scene, sprites);
 
   return texture;
 }
@@ -337,38 +339,35 @@ const CPU_CAPACITY_SCALE = 0.35;
  */
 const DEFAULT_RAMP = 2.5;
 
-let supported: boolean | null = null;
-
-/** Whether this engine can run the GPU path (cached after the first ask). */
-export function ambientGpuSupported(): boolean {
-  if (supported === null) {
-    try {
-      supported = GPUParticleSystem.IsSupported;
-    } catch {
-      supported = false;
-    }
+/** Babylon's static probe uses the last created engine, which can be another scene's. */
+export function ambientGpuSupported(scene?: Scene): boolean {
+  try {
+    if (!scene) return GPUParticleSystem.IsSupported;
+    const caps = scene.getEngine().getCaps();
+    return !!(caps.supportTransformFeedbacks || caps.supportComputeShaders);
+  } catch {
+    return false;
   }
-  return supported;
 }
 
-/** Shared wander noise, one per scene. */
-const noiseBySceneUid = new Map<number, NoiseProceduralTexture>();
+// getUniqueId() issues a new ID per call. Share the animated texture by
+// scene identity and stop rendering it when the last emitter drains.
+const noiseByScene = new WeakMap<Scene, { texture: NoiseProceduralTexture; users: number }>();
 
-function wanderNoise(scene: Scene): NoiseProceduralTexture {
-  const key = scene.getUniqueId();
-  let noise = noiseBySceneUid.get(key);
-  if (!noise) {
-    noise = new NoiseProceduralTexture('ambientWander', 256, scene);
-    noise.animationSpeedFactor = 4;
-    noise.persistence = 1.8;
-    noise.brightness = 0.5;
-    noise.octaves = 3;
-    noiseBySceneUid.set(key, noise);
-    scene.onDisposeObservable.addOnce(() => {
-      noiseBySceneUid.delete(key);
-    });
+function wanderNoise(scene: Scene) {
+  let entry = noiseByScene.get(scene);
+  if (!entry) {
+    const texture = new NoiseProceduralTexture('ambientWander', 256, scene);
+    texture.animationSpeedFactor = 4;
+    texture.persistence = 1.8;
+    texture.brightness = 0.5;
+    texture.octaves = 3;
+    entry = { texture, users: 0 };
+    noiseByScene.set(scene, entry);
+    texture.onDisposeObservable.addOnce(() => noiseByScene.delete(scene));
   }
-  return noise;
+  entry.users++;
+  return entry;
 }
 
 export function createAmbientSystem(
@@ -376,7 +375,7 @@ export function createAmbientSystem(
   recipe: AmbientRecipe,
   at: Vector3
 ): AmbientSystem {
-  const gpu = ambientGpuSupported();
+  const gpu = ambientGpuSupported(scene);
   const emitter = at.clone();
 
   const capacity = gpu
@@ -437,8 +436,9 @@ export function createAmbientSystem(
     system.addColorGradient(1, new Color4(c2.r, c2.g, c2.b, 0));
   }
 
-  if (recipe.noise) {
-    system.noiseTexture = wanderNoise(scene);
+  const noise = recipe.noise && wanderNoise(scene);
+  if (noise && recipe.noise) {
+    system.noiseTexture = noise.texture;
     system.noiseStrength = recipe.noise;
   }
 
@@ -506,7 +506,9 @@ export function createAmbientSystem(
     system.particleTexture = proceduralTexture(scene, recipe.texture);
   } else {
     void loadEffectTexture(scene, recipe.texture).then(texture => {
-      if (!disposed) system.particleTexture = texture;
+      if (!disposed && !scene.isDisposed) system.particleTexture = texture;
+    }, error => {
+      if (!disposed && !scene.isDisposed) console.warn('Ambient texture unavailable', recipe.texture, error);
     });
   }
 
@@ -543,12 +545,12 @@ export function createAmbientSystem(
       return strength;
     },
     dispose() {
+      if (disposed) return;
       disposed = true;
       clip?.dispose();
-      // Never the texture: the recipe file and the wander noise are shared
-      // across every ambient system (loadEffectTexture, wanderNoise), so the
-      // default `dispose(true)` would take the rain away with the leaves.
+      // File and generated sprites are shared by the scene.
       system.dispose(false);
+      if (noise && --noise.users === 0 && noiseByScene.get(scene) === noise) noise.texture.dispose();
     },
   };
 }

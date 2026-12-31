@@ -13,23 +13,7 @@ const EMITTER_GATE = devQuery('emitterGate') !== '0';
 
 const POOL_SIZE = 2048;
 
-type TextureKey =
-  | 'smoke'
-  | 'cloud'
-  | 'fire01'
-  | 'fire03'
-  | 'fireHik1'
-  | 'fireHik2'
-  | 'fireHik3'
-  | 'fireHik3Mono'
-  | 'waterfall5'
-  | 'spark03'
-  | 'flareBlue'
-  | 'fantaB'
-  | 'clud64'
-  | 'flare01';
-
-const TEXTURES: Record<TextureKey, Sheet> = {
+const TEXTURES = {
   smoke: { file: 'Effect/smoke01.OZJ', size: 64 },
   cloud: { file: 'Effect/clouds.OZJ', size: 256 },
   fire01: { file: 'Effect/Fire01.OZJ', size: 64, frames: 4 },
@@ -44,7 +28,8 @@ const TEXTURES: Record<TextureKey, Sheet> = {
   fantaB: { file: 'Effect/fantaB.OZJ', size: 64 },
   clud64: { file: 'Effect/clud64.OZJ', size: 64 },
   flare01: { file: 'Effect/flare01.OZJ', size: 64 },
-};
+} satisfies Record<string, Sheet>;
+type TextureKey = keyof typeof TEXTURES;
 
 type Particle = {
   live: boolean;
@@ -61,7 +46,6 @@ type Particle = {
   vx: number;
   vy: number;
   vz: number;
-  angleZ: number;
   lr: number;
   lg: number;
   lb: number;
@@ -75,7 +59,7 @@ type Particle = {
 type ParticleKind = {
   readonly texture: TextureKey;
   readonly blend: Blend;
-  init(p: Particle, scale: number, light: readonly [number, number, number]): void;
+  init(p: Particle, scale: number, angleZ: number): void;
   update(p: Particle, f: number, worldTimeMs: number): void;
   color(p: Particle, out: Color4): void;
 };
@@ -90,11 +74,9 @@ function fireKind(
   texture: TextureKey,
   opts: {
     lifeBase: number;
-    lifeRand: number;
     fadeBelow: number;
     gravityBase: number;
     shrinkBase: number;
-    shrinkRand: number;
     scaleBase?: number;
     gravityRand?: number;
   }
@@ -102,14 +84,12 @@ function fireKind(
   return {
     texture,
     blend: 'add',
-    init(p, scale, light) {
+    init(p, scale) {
       p.lifeTime = rand(5) + opts.lifeBase;
       p.scale = (rand(72) + (opts.scaleBase ?? 72)) * 0.01 * scale;
       p.rotation = rand(360);
       p.gravity = (rand(opts.gravityRand ?? 24) + opts.gravityBase) * 0.1;
       p.alpha = 0;
-
-      [p.tr, p.tg, p.tb] = light;
       p.lr = p.lg = p.lb = 0;
     },
     update(p, f) {
@@ -137,7 +117,7 @@ function fireKind(
       p.lb = p.tb * p.alpha;
 
       if (p.scale > 0) {
-        p.scale -= f * (rand(opts.shrinkRand) + opts.shrinkBase) * 0.01;
+        p.scale -= f * (rand(3) + opts.shrinkBase) * 0.01;
       } else {
         p.live = false;
         return;
@@ -154,15 +134,13 @@ function stripFireKind(texture: TextureKey): ParticleKind {
   return {
     texture,
     blend: 'add',
-    init(p, scale, light) {
+    init(p, scale) {
       p.lifeTime = 24;
 
       p.vz = (rand(16) + 32) * 0.1;
 
       p.scale = (rand(64) + 128) * 0.01 * scale;
       p.rotation = 0;
-
-      [p.tr, p.tg, p.tb] = light;
     },
     update(p, fps) {
       p.gravity += 0.004 * fps;
@@ -180,23 +158,64 @@ function stripFireKind(texture: TextureKey): ParticleKind {
   };
 }
 
+function driftingSmoke(warm: boolean): ParticleKind {
+  const red = warm ? 0.9 : 0.4;
+  const greenBlue = warm ? 0.5 : 0.4;
+  return {
+    texture: 'smoke',
+    blend: 'add',
+    init(p, scale) {
+      p.lifeTime = 60;
+      p.scale = scale * (rand(64) + 64) * 0.005;
+      p.rotation = rand(360);
+      p.gravity = (rand(32) + 60) * 0.1;
+      if (!warm) p.lr = p.lg = p.lb = 0.4;
+    },
+    update(p, f, t) {
+      const lum = p.lifeTime / 50;
+      p.lr = lum * red;
+      p.lg = p.lb = lum * greenBlue;
+      p.gravity -= 0.1 * f;
+      p.px += p.gravity * Math.sin(t) * 0.05 * f;
+      p.pz += p.gravity * f;
+      p.scale += f * 0.04;
+    },
+    color: plainColor,
+  };
+}
+
+function wingMote(texture: TextureKey, life: number, spin: boolean): ParticleKind {
+  return {
+    texture,
+    blend: 'add',
+    init(p) {
+      p.lifeTime = life;
+      p.rotation = rand(360);
+    },
+    update(p, f) {
+      const t = Math.max(0, Math.min(1, p.lifeTime / life));
+      if (spin) p.rotation += f;
+      p.lr = p.tr * t;
+      p.lg = p.tg * t;
+      p.lb = p.tb * t;
+    },
+    color: plainColor,
+  };
+}
+
 const KINDS = {
   fire1: fireKind('fireHik1', {
     lifeBase: 27,
-    lifeRand: 5,
     fadeBelow: 15,
     gravityBase: 64,
     shrinkBase: 5,
-    shrinkRand: 3,
   }),
 
   fire3: fireKind('fireHik3', {
     lifeBase: 17,
-    lifeRand: 5,
     fadeBelow: 10,
     gravityBase: 64,
     shrinkBase: 7,
-    shrinkRand: 3,
   }),
 
   // `BITMAP_FIRE_CURSEDLICH` SubType 4, the one every torch asks for
@@ -205,28 +224,24 @@ const KINDS = {
   // that carried it drew a second plume next to the flame.
   fire2: fireKind('fireHik2', {
     lifeBase: 12,
-    lifeRand: 5,
     fadeBelow: 10,
     gravityBase: 64,
     shrinkBase: 6,
-    shrinkRand: 3,
   }),
 
   fire157: fireKind('fireHik3Mono', {
     lifeBase: 17,
-    lifeRand: 5,
     fadeBelow: 10,
     gravityBase: 44,
     gravityRand: 14,
     scaleBase: 52,
     shrinkBase: 7,
-    shrinkRand: 3,
   }),
 
   ember: {
     texture: 'spark03',
     blend: 'add',
-    init(p, scale, light) {
+    init(p, scale) {
       p.lifeTime = rand(12) + 20;
       p.scale = (rand(60) + 90) * 0.01 * scale;
       p.rotation = rand(360);
@@ -237,12 +252,8 @@ const KINDS = {
       const a = Math.random() * Math.PI * 2;
       const r = Math.random() * 0.5;
 
-      p.angleZ = 0;
       p.vx = Math.cos(a) * r;
       p.vy = Math.sin(a) * r;
-      p.vz = 0;
-
-      [p.tr, p.tg, p.tb] = light;
     },
     update(p, f) {
       p.gravity += 0.03 * f;
@@ -274,12 +285,10 @@ const KINDS = {
    */
   fireBlue: fireKind('fantaB', {
     lifeBase: 17,
-    lifeRand: 5,
     fadeBelow: 10,
     gravityBase: 20,
     gravityRand: 16,
     shrinkBase: 7,
-    shrinkRand: 3,
   }),
 
   smoke0: {
@@ -300,7 +309,7 @@ const KINDS = {
       p.scale += fps * 0.05;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
   smoke2: {
     texture: 'smoke',
@@ -322,7 +331,7 @@ const KINDS = {
       p.scale -= fps * 0.01;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
   smoke65: {
     texture: 'smoke',
@@ -343,12 +352,12 @@ const KINDS = {
       p.pz += p.gravity * f;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
   cloud21: {
     texture: 'cloud',
     blend: 'add',
-    init(p, scale, light) {
+    init(p, scale) {
       p.lifeTime = 100;
       p.gravity = rand(1000);
       p.alpha = 0.6;
@@ -358,7 +367,6 @@ const KINDS = {
       p.pz += rand(20) - 20;
 
       p.scale = (rand(20) + 180) * 0.01 * scale;
-      [p.lr, p.lg, p.lb] = light;
     },
     update(p, f) {
       if (p.lifeTime <= 0) {
@@ -373,7 +381,7 @@ const KINDS = {
     },
     color: (p, out) =>
       out.set(p.lr * p.alpha, p.lg * p.alpha, p.lb * p.alpha, 1),
-  } satisfies ParticleKind,
+  },
 
   smoke21: {
     texture: 'smoke',
@@ -394,52 +402,10 @@ const KINDS = {
       p.scale -= f * 0.01;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
-  smoke22: {
-    texture: 'smoke',
-    blend: 'add',
-    init(p, scale) {
-      p.lifeTime = 60;
-      p.scale = scale * (rand(64) + 64) * 0.005;
-      p.rotation = rand(360);
-      p.gravity = (rand(32) + 60) * 0.1;
-    },
-    update(p, f, t) {
-      const lum = p.lifeTime / 50;
-      p.lr = lum * 0.9;
-      p.lg = lum * 0.5;
-      p.lb = lum * 0.5;
-
-      p.gravity -= 0.1 * f;
-      p.px += p.gravity * Math.sin(t) * 0.05 * f;
-      p.pz += p.gravity * f;
-      p.scale += f * 0.04;
-    },
-    color: plainColor,
-  } satisfies ParticleKind,
-
-  smoke60: {
-    texture: 'smoke',
-    blend: 'add',
-    init(p, scale) {
-      p.lifeTime = 60;
-      p.scale = scale * (rand(64) + 64) * 0.005;
-      p.rotation = rand(360);
-      p.gravity = (rand(32) + 60) * 0.1;
-      p.lr = p.lg = p.lb = 0.4;
-    },
-    update(p, f, t) {
-      const lum = p.lifeTime / 50;
-      p.lr = p.lg = p.lb = lum * 0.4;
-
-      p.gravity -= 0.1 * f;
-      p.px += p.gravity * Math.sin(t) * 0.05 * f;
-      p.pz += p.gravity * f;
-      p.scale += f * 0.04;
-    },
-    color: plainColor,
-  } satisfies ParticleKind,
+  smoke22: driftingSmoke(true),
+  smoke60: driftingSmoke(false),
 
   waterfall5_9: {
     texture: 'waterfall5',
@@ -467,16 +433,19 @@ const KINDS = {
       p.lb *= gain;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
   spark03_24: {
     texture: 'spark03',
     blend: 'add',
-    init(p) {
-      p.alpha = 1;
-
-      p.vx = (rand(3) - 1) * 2;
-      p.vy = (rand(3) - 1) * 2;
+    init(p, _scale, angleZ) {
+      // The bounce negates all three axes. Rotate once at emission.
+      const x = (rand(3) - 1) * 2;
+      const y = (rand(3) - 1) * 2;
+      const c = angleZ ? Math.cos(angleZ) : 1;
+      const s = angleZ ? Math.sin(angleZ) : 0;
+      p.vx = x * c - y * s;
+      p.vy = x * s + y * c;
       p.vz = (rand(3) - 1) * 2;
 
       p.lifeTime = 16;
@@ -504,7 +473,7 @@ const KINDS = {
       p.scale -= f * 0.02;
     },
     color: plainColor,
-  } satisfies ParticleKind,
+  },
 
   /**
    * Wings of Darkness membrane flare (ZzzObject.cpp:9860-9884). The original
@@ -512,48 +481,13 @@ const KINDS = {
    * frame; a short-lived pooled particle reads the same and costs a tenth of
    * the sprites.
    */
-  wingFlareBlue: {
-    texture: 'flareBlue',
-    blend: 'add',
-    init(p, scale, light) {
-      p.lifeTime = 6;
-      p.scale = scale;
-      p.rotation = rand(360);
-      [p.tr, p.tg, p.tb] = light;
-    },
-    update(p) {
-      // Sprite scale follows sinf(WorldTime * 0.004) * 0.3 + 0.3 in the
-      // original; the emitter passes that in, so only the fade is left.
-      const t = Math.max(0, Math.min(1, p.lifeTime / 6));
-      p.lr = p.tr * t;
-      p.lg = p.tg * t;
-      p.lb = p.tb * t;
-    },
-    color: plainColor,
-  } satisfies ParticleKind,
+  wingFlareBlue: wingMote('flareBlue', 6, false),
 
   /**
    * Wing of Storm cloud aura (ZzzObject.cpp:9896-9915): BITMAP_CLUD64 at 25
    * wing bones, luminosity |sin(WorldTime * 0.0004)| * 0.4 + 0.5.
    */
-  wingCloud: {
-    texture: 'clud64',
-    blend: 'add',
-    init(p, scale, light) {
-      p.lifeTime = 8;
-      p.scale = scale;
-      p.rotation = rand(360);
-      [p.tr, p.tg, p.tb] = light;
-    },
-    update(p, f) {
-      const t = Math.max(0, Math.min(1, p.lifeTime / 8));
-      p.rotation += f;
-      p.lr = p.tr * t;
-      p.lg = p.tg * t;
-      p.lb = p.tb * t;
-    },
-    color: plainColor,
-  } satisfies ParticleKind,
+  wingCloud: wingMote('clud64', 8, true),
 } satisfies Record<string, ParticleKind>;
 
 export type KindName = keyof typeof KINDS;
@@ -588,9 +522,9 @@ let scene: Scene | null = null;
 
 const poolKey = (texture: TextureKey, blend: Blend) => `effectParticles_${texture}:${blend}`;
 
-function getPool(target: Scene, texture: TextureKey, blend: Blend) {
+function getPool(target: Scene, texture: TextureKey, blend: Blend, key: string) {
   const group = devQueryNumber('fxgroup') ?? undefined;
-  return pools.load(target, poolKey(texture, blend), TEXTURES[texture], blend, group);
+  return pools.load(target, key, TEXTURES[texture], blend, group);
 }
 
 function acquire(pool: Pool): Sprite | null {
@@ -630,15 +564,11 @@ function ensureTicking(target: Scene) {
       if (p.lifeTime <= 0) p.live = false;
 
       if (p.live) {
-        if (p.vx !== 0 || p.vy !== 0 || p.vz !== 0) {
-          const c = p.angleZ ? Math.cos(p.angleZ) : 1;
-          const s = p.angleZ ? Math.sin(p.angleZ) : 0;
-
-          p.px += (p.vx * c - p.vy * s) * f;
-          p.py += (p.vx * s + p.vy * c) * f;
+        if (p.vx || p.vy || p.vz) {
+          p.px += p.vx * f;
+          p.py += p.vy * f;
           p.pz += p.vz * f;
         }
-
         p.kind.update(p, f, worldTimeMs);
       }
 
@@ -694,10 +624,11 @@ export async function spawnParticle(
   light: readonly [number, number, number],
   jitter = 0
 ): Promise<void> {
-  const kind = KINDS[kindName] as ParticleKind;
+  const kind: ParticleKind = KINDS[kindName];
 
-  const pool = await getPool(target, kind.texture, kind.blend);
-  if (!pool || pools.peek(target, poolKey(kind.texture, kind.blend)) !== pool) return;
+  const key = poolKey(kind.texture, kind.blend);
+  const pool = await getPool(target, kind.texture, kind.blend, key);
+  if (!pool || pools.peek(target, key) !== pool) return;
 
   const sprite = acquire(pool);
   if (!sprite) return;
@@ -721,7 +652,6 @@ export async function spawnParticle(
     vx: 0,
     vy: 0,
     vz: 0,
-    angleZ,
     lr: light[0],
     lg: light[1],
     lb: light[2],
@@ -730,7 +660,7 @@ export async function spawnParticle(
     tb: light[2],
   };
 
-  kind.init(p, scale, light);
+  kind.init(p, scale, angleZ);
 
   particles.push(p);
 }
@@ -962,7 +892,7 @@ export type HeldLook = { scale: number; r: number; g: number; b: number; rotatio
 export class HeldSprites {
   readonly #sprites: (Sprite | null)[];
   readonly #owners: (Pool | null)[];
-  readonly #blends: Blend[];
+  readonly #keys: string[];
   readonly #look: HeldLook = { scale: 1, r: 1, g: 1, b: 1, rotation: 0 };
   readonly #color = new Color4(1, 1, 1, 1);
 
@@ -972,7 +902,7 @@ export class HeldSprites {
   ) {
     this.#sprites = points.map(() => null);
     this.#owners = points.map(() => null);
-    this.#blends = points.map(point => (point.blend === 'subtract' ? 'dark' : 'add'));
+    this.#keys = points.map(p => poolKey(p.texture, p.blend === 'subtract' ? 'dark' : 'add'));
   }
 
   /** Places every sprite, or hides them all; `look(i, out)` fills point i's look. */
@@ -981,8 +911,8 @@ export class HeldSprites {
 
     for (let i = 0; i < this.points.length; i++) {
       const point = this.points[i];
-      const blend = this.#blends[i];
-      const pool = pools.peek(this.target, poolKey(point.texture, blend)) ?? null;
+      const blend = point.blend === 'subtract' ? 'dark' : 'add';
+      const pool = pools.peek(this.target, this.#keys[i]) ?? null;
 
       // The pools go with the map; a sprite of a disposed manager is gone.
       if (this.#owners[i] !== pool) {
@@ -991,7 +921,7 @@ export class HeldSprites {
       }
 
       if (!pool) {
-        if (visible) void getPool(this.target, point.texture, blend);
+        if (visible) void getPool(this.target, point.texture, blend, this.#keys[i]);
         continue;
       }
 
@@ -1033,7 +963,7 @@ export class HeldSprites {
       const sprite = this.#sprites[i];
       const pool = this.#owners[i];
 
-      if (sprite && pool && pools.peek(this.target, poolKey(this.points[i].texture, this.#blends[i])) === pool) {
+      if (sprite && pool && pools.peek(this.target, this.#keys[i]) === pool) {
         release(sprite, pool);
       }
 
