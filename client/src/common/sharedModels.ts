@@ -2,7 +2,7 @@ import { modelPath, modelScope } from './modelPath.ts';
 import { dropGearImage, gearImage } from './texturePool.ts';
 import { decodeCatalog, localCatalog, localModel, reuseSuffix, type Catalog } from './modelReuse.ts';
 import { assetResponse, catalogCache, decodeSized, fetchShared, hasCacheWorker, matchLocal, matchesSha256, recentEntries } from './sharedCache.ts';
-import { type Recipe, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
+import { type Recipe, bodyKey, bodySize, imageSize, restoreModel, valid } from './modelRecipe.ts';
 
 // Optional local S6 model cache. Keep the original GLB loader, including all
 // embedded image names and sampler settings, by restoring its exact input.
@@ -79,7 +79,7 @@ function chunkCache(limit: number, packed: boolean) {
 
 async function restore(entry: Recipe, localOnly: boolean) {
   const [sha, body, size, parts] = entry;
-  const id = typeof body === 'string' ? body : body[0];
+  const id = bodyKey(body);
   const [source, ...tiles] = await Promise.all([
     bodies.get(id, bodySize(body, size), localOnly),
     ...parts.map(part => typeof part[2] === 'string'
@@ -148,7 +148,7 @@ export async function primeMapBody(world: number, type: number, current?: () => 
     const [, body, size, parts] = entry;
     if (!parts.some(part => typeof part[2] === 'string' &&
         !images.has(part[2]) && !gearImage(part[2], imageSize(part)))) return false;
-    const id = typeof body === 'string' ? body : body[0];
+    const id = bodyKey(body);
     // A costly bundle is worth requesting only once the loader knows
     // which members are actually needed.
     if (typeof body !== 'string' && body.length === 4 && !bodies.has(id)) return true;

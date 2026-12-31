@@ -603,3 +603,25 @@ test('six common directories stay hot across repeated visits to three maps', asy
   assert.equal(seen.filter(name => name.endsWith('.json')).length, 5);
   assert.deepEqual([local, prior], [4, 9]);
 });
+
+test('adjacent image slots need no empty body spans and do not expose shared input', () => {
+  const tiles = Array.from({ length: 64 }, (_, i) => Uint8Array.of(i, 255 - i));
+  const parts = tiles.map((_, i) => [28 + 2 * i, 2, i.toString(16).padStart(32, '0')]);
+  const size = 28 + 2 * tiles.length;
+  for (const sourceSize of [28, size]) {
+    const data = new Uint8Array(sourceSize).fill(42);
+    const entry = [sha, sourceSize === size ? body : [body, 0, sourceSize], size, parts];
+    assert.ok(valid(entry));
+    const slices = [];
+    data.subarray = function (a, b) {
+      slices.push([a, b]);
+      return Uint8Array.prototype.subarray.call(this, a, b);
+    };
+    const result = restoreModel(entry, data, tiles);
+    assert.deepEqual(slices, [[0, 28]]);
+    assert.deepEqual(result, Uint8Array.from([...Array(28).fill(42), ...tiles.flatMap(t => [...t])]));
+    structuredClone(result, { transfer: [result.buffer] });
+    assert.equal(data.byteLength, sourceSize);
+    assert.equal(tiles.at(-1)[0], 63);
+  }
+});

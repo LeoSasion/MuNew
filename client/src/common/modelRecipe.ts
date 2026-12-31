@@ -38,6 +38,10 @@ function validLabels(value: unknown, end: number): value is MapLabels {
   return true;
 }
 
+export function bodyKey(body: Recipe[1]) {
+  return typeof body === 'string' ? body : body[0];
+}
+
 export function bodySize(body: Recipe[1], size: number) {
   return typeof body === 'string' ? size : typeof body[2] === 'number' ? body[2] : body[1];
 }
@@ -149,34 +153,33 @@ function restoreBody(
   tiles: readonly (Uint8Array | undefined)[]
 ): Uint8Array | undefined {
   if (source.length !== bodySize(body, size)) return;
-  function tile(i: number) {
-    const part = parts[i], image = tiles[i];
-    if (!image || image.length !== imageSize(part)) return;
-    return part.length === 5 ? image.subarray(part[3], part[3] + part[1]) : image;
-  }
-  if (typeof body !== 'string' && typeof body[2] !== 'number') {
-    const model = decodeModelBody(source, size, body[2] === 'pred' ? 'pred' : body[2] === 'xyz');
-    if (!model) return;
-    for (const [i, [at, n]] of parts.entries()) {
-      const image = tile(i);
-      if (image?.length !== n) return;
-      model.set(image, at);
-    }
-    return model;
-  }
-  // The caller may mutate or transfer the result. Never expose the shared buffer.
-  const model = new Uint8Array(size);
+  // A decoded body already includes the gaps. Standalone bodies have
+  // placeholders for the images, while bundles omit them entirely.
+  const packed = typeof body !== 'string' && typeof body[2] !== 'number';
+  const model = packed
+    ? decodeModelBody(source, size, body[2] === 'pred' ? 'pred' : body[2] === 'xyz')
+    : new Uint8Array(size);
+  if (!model) return;
   let cursor = typeof body === 'string' ? 0 : body[1];
   let end = 0;
-  for (const [i, [at, n, key]] of parts.entries()) {
-    model.set(source.subarray(cursor, cursor + at - end), end);
-    // Skip image placeholders in standalone bodies. Bundles omit them.
-    cursor += at - end + (typeof body === 'string' ? n : 0);
-    const image = typeof key === 'number' ? source.subarray(key, key + n) : tile(i);
-    if (image?.length !== n) return;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i], [at, n, key] = part;
+    if (!packed) {
+      if (at > end) model.set(source.subarray(cursor, cursor + at - end), end);
+      cursor += at - end + (typeof body === 'string' ? n : 0);
+    }
+    let image = tiles[i];
+    if (typeof key === 'number') {
+      if (packed) return;
+      image = source.subarray(key, key + n);
+    } else {
+      if (!image || image.length !== imageSize(part)) return;
+      if (part.length === 5) image = image.subarray(part[3], part[3] + n);
+    }
+    if (image.length !== n) return;
     model.set(image, at);
     end = at + n;
   }
-  model.set(source.subarray(cursor, cursor + size - end), end);
+  if (!packed && end < size) model.set(source.subarray(cursor, cursor + size - end), end);
   return model;
 }
