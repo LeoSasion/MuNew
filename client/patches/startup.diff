@@ -1,0 +1,392 @@
+diff --git a/package.json b/package.json
+index d522b887..55d194b3 100644
+--- a/package.json
++++ b/package.json
+@@ -6,8 +6,8 @@
+   "scripts": {
+     "dev": "APP_ENV=dev vite --force",
+-    "build": "APP_ENV=prod vite build && bun run copy-data && bun run compress-assets && bun run assets-index",
++    "build": "python3 -B ../../assets.py verify --client . && APP_ENV=prod vite build && bun run copy-data && bun run tools/trimDist.mjs && bun run compress-assets && bun run assets-index",
+     "copy-data": "bun run tools/copyData.ts && bun run tools/copyData.ts --src Data-v097d --out dist/Data-v097d",
+     "compress-assets": "bun run tools/compressAssets.ts",
+-    "assets-index": "bun run tools/assetsIndex.ts",
++    "assets-index": "bun run tools/assetsIndex.ts && bun run tools/assetsIndex.ts --v097d",
+     "preview": "vite preview --port 4173 --strictPort",
+     "proxy": "bun run --watch proxy/main.ts",
+diff --git a/public/sw.js b/public/sw.js
+index 55161e46..d027d2de 100644
+--- a/public/sw.js
++++ b/public/sw.js
+@@ -30,4 +30,8 @@ const ASSET_PREFIXES = [
+   '/Data-v097d/',
+   '/items/',
++  '/munew-sprites/',
++  '/munew-terrain/',
++  '/munew-gear/',
++  '/munew-models/',
+ ];
+
+@@ -47,5 +51,7 @@ self.addEventListener('activate', event => {
+
+ function isAsset(url) {
+-  return url.origin === self.location.origin && ASSET_PREFIXES.some(p => url.pathname.startsWith(p));
++  const base = new URL('.', self.location.href).pathname;
++  return url.origin === self.location.origin && url.pathname.startsWith(base) &&
++    ASSET_PREFIXES.some(p => url.pathname.startsWith(p, base.length - 1));
+ }
+
+@@ -101,5 +107,5 @@ self.addEventListener('fetch', event => {
+     return;
+   }
+-  if (!isAsset(url)) return;
++  if (!isAsset(url) || request.cache === 'reload') return;
+
+   event.respondWith(
+@@ -110,4 +116,13 @@ self.addEventListener('fetch', event => {
+       const cached = await cache.match(url.pathname + url.search);
+
++      // Manifests are mutable. Revalidate with the server and use the
++      // predownloaded copy only when the network is unavailable.
++      if (cached && /\/munew-(gear|terrain|sprites|models)\/[^/]+\.json$/.test(url.pathname)) {
++        try {
++          return await fetch(request, { cache: 'no-cache' });
++        } catch {
++          return cached;
++        }
++      }
+       if (cached) {
+         const range = request.headers.get('range');
+diff --git a/src/boot.tsx b/src/boot.tsx
+index 585df385..d2258040 100644
+--- a/src/boot.tsx
++++ b/src/boot.tsx
+@@ -1,4 +1,6 @@
++import { filterSceneMeshes } from './common/sceneCandidates';
+ import React from 'react';
+ import ReactDOM from 'react-dom/client';
++import { t } from './i18n';
+ import { App } from './App';
+ import './style.less';
+@@ -12,5 +14,5 @@ import { Economy } from './economy';
+ import { weather } from './weather';
+ import { sound } from './sound';
+-import { Engine, SceneLoader } from './libs/babylon/exports';
++import { SceneLoader } from './libs/babylon/exports';
+ import { createEngine } from './libs/babylon/utils';
+ import { devQuery } from './common/devSeams';
+@@ -69,20 +71,15 @@ reaction(
+ );
+
+-const canvas = document.querySelector('canvas')!;
+-
+-let useAntialiaing = false;
+-
+-let engine: Engine;
+-try {
+-  const result = createEngine(canvas, useAntialiaing);
+-  engine = result.engine;
+-  engine.hideLoadingUI();
+-  // Babylon's loader screen polls `scene.isReady` over the whole scene every
+-  // 100 ms per model load; ours covers loads. `?loaderPoll=1` keeps it.
+-  SceneLoader.ShowLoadingScreen = devQuery('loaderPoll') === '1';
+-} catch (e) {
+-  console.error(e);
+-  throw e;
+-}
++const engine = await createEngine(document.querySelector('canvas')!, false, () => {
++  const status = document.createElement('div');
++  status.setAttribute('role', 'status');
++  status.textContent = t('renderer.testing');
++  status.style.cssText = 'position:fixed;inset:0;display:grid;place-items:center;background:#0d0b0a;color:#e9d3a4';
++  document.body.append(status);
++  return () => status.remove();
++});
++engine.hideLoadingUI();
++// Avoid polling every model's readiness on the whole scene.
++SceneLoader.ShowLoadingScreen = devQuery('loaderPoll') === '1';
+
+ // Before the first frame: the scene is drawn at this share of the window and
+@@ -188,4 +185,5 @@ else if (document.webkitHidden !== undefined) {
+
+ const scene = new TestScene(engine);
++filterSceneMeshes(scene);
+
+ sound.init(scene);
+@@ -243,6 +241,6 @@ let frameErrorsSinceLog = 0;
+
+ /**
+- * Once a covering page's scene has loaded, one frame in this many is drawn.
+- * Loading runs at full rate: its materials only compile on drawn frames.
++ * Keep compiling materials behind the opaque picker without drawing
++ * hidden scenery on every frame. Never throttle a visible scene or ECS.
+  */
+ const COVERED_RENDER_EVERY = 6;
+@@ -266,7 +264,7 @@ engine.runRenderLoop(() => {
+     const updateEnded = performance.now();
+
+-    const idle = sceneCovered() && !Store.sceneLoading;
++    const cadence = Store.sceneLoading ? 3 : COVERED_RENDER_EVERY;
+
+-    if (!idle || ++coveredFrames % COVERED_RENDER_EVERY === 0) {
++    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
+       scene.render();
+     }
+@@ -306,12 +304,21 @@ EventBus.on('requestWarp', ({ map, pos }) => {
+   // The terrain files go out together, before the loader's first await; the
+   // loader picks up the same promises (prefetchWorld.ts).
+-  if (map !== world.mapIndex) prefetchWorldTerrain(map);
++  if (map !== world.mapIndex) prefetchWorldTerrain(map, pos);
+
+   loadMapIntoScene(world, map, pos);
+ });
+
+-preloadPregameSprites()
+-  .finally(() => Store.setSpritesLoading(false))
+-  .then(() => preloadWorldSprites());
++void preloadPregameSprites(undefined, Store.isOffline).finally(() =>
++  Store.setSpritesLoading(false)
++);
++reaction(
++  () => Store.uiState,
++  state => {
++    if (state === UIState.Characters || state === UIState.LoadingWorld || state === UIState.World) {
++      void preloadWorldSprites();
++    }
++  },
++  { fireImmediately: true }
++);
+
+ // The published server list (`common/serverList.ts`), once per launch. Nothing
+diff --git a/src/main.tsx b/src/main.tsx
+index ff625a5c..063da878 100644
+--- a/src/main.tsx
++++ b/src/main.tsx
+@@ -9,4 +9,6 @@
+  * imported only after it is assigned.
+  */
++import { warmBoot } from './common/preloadBoot';
++import { i18n } from './i18n';
+ import { ServerConfig } from './common/serverConfig';
+ import { loadGameVersion, versionIdForTag } from './version';
+@@ -22,5 +24,11 @@ watchInstallState();
+
+ async function bootstrap() {
+-  await loadGameVersion(versionIdForTag(ServerConfig.active.version));
++  const edition = versionIdForTag(ServerConfig.active.version);
++  const ready = Promise.all([
++    loadGameVersion(edition),
++    i18n.initialize(edition),
++  ]);
++  warmBoot(document);
++  await ready;
+   await import('./boot');
+ }
+diff --git a/src/version/index.ts b/src/version/index.ts
+index 40f45620..742c3855 100644
+--- a/src/version/index.ts
++++ b/src/version/index.ts
+@@ -14,6 +14,6 @@
+  */
+ import {
+-  DEFAULT_VERSION_ID,
+-  VERSION_REGISTRY,
++  DEFAULT_VERSION_ID as preferred,
++  VERSION_REGISTRY as registry,
+   type VersionEntry,
+   type VersionPackets,
+@@ -22,4 +22,9 @@ import {
+ import type { GameVersion } from './contract';
+
++import { installedVersions } from '../common/installedAssets';
++
++const VERSION_REGISTRY = installedVersions(registry);
++const DEFAULT_VERSION_ID = VERSION_REGISTRY.find(v => v.id === preferred)?.id ?? VERSION_REGISTRY[0].id;
++
+ export let gameVersion: GameVersion;
+ export let versionPackets: VersionPackets;
+@@ -100,4 +105,6 @@ export function versionUi(): VersionUi | null {
+  */
+ export function ensureActiveVersion(tag: string | undefined): boolean {
++  if (tag && registry.some(v => v.listTag.toLowerCase() === tag.trim().toLowerCase()) &&
++      !versionByTag(tag)) return false;
+   if (versionIdForTag(tag) === gameVersion.id) return true;
+
+diff --git a/tools/assetsIndex.ts b/tools/assetsIndex.ts
+index dd69033..4a5e4a2 100644
+--- a/tools/assetsIndex.ts
++++ b/tools/assetsIndex.ts
+@@ -15,7 +15,10 @@
+ // rule here would rot.
+
++import { createHash } from 'node:crypto';
+ import { existsSync, readdirSync, statSync, writeFileSync } from 'fs';
+ import { join, relative, resolve, sep } from 'path';
+ import { COMPRESSED_EXTENSIONS, COMPRESSED_SUFFIX } from '../src/common/compressedAssets';
++import { attachUpdates, detachIcons, downloadCatalog, languages, markTerrainGzip } from './downloadCatalog';
++import type { AssetGroup as Group, DownloadRow } from '../src/common/downloadPlan';
+ import { MAP_LAYERS } from '../src/maps/layers';
+
+@@ -27,5 +30,6 @@ function arg(name: string, fallback: string): string {
+ const ROOT = resolve(import.meta.dir, '..');
+ const TREE = resolve(ROOT, arg('--root', 'dist'));
+-const OUT = resolve(ROOT, arg('--out', join(arg('--root', 'dist'), 'assets-index.json')));
++const suffix = process.argv.includes('--v097d') ? '-v097d' : '';
++const OUT = resolve(ROOT, arg('--out', join(arg('--root', 'dist'), 'assets-index' + suffix + '.json')));
+
+ if (!existsSync(TREE)) {
+@@ -34,29 +38,21 @@ if (!existsSync(TREE)) {
+ }
+
++if (suffix && !existsSync(join(TREE, 'game-assets' + suffix)) && !existsSync(join(TREE, 'Data' + suffix)))
++  process.exit(0);
++
+ const slash = (p: string) => p.split(sep).join('/');
+
+ type Entry = { name: string; bytes: number; gz: number | null };
+-type Group = {
+-  id: string;
+-  /** `core` is never optional; the rest the player chooses. */
+-  kind: 'core' | 'monsters' | 'audio' | 'icons' | 'map';
+-  name: string;
+-  /** Asset-folder number, for map groups. */
+-  world?: number;
+-  files: number;
+-  bytes: number;
+-  /** What it costs over the wire: the sidecar where there is one. */
+-  transfer: number;
+-  dirs: [string, [string, number][]][];
+-};
++const delivery = downloadCatalog(TREE);
+
+ /** Files that exist in the tree but the client never asks for. */
+ function ignored(rel: string): boolean {
+   const lower = rel.toLowerCase();
++  if (delivery.skip(rel)) return true;
+   if (lower.endsWith(COMPRESSED_SUFFIX)) return true; // counted with its source
+   if (lower.endsWith('assets-index.json')) return true;
+   // The converter leaves the intermediate images beside the GLBs it baked
+   // them into; nothing loads them.
+-  if (/^game-assets\/.*\.(jpg|jpeg|tga)$/.test(lower)) return true;
++  if (/^game-assets(?:-v097d)?\/.*\.(jpg|jpeg|tga)$/.test(lower)) return true;
+   return false;
+ }
+@@ -70,5 +66,5 @@ function walk(dir: string): string[] {
+     else if (e.isFile()) out.push(p);
+   }
+-  return out;
++  return out.sort();
+ }
+
+@@ -103,5 +99,5 @@ const CORE_FOLDERS = new Set(['Player', 'Item', 'NPC', 'Effect', 'Skill', 'Instr
+ /** Which group a tree-relative path belongs to, or null to leave it out. */
+ function groupOf(rel: string): { id: string; kind: Group['kind']; world?: number } | null {
+-  const parts = rel.split('/');
++  const parts = rel.replace(/^(game-assets|Data)-v097d\//, '$1/').split('/');
+
+   if (parts[0] === 'items') return { id: 'icons', kind: 'icons' };
+@@ -118,4 +114,8 @@ function groupOf(rel: string): { id: string; kind: Group['kind']; world?: number
+
+   if (parts[0] === 'Data') {
++    const folder = parts[2];
++    // Always include English and the shared files at Local's root.
++    if (parts[1] === 'Local' && parts.length >= 4 && languages.has(folder))
++      return { id: 'language:' + folder, kind: 'language' };
+     // A map's minimap lives in the original tree, not the converted one.
+     const world = /^World(\d+)$/.exec(parts[1] ?? '');
+@@ -131,4 +131,5 @@ const groups = new Map<string, Group>();
+
+ function nameFor(id: string, kind: Group['kind'], world?: number): string {
++  if (kind === 'language') return languages.get(id.slice(9))!;
+   if (kind === 'map') {
+     const names = worldNames.get(world!) ?? [];
+@@ -142,5 +143,5 @@ function nameFor(id: string, kind: Group['kind'], world?: number): string {
+ let skipped = 0;
+
+-for (const top of ['game-assets', 'items', 'Data']) {
++for (const top of ['game-assets' + suffix, 'items', 'Data' + suffix]) {
+   const base = join(TREE, top);
+   for (const abs of walk(base)) {
+@@ -176,5 +177,9 @@ for (const top of ['game-assets', 'items', 'Data']) {
+       group.dirs.push(bucket);
+     }
+-    bucket[1].push([entry.name, entry.bytes]);
++    const variant = delivery.replacement(rel);
++    const row: DownloadRow = [entry.name, entry.bytes];
++    if (entry.gz !== null || variant !== undefined) row.push(entry.gz ?? 0);
++    if (variant !== undefined) row.push(variant);
++    bucket[1].push(row);
+     group.files++;
+     group.bytes += entry.bytes;
+@@ -186,20 +191,21 @@ const sidecars = [...groups.values()].some(g => g.transfer < g.bytes);
+
+ const ordered = [...groups.values()].sort((a, b) => {
+-  const rank = (g: Group) => ['core', 'monsters', 'audio', 'icons', 'map'].indexOf(g.kind);
++  const rank = (g: Group) => ['core', 'monsters', 'audio', 'icons', 'map', 'language'].indexOf(g.kind);
+   return rank(a) - rank(b) || (a.world ?? 0) - (b.world ?? 0);
+ });
+ for (const g of ordered) g.dirs.sort((a, b) => a[0].localeCompare(b[0]));
+
+-writeFileSync(
+-  OUT,
+-  JSON.stringify({
+-    built: new Date().toISOString(),
+-    // Whether this deployment ships gzip sidecars. The client still reads its
+-    // own latch; this is so the screen can quote the right total before any
+-    // asset has been read.
+-    sidecars,
+-    groups: ordered,
+-  })
+-);
++// Freeze each group's row order before detaching any optional lists.
++for (const g of ordered) attachUpdates(TREE, OUT, g);
++
++const icons = groups.get('icons');
++if (icons) detachIcons(OUT, icons);
++
++// Identical input must not invalidate the main index on every rebuild.
++const modelList = delivery.modelList(OUT, ordered);
++const catalog = { sidecars, groups: ordered, variants: delivery.variants, modelList };
++const built = createHash('sha256').update(JSON.stringify(catalog)).digest('hex').slice(0, 32);
++writeFileSync(OUT, JSON.stringify({ built, ...catalog }));
++if (!suffix && TREE === resolve(ROOT, 'dist')) markTerrainGzip(TREE, ordered);
+
+ const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
+diff --git a/vite.config.ts b/vite.config.ts
+index d0b5b221..71b315ea 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -1,11 +1,15 @@
+ /// <reference types="vitest/config" />
+ import { defineConfig } from 'vite';
++import { clientChunk, preloadBoot } from './src/build/startup';
++import { compactLocales } from './src/i18n/packLocale';
+
+ // Game versions are selected at runtime (versions/registry.ts, loaded by
+ // src/main.tsx before the app boots); one build carries all of them.
+
++const optimizeStartup = process.env.MU_STARTUP !== 'legacy';
++
+ export default defineConfig({
+   base: './',
+-  plugins: [],
++  plugins: [compactLocales, optimizeStartup && preloadBoot],
+   /**
+    * The two services the UI talks to, each its own process. Proxied here so
+@@ -40,15 +44,6 @@ export default defineConfig({
+     rollupOptions: {
+       output: {
+-        // Function form: assigns exactly these modules, nothing rides along.
+-        manualChunks(id: string) {
+-          // The generated packet classes are ~40 000 lines and were the bulk
+-          // of the app chunk (todo C9). They import only common/binaryUtils
+-          // and common/types, both engine-free, so they split cleanly; while
+-          // they still imported common/utils this dragged 2.4 MB of Babylon
+-          // into the chunk with them.
+-          if (/\/src\/common\/packets\/(ServerToClient|ClientToServer|ConnectServer)Packets\.ts$/.test(id)) {
+-            return 'packets';
+-          }
+-          if (/@babylonjs\/(core|loaders|materials)\//.test(id)) return 'bjs';
++        manualChunks(id, graph) {
++          return clientChunk(id, graph, optimizeStartup);
+         },
+       },

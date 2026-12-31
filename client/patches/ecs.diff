@@ -1,0 +1,1650 @@
+diff --git a/src/ecs/systems/ambientParticleSystem.ts b/src/ecs/systems/ambientParticleSystem.ts
+index fc1d13a4..e8d4528d 100644
+--- a/src/ecs/systems/ambientParticleSystem.ts
++++ b/src/ecs/systems/ambientParticleSystem.ts
+@@ -134,4 +134,5 @@ type Slot = {
+   /** `indoors`: the hero is under a roof the room clip cannot judge, so sky
+    *  weather must not follow them in at all. */
++  applies?: (world: ENUM_WORLD) => boolean;
+   active: (world: ENUM_WORLD, indoors: boolean) => boolean;
+   placeAt?: (out: Vector3) => void;
+@@ -149,4 +150,7 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+   const areas = world.with('interactiveArea', 'worldIndex');
+
++  const on = () => GameOptions.ambientParticles;
++  const outside = (_map: ENUM_WORLD, indoors: boolean) => on() && !indoors;
++  let mapSlots: Slot[] = [];
+   const slots: Slot[] = [
+     ...LEAF_RECIPES.map(
+@@ -154,6 +158,6 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+         recipe,
+         followHero: true,
+-        active: (map, indoors) =>
+-          GameOptions.ambientParticles && !indoors && map === leafMap,
++        applies: map => map === leafMap,
++        active: outside,
+       })
+     ),
+@@ -164,10 +168,12 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+       recipe: ATLANS_DRIFT,
+       followHero: true,
+-      active: map => GameOptions.ambientParticles && UNDERWATER_MAPS.has(map),
++      applies: map => UNDERWATER_MAPS.has(map),
++      active: on,
+     },
+     {
+       recipe: ATLANS_BUBBLES,
+       followHero: true,
+-      active: map => GameOptions.ambientParticles && UNDERWATER_MAPS.has(map),
++      applies: map => UNDERWATER_MAPS.has(map),
++      active: on,
+     },
+     // Snow falls on the maps that declare a fall (`SNOWFALL_MAPS`: Devias and
+@@ -177,12 +183,12 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+       recipe: DEVIAS_SNOW,
+       followHero: true,
+-      active: (map, indoors) =>
+-        GameOptions.ambientParticles && !indoors && SNOWFALL_MAPS.has(map),
++      applies: map => SNOWFALL_MAPS.has(map),
++      active: outside,
+     },
+     {
+       recipe: DEVIAS_SNOW_BIG,
+       followHero: true,
+-      active: (map, indoors) =>
+-        GameOptions.ambientParticles && !indoors && SNOWFALL_MAPS.has(map),
++      applies: map => SNOWFALL_MAPS.has(map),
++      active: outside,
+     },
+     // Blood Castle's embers. Not weather: they come off the burning castle,
+@@ -191,5 +197,6 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+       recipe: BLOOD_CASTLE_MOTES,
+       followHero: true,
+-      active: map => GameOptions.ambientParticles && inBloodCastle(map),
++      applies: inBloodCastle,
++      active: on,
+     },
+     {
+@@ -212,5 +219,6 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+         followHero: false,
+         room,
+-        active: current => GameOptions.ambientParticles && current === map,
++        applies: current => current === map,
++        active: on,
+         placeAt: out => {
+           out.set(
+@@ -269,9 +277,12 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+       // The one hard cut: these emitters are placed in the world we just
+       // left, so they cannot be allowed to drain across the warp.
+-      if (lastMap !== null && map !== lastMap) {
++      if (map !== lastMap) {
+         for (const have of live.values()) have.ambient.dispose();
+         live.clear();
++        // Only map membership is static. Options, shelter, room bounds,
++        // schedules and fading emitters still update every frame.
++        mapSlots = slots.filter(slot => !slot.applies || slot.applies(map));
++        lastMap = map;
+       }
+-      lastMap = map;
+
+       // The weather itself (rain ramp, settled snow, wetness) was stepped by
+@@ -300,5 +311,5 @@ export const AmbientParticleSystem: ISystemFactory = world => {
+       const now = serverNow();
+
+-      for (const slot of slots) {
++      for (const slot of mapSlots) {
+         const eligible =
+           slot.active(map, indoors) &&
+diff --git a/src/ecs/systems/animationSystem.ts b/src/ecs/systems/animationSystem.ts
+index 0a0cd211..a8e71911 100644
+--- a/src/ecs/systems/animationSystem.ts
++++ b/src/ecs/systems/animationSystem.ts
+@@ -47,8 +47,9 @@ import {
+   inChaosCastle,
+   isSwimWorld,
++  type MoveSpeedInput,
+ } from '../../common/locomotion';
+ import { isWingItem } from '../../common/wings';
+ import { heldWeapons } from '../../common/chaosCastleUnit';
+-import { isRidingMount, petSpec } from '../../common/pets';
++import { petSpec } from '../../common/pets';
+ import { Store } from '../../store';
+
+@@ -58,17 +59,23 @@ import { Store } from '../../store';
+ // Death (delay, Die clip, corpse, fade, despawn) is owned by DeathSystem.
+
+-const MONSTER_ONE_SHOT_ACTIONS = new Set<MonsterActionType>([
+-  // A finished STOP2 goes back to STOP1 (ZzzCharacter.cpp:3530); the Assassin summon arrives in it.
+-  MonsterActionType.Stop2,
+-  MonsterActionType.Attack1,
+-  MonsterActionType.Attack2,
+-  MonsterActionType.Attack3,
+-  MonsterActionType.Attack4,
+-  MonsterActionType.Shock,
+-  MonsterActionType.Appear,
+-]);
++// Stop2 is the alternate idle clip used by the Assassin summon.
++function isOneShotMonsterAction(action: MonsterActionType): boolean {
++  switch (action) {
++    case MonsterActionType.Stop2:
++    case MonsterActionType.Attack1:
++    case MonsterActionType.Attack2:
++    case MonsterActionType.Attack3:
++    case MonsterActionType.Attack4:
++    case MonsterActionType.Shock:
++    case MonsterActionType.Appear:
++      return true;
++    default:
++      return false;
++  }
++}
+
+ /** eDeBuff_Stun (61) and eDeBuff_Sleep (72) skip PlayAnimation: the body holds its frame (ZzzCharacter.cpp:2552-2555). */
+-const isHeld = (buffs: ReadonlySet<number> | undefined): boolean => !!buffs && (buffs.has(61) || buffs.has(72));
++const isHeld = (buffs: ReadonlySet<number> | undefined): boolean =>
++  !!buffs?.size && (buffs.has(61) || buffs.has(72));
+ /** The rate each held clip had, given back on release. */
+ const heldModels = new WeakMap<ModelObject, { action: number; ratio: number }>();
+@@ -154,5 +161,5 @@ function playMonsterClip(
+     model.actionPlaySpeed(clip) ??
+     monsterPlaySpeed(monsterModelTypeOf(skin), clip);
+-  model.playAction(clip, !MONSTER_ONE_SHOT_ACTIONS.has(clip));
++  model.playAction(clip, !isOneShotMonsterAction(clip));
+ }
+
+@@ -180,6 +187,5 @@ export const AnimationSystem: ISystemFactory = world => {
+     'modelObject',
+     'monsterAnimation',
+-    'movement',
+-    'modelObject'
++    'movement'
+   );
+
+@@ -190,29 +196,18 @@ export const AnimationSystem: ISystemFactory = world => {
+    * switch - a winged character in Atlans flies, it does not swim.
+    */
+-  function calculateAnimation(ctx: {
+-    pose: CharacterPose;
+-    inSafeZone: boolean;
+-    isMoving: boolean;
+-    run: number;
+-    wings: boolean;
+-    riding: boolean;
+-    /** The rider is on a Dark Horse, which has its own clip pair. */
+-    ridingHorse: boolean;
+-    /** The rider is on a Fenrir: weapon-split clips, run break at 20. */
+-    ridingFenrir: boolean;
+-    swimWorld: boolean;
+-  }): PlayerAction {
+-    const armed = isArmed(ctx.pose.hands);
+-    const crossbow = equippedCrossbow(ctx.pose.hands);
+-    const running = ctx.run >= RUN_THRESHOLD;
++  function calculateAnimation(
++    move: MoveSpeedInput,
++    pose: CharacterPose & { isMoving: boolean; ridingHorse: boolean; swimWorld: boolean }
++  ): PlayerAction {
++    const running = move.run >= RUN_THRESHOLD;
+
+     // The Fenrir is tested first (SetPlayerStop:164-187, SetPlayerWalk:
+     // 466-476): its own weapon-split families, breaking into the run clips
+     // at FENRIR_RUN_DELAY instead of the usual 40.
+-    if (ctx.ridingFenrir && !ctx.inSafeZone) {
+-      if (!ctx.isMoving) return chooseFenrirIdleAction(ctx.pose);
+-      return ctx.run < FENRIR_RUN_DELAY
+-        ? chooseFenrirWalkAction(ctx.pose)
+-        : chooseFenrirRunAction(ctx.pose);
++    if (move.fenrir && !move.inSafeZone) {
++      if (!pose.isMoving) return chooseFenrirIdleAction(pose);
++      return move.run < FENRIR_RUN_DELAY
++        ? chooseFenrirWalkAction(pose)
++        : chooseFenrirRunAction(pose);
+     }
+
+@@ -220,6 +215,6 @@ export const AnimationSystem: ISystemFactory = world => {
+     // split - both arms of the original pick the same clip
+     // (SetPlayerStop:189-195, SetPlayerWalk:477-480).
+-    if (ctx.ridingHorse && !ctx.inSafeZone) {
+-      return ctx.isMoving
++    if (pose.ridingHorse && !move.inSafeZone) {
++      return pose.isMoving
+         ? PlayerAction.PLAYER_RUN_RIDE_HORSE
+         : PlayerAction.PLAYER_STOP_RIDE_HORSE;
+@@ -227,6 +222,7 @@ export const AnimationSystem: ISystemFactory = world => {
+
+     // Horn of Uniria / Dinorant (SetPlayerStop:201-209, SetPlayerWalk:485-527).
+-    if (ctx.riding && !ctx.inSafeZone) {
+-      if (ctx.isMoving) {
++    if (move.riding && !move.inSafeZone) {
++      const armed = isArmed(pose.hands);
++      if (pose.isMoving) {
+         return armed
+           ? PlayerAction.PLAYER_RUN_RIDE_WEAPON
+@@ -239,6 +235,7 @@ export const AnimationSystem: ISystemFactory = world => {
+
+     // Wings (`Fly`, SetPlayerStop:213-245; SetPlayerWalk:533-541).
+-    if (!ctx.inSafeZone && ctx.wings) {
+-      if (ctx.isMoving) {
++    if (!move.inSafeZone && move.wings) {
++      const crossbow = equippedCrossbow(pose.hands);
++      if (pose.isMoving) {
+         return crossbow
+           ? PlayerAction.PLAYER_FLY_CROSSBOW
+@@ -253,18 +250,18 @@ export const AnimationSystem: ISystemFactory = world => {
+     // SetPlayerStop sets `Fly = true` for these maps outside a safe zone
+     // (:218-219), which is what makes a character tread water.
+-    if (!ctx.inSafeZone && ctx.swimWorld) {
+-      if (ctx.isMoving) {
++    if (!move.inSafeZone && pose.swimWorld) {
++      if (pose.isMoving) {
+         return running
+           ? PlayerAction.PLAYER_RUN_SWIM
+           : PlayerAction.PLAYER_WALK_SWIM;
+       }
+-      return crossbow
++      return equippedCrossbow(pose.hands)
+         ? PlayerAction.PLAYER_STOP_FLY_CROSSBOW
+         : PlayerAction.PLAYER_STOP_FLY;
+     }
+
+-    if (!ctx.isMoving) return chooseIdleAction(ctx.pose);
++    if (!pose.isMoving) return chooseIdleAction(pose);
+
+-    return running ? chooseRunAction(ctx.pose) : chooseWalkAction(ctx.pose);
++    return running ? chooseRunAction(pose) : chooseWalkAction(pose);
+   }
+
+@@ -286,5 +283,7 @@ export const AnimationSystem: ISystemFactory = world => {
+       const bloodCastle = inBloodCastle(mapIndex);
+
+-      for (const entity of playersQuery) {
++      const players = playersQuery.entities;
++      for (let i = players.length - 1; i >= 0; i--) {
++        const entity = players[i];
+         const { playerAnimation, movement, attributeSystem, modelObject } = entity;
+
+@@ -324,5 +323,5 @@ export const AnimationSystem: ISystemFactory = world => {
+           !chaosCastle && isWingItem(hands?.wings) ? hands!.wings : null;
+         const mount = petSpec(hands?.pet);
+-        const riding = isRidingMount(hands?.pet);
++        const riding = mount?.kind === 'mount';
+         const ridingHorse = riding && mount?.riderClips === 'horse';
+         const ridingFenrir = riding && mount?.riderClips === 'fenrir';
+@@ -422,5 +421,5 @@ export const AnimationSystem: ISystemFactory = world => {
+         if (!moving && holdsNovaCharge(entity, playerAnimation.action)) continue;
+
+-        if (isOneShotPlayerAction(playerAnimation.action) && !moving) {
++        if (!moving && isOneShotPlayerAction(playerAnimation.action)) {
+           // Hold the one-shot clip until it has played through once, then
+           // fall back to idle/walk (ActionIterationWasFinished is set by the
+@@ -451,30 +450,25 @@ export const AnimationSystem: ISystemFactory = world => {
+           npcClass ?? hands?.charClass ?? Store.playerData.charClass;
+
+-        playerAnimation.action = calculateAnimation({
+-          pose: {
+-            hands: heldWeapons(entity, mapIndex),
+-            baseClass: getBaseClass(charClass),
+-            isFemale:
+-              npcClass !== undefined
+-                ? isFemaleClass(npcClass)
+-                : attributeSystem.isAboveZero('isFemale'),
+-            // "(no weapon) or (safe zone outside Blood Castle)" - the caller
+-            // side of the collapse is the safe zone; the no-weapon half is
+-            // tested inside chooseIdleAction / chooseWalkAction.
+-            weaponsStowed: inSafeZone && !bloodCastle,
+-            inChaosCastle: chaosCastle,
+-          },
+-          inSafeZone,
++        playerAnimation.action = calculateAnimation(speedInput, {
++          hands: heldWeapons(entity, mapIndex),
++          baseClass: getBaseClass(charClass),
++          isFemale:
++            npcClass !== undefined
++              ? isFemaleClass(npcClass)
++              : attributeSystem.isAboveZero('isFemale'),
++          // "(no weapon) or (safe zone outside Blood Castle)" - the caller
++          // side of the collapse is the safe zone; the no-weapon half is
++          // tested inside chooseIdleAction / chooseWalkAction.
++          weaponsStowed: inSafeZone && !bloodCastle,
++          inChaosCastle: chaosCastle,
+           isMoving: moving,
+-          run: playerAnimation.run,
+-          wings: !!wings,
+-          riding,
+           ridingHorse,
+-          ridingFenrir,
+           swimWorld,
+         });
+       }
+
+-      for (const entity of playerAnimatableQuery) {
++      const playerModels = playerAnimatableQuery.entities;
++      for (let i = playerModels.length - 1; i >= 0; i--) {
++        const entity = playerModels[i];
+         const { playerAnimation, modelObject } = entity;
+         const playerObject = modelObject as PlayerObject;
+@@ -503,10 +497,12 @@ export const AnimationSystem: ISystemFactory = world => {
+         const isRageFighter = baseClass === BaseClass.RageFighter;
+
++        // The initial idle/walk/run block has no attack stats or key-based rate changes.
++        const locomotion = action < PlayerAction.PLAYER_ATTACK_FIST;
+         const speed =
+           playerObject.actionPlaySpeed(action) ??
+           playerPlaySpeed(
+             action,
+-            attrs?.getValue('attackSpeed') ?? 0,
+-            attrs?.getValue('magicSpeed') ?? 0,
++            locomotion ? 0 : attrs?.getValue('attackSpeed') ?? 0,
++            locomotion ? 0 : attrs?.getValue('magicSpeed') ?? 0,
+             isRageFighter
+           );
+@@ -515,13 +511,7 @@ export const AnimationSystem: ISystemFactory = world => {
+         const slow = debuffSlowsClip(action) ? debuffSlow(entity.buffs) : 1;
+         if (playerObject.CurrentAction === action) {
+-          playerObject.setAnimationSpeed(
+-            speed *
+-              slow *
+-              playerFrameSpeedScale(
+-                action,
+-                playerObject.actionFrame(),
+-                baseClass === BaseClass.DarkLord
+-              )
+-          );
++          const scale = locomotion ? 1 :
++            playerFrameSpeedScale(action, playerObject, baseClass === BaseClass.DarkLord);
++          playerObject.setAnimationSpeed(speed * slow * scale);
+         } else {
+           playerObject.AnimationSpeed = speed * slow;
+@@ -576,5 +566,7 @@ export const AnimationSystem: ISystemFactory = world => {
+       }
+
+-      for (const entity of monsterAnimatableQuery) {
++      const monsterModels = monsterAnimatableQuery.entities;
++      for (let i = monsterModels.length - 1; i >= 0; i--) {
++        const entity = monsterModels[i];
+         const { monsterAnimation, movement, modelObject } = entity;
+         if (!modelObject.Ready) continue;
+@@ -591,5 +583,5 @@ export const AnimationSystem: ISystemFactory = world => {
+         if (entity.dying) continue;
+
+-        const oneShot = MONSTER_ONE_SHOT_ACTIONS.has(monsterAnimation.action);
++        let oneShot = isOneShotMonsterAction(monsterAnimation.action);
+         if (
+           oneShot &&
+@@ -598,8 +590,9 @@ export const AnimationSystem: ISystemFactory = world => {
+         ) {
+           monsterAnimation.action = MonsterActionType.Stop1;
++          oneShot = false;
+         }
+
+         const isMoving = movement.velocity.x !== 0 || movement.velocity.y !== 0;
+-        if (isMoving && !MONSTER_ONE_SHOT_ACTIONS.has(monsterAnimation.action)) {
++        if (isMoving && !oneShot) {
+           monsterAnimation.action = MonsterActionType.Walk;
+         } else if (!isMoving && monsterAnimation.action === MonsterActionType.Walk) {
+@@ -613,5 +606,5 @@ export const AnimationSystem: ISystemFactory = world => {
+           modelObject.actionPlaySpeed(action) ??
+           monsterPlaySpeed(monsterModelTypeOf(entity.npcType), action);
+-        modelObject.playAction(action, !MONSTER_ONE_SHOT_ACTIONS.has(action));
++        modelObject.playAction(action, !oneShot);
+         holdClip(modelObject, isHeld(entity.buffs));
+       }
+diff --git a/src/ecs/systems/boidSystem.ts b/src/ecs/systems/boidSystem.ts
+index 0a81b25f..ab6590b3 100644
+--- a/src/ecs/systems/boidSystem.ts
++++ b/src/ecs/systems/boidSystem.ts
+@@ -158,5 +158,7 @@ export const BoidSystem: ISystemFactory = world => {
+
+   function despawnAll(): void {
+-    for (const e of [...boids]) {
++    const members = boids.entities;
++    for (let i = members.length - 1; i >= 0; i--) {
++      const e = members[i];
+       world.remove(e);
+       e.modelObject?.dispose();
+@@ -219,5 +221,5 @@ export const BoidSystem: ISystemFactory = world => {
+    * then a turn-rate limit - which is what keeps a flock from snapping.
+    */
+-  function flock(self: Entity, ticks: number): void {
++  function flock(self: Entity, ticks: number, neighbours: readonly Entity[]): void {
+     const s = self.boid!;
+     const p = self.transform!.pos;
+@@ -227,5 +229,7 @@ export const BoidSystem: ISystemFactory = world => {
+     let tz = 0;
+
+-    for (const other of boids) {
++    // Miniplex walks in reverse. Keep that order for identical steering sums.
++    for (let i = neighbours.length - 1; i >= 0; i--) {
++      const other = neighbours[i];
+       if (other === self) continue;
+
+@@ -233,4 +237,6 @@ export const BoidSystem: ISystemFactory = world => {
+       const dx = p.x - o.x;
+       const dz = p.z - o.z;
++      // Outside the enclosing square, the exact radius cannot matter.
++      if (Math.abs(dx) >= FLOCK_RANGE || Math.abs(dz) >= FLOCK_RANGE) continue;
+       const dist = Math.hypot(dx, dz);
+
+@@ -341,6 +347,6 @@ export const BoidSystem: ISystemFactory = world => {
+   function call(
+     p: IVector3Like,
++    range: number,
+     ticks: number,
+-    hero: IVector3Like,
+     heroSafe: boolean
+   ): void {
+@@ -348,5 +354,4 @@ export const BoidSystem: ISystemFactory = world => {
+     if (!calls) return;
+
+-    const range = Math.hypot(p.x - hero.x, p.z - hero.z);
+     let inRange = false;
+
+@@ -479,5 +484,9 @@ export const BoidSystem: ISystemFactory = world => {
+       let live = 0;
+
+-      for (const e of [...boids]) {
++      // Only the current member can fade out during this pass. Miniplex
++      // swaps in the already visited tail, and new spawns come after it.
++      const neighbours = boids.entities;
++      for (let i = neighbours.length - 1; i >= 0; i--) {
++        const e = neighbours[i];
+         const s = e.boid!;
+         const p = e.transform!.pos;
+@@ -497,5 +506,5 @@ export const BoidSystem: ISystemFactory = world => {
+           (s.kind !== 'butterfly' || rolled(4, ticks))
+         ) {
+-          flock(e, ticks);
++          flock(e, ticks, neighbours);
+         }
+
+@@ -525,5 +534,6 @@ export const BoidSystem: ISystemFactory = world => {
+           : -rad0(s.yaw);
+
+-        call(p, ticks, hero, heroSafe);
++        const range = Math.hypot(p.x - hero.x, p.z - hero.z);
++        call(p, range, ticks, heroSafe);
+
+         // Out of range, or its time is up. Either way it is told to leave
+@@ -547,5 +557,4 @@ export const BoidSystem: ISystemFactory = world => {
+         // instead (GOBoid.cpp:1284) and a `FlyDistance` of its own
+         // (:1178-1181), and never rolls the 1-in-512 on it.
+-        const range = Math.hypot(p.x - hero.x, p.z - hero.z);
+         const flyDistance = spec.flyDistance
+           ? spec.flyDistance * MU_UNIT
+diff --git a/src/ecs/systems/calculateScreenPositionSystem.ts b/src/ecs/systems/calculateScreenPositionSystem.ts
+index ae5b8a79..911a131e 100644
+--- a/src/ecs/systems/calculateScreenPositionSystem.ts
++++ b/src/ecs/systems/calculateScreenPositionSystem.ts
+@@ -1,3 +1,4 @@
+-import { Matrix, Vector2, Vector3 } from '../../libs/babylon/exports';
++import { screenProjectionToRef } from '../../common/screenProjection';
++import { Matrix, Vector2 } from '../../libs/babylon/exports';
+ import {
+   clearScreenPositionListeners,
+@@ -5,5 +6,5 @@ import {
+   emitScreenPositionFrameEnd,
+ } from '../../libs/screenPositionBus';
+-import { Entity, ISystemFactory } from '../world';
++import type { Entity, ISystemFactory } from '../world';
+
+ const DIST = 10;
+@@ -11,23 +12,12 @@ const DIST = 10;
+ const DIST_SQUARED = DIST ** 2;
+
+-const ZERO_MATRIX = Matrix.Identity();
+-
+ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+   const query = world.with('screenPosition', 'worldIndex', 'transform');
+
+-  const finalPosition = Vector3.Zero();
+-  const screenPosition = Vector3.Zero();
+   const viewProjection = Matrix.Identity();
+
+-  const tmp1 = Vector3.Zero();
+-  const tmp2 = Vector3.Zero();
+-  const sidePosition = Vector3.Zero();
+-  const sideScreen = Vector3.Zero();
+-
+-  const result = {
+-    entity: null as Entity | null,
+-    screenPosition: Vector2.Zero(),
+-  };
++  const projection = Matrix.Identity();
+
++  const result = Vector2.Zero();
+   const hiddenEntities = new Set<Entity>();
+
+@@ -52,4 +42,11 @@ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+       if (!camera) return;
+
++      const entities = query.entities;
++      const count = entities.length;
++      if (!count) {
++        emitScreenPositionFrameEnd();
++        return;
++      }
++
+       const renderW = engine.getRenderWidth();
+       const renderH = engine.getRenderHeight();
+@@ -63,4 +60,6 @@ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+         .multiplyToRef(camera.getProjectionMatrix(), viewProjection);
+
++      screenProjectionToRef(viewProjection, world.viewport, engine.isNDCHalfZRange, projection);
++
+       // Labels are CSS-positioned, so convert render pixels to CSS pixels
+       // (device pixel ratio / hardware scaling).
+@@ -73,50 +72,42 @@ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+       const mapParent = world.mapParent.position;
+
+-      const playerTransform = playerEntity.transform;
+-      tmp1.x = playerTransform.pos.x + (playerTransform.posOffset?.x ?? 0);
+-      tmp1.y = playerTransform.pos.y + (playerTransform.posOffset?.y ?? 0);
+-      tmp1.z = playerTransform.pos.z + (playerTransform.posOffset?.z ?? 0);
++      const hero = playerEntity.transform;
++      const hx = hero.pos.x + (hero.posOffset?.x ?? 0);
++      const hy = hero.pos.y + (hero.posOffset?.y ?? 0);
++      const hz = hero.pos.z + (hero.posOffset?.z ?? 0);
++      const m = projection.m;
+
+-      query.entities.forEach(entity => {
++      // A listener may remove entities. Keep forEach's initial upper bound
++      // and skip indices vacated by Miniplex during synchronous dispatch.
++      for (let i = 0; i < count && i < entities.length; i++) {
++        const entity = entities[i];
+         if (world.mapIndex !== entity.worldIndex) {
+           if (!hiddenEntities.has(entity)) {
+             hiddenEntities.add(entity);
+             entity.screenPosition.x = entity.screenPosition.y = 0;
+-            result.screenPosition.copyFrom(entity.screenPosition);
+-            emitScreenPosition(entity, result.screenPosition);
++            result.copyFrom(entity.screenPosition);
++            emitScreenPosition(entity, result);
+           }
+-          return;
++          continue;
+         }
+
+-        screenPosition.setAll(0);
+-
+         // Anchor at the rendered position: `transform.pos` is the tile
+         // corner, `posOffset` centres characters on the tile (RenderSystem /
+         // HeadTrackingSystem apply the same sum).
+         const { pos, posOffset } = entity.transform;
+-        finalPosition.x = pos.x + (posOffset?.x ?? 0) + mapParent.x;
+-        finalPosition.y = pos.y + (posOffset?.y ?? 0) + mapParent.y;
+-        finalPosition.z = pos.z + (posOffset?.z ?? 0) + mapParent.z;
+-
+-        tmp2.copyFrom(finalPosition);
+-
+-        finalPosition.y += entity.screenPosition.worldOffsetZ;
+-
+-        const distSquared = Vector3.DistanceSquared(tmp1, tmp2);
+-
+-        if (distSquared < DIST_SQUARED) {
+-          Vector3.ProjectToRef(
+-            finalPosition,
+-            ZERO_MATRIX,
+-            viewProjection,
+-            world.viewport,
+-            screenPosition
+-          );
+-        }
+-
++        const x = pos.x + (posOffset?.x ?? 0) + mapParent.x;
++        const y = pos.y + (posOffset?.y ?? 0) + mapParent.y;
++        const z = pos.z + (posOffset?.z ?? 0) + mapParent.z;
++        const dx = hx - x, dy = hy - y, dz = hz - z;
+         const scrPos = entity.screenPosition;
+-
+-        scrPos.x = screenPosition.x / ratioX;
+-        scrPos.y = screenPosition.y / ratioY;
++        if (dx * dx + dy * dy + dz * dz < DIST_SQUARED) {
++          // Match Babylon TransformCoordinates exactly, omitting unused depth.
++          const top = y + scrPos.worldOffsetZ;
++          const rw = 1 / (x * m[3] + top * m[7] + z * m[11] + m[15]);
++          scrPos.x = (x * m[0] + top * m[4] + z * m[8] + m[12]) * rw / ratioX;
++          scrPos.y = (x * m[1] + top * m[5] + z * m[9] + m[13]) * rw / ratioY;
++        } else {
++          scrPos.x = scrPos.y = 0;
++        }
+
+         // An emoji bubble hangs off its own world anchor (over the head, or
+@@ -127,28 +118,14 @@ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+
+         if (bubble) {
+-          sidePosition.x = bubble.anchor.x + mapParent.x;
+-          sidePosition.y = bubble.anchor.y + mapParent.y;
+-          sidePosition.z = bubble.anchor.z + mapParent.z;
+-
+-          // Behind the camera the projection folds back onto the screen, so
+-          // test the clip-space w before trusting it.
+-          const m = viewProjection.m;
+-          const w =
+-            sidePosition.x * m[3] +
+-            sidePosition.y * m[7] +
+-            sidePosition.z * m[11] +
+-            m[15];
+-
++          const bx = bubble.anchor.x + mapParent.x;
++          const by = bubble.anchor.y + mapParent.y;
++          const bz = bubble.anchor.z + mapParent.z;
++          // The viewport matrix preserves clip w. Test before division and
++          // reuse the same value for both CSS coordinates.
++          const w = bx * m[3] + by * m[7] + bz * m[11] + m[15];
+           if (w > 0) {
+-            Vector3.ProjectToRef(
+-              sidePosition,
+-              ZERO_MATRIX,
+-              viewProjection,
+-              world.viewport,
+-              sideScreen
+-            );
+-
+-            bubble.screenX = sideScreen.x / ratioX;
+-            bubble.screenY = sideScreen.y / ratioY;
++            const rw = 1 / w;
++            bubble.screenX = (bx * m[0] + by * m[4] + bz * m[8] + m[12]) * rw / ratioX;
++            bubble.screenY = (bx * m[1] + by * m[5] + bz * m[9] + m[13]) * rw / ratioY;
+             bubble.onScreen = true;
+           } else {
+@@ -157,23 +134,12 @@ export const CalculateScreenPositionSystem: ISystemFactory = world => {
+         }
+
+-        result.screenPosition.copyFrom(scrPos);
+-
+-        const uiDistSqrt = scrPos.x * scrPos.x + scrPos.y * scrPos.y;
+-
+-        const isHidden = uiDistSqrt < 0.1;
+-
+-        if (isHidden) {
+-          if (!hiddenEntities.has(entity)) {
+-            hiddenEntities.add(entity);
+-            emitScreenPosition(entity, result.screenPosition);
+-          }
+-
+-          return;
++        if (scrPos.x * scrPos.x + scrPos.y * scrPos.y < 0.1) {
++          if (hiddenEntities.has(entity)) continue;
++          hiddenEntities.add(entity);
++        } else if (hiddenEntities.size) {
++          hiddenEntities.delete(entity);
+         }
+-
+-        hiddenEntities.delete(entity);
+-
+-        emitScreenPosition(entity, result.screenPosition);
+-      });
++        emitScreenPosition(entity, result.copyFrom(scrPos));
++      }
+
+       emitScreenPositionFrameEnd();
+diff --git a/src/ecs/systems/calculateVisibilitySystem.ts b/src/ecs/systems/calculateVisibilitySystem.ts
+index 572bf2f0..980311ba 100644
+--- a/src/ecs/systems/calculateVisibilitySystem.ts
++++ b/src/ecs/systems/calculateVisibilitySystem.ts
+@@ -20,8 +20,10 @@ export const CalculateVisibilitySystem: ISystemFactory = world => {
+
+       const playerEntity = world.playerEntity;
++      const entities = query.entities;
+
+       if (!playerEntity) {
+-        for (const { visibility } of query) {
+-          if (visibility.state === 'visible') continue;
++        for (let i = entities.length - 1; i >= 0; i--) {
++          const { visibility } = entities[i];
++          if (visibility.state === 'visible' && visibility.swept) continue;
+
+           visibility.state = 'visible';
+@@ -33,5 +35,9 @@ export const CalculateVisibilitySystem: ISystemFactory = world => {
+       }
+
+-      for (const { transform, visibility } of query) {
++      const hero = playerEntity.transform.pos;
++      const visibleSq = visibleRange * visibleRange;
++      const nearbySq = nearbyRange * nearbyRange;
++      for (let i = entities.length - 1; i >= 0; i--) {
++        const { transform, visibility } = entities[i];
+         visibility.lastChecked -= dt;
+
+@@ -40,13 +46,12 @@ export const CalculateVisibilitySystem: ISystemFactory = world => {
+         visibility.swept = true;
+
+-        const distance = Math.sqrt(
+-          Math.pow(transform.pos.x - playerEntity.transform.pos.x, 2) +
+-            Math.pow(transform.pos.z - playerEntity.transform.pos.z, 2)
+-        );
++        const dx = transform.pos.x - hero.x;
++        const dz = transform.pos.z - hero.z;
++        const distanceSq = dx * dx + dz * dz;
+
+-        if (distance <= visibleRange) {
++        if (distanceSq <= visibleSq) {
+           visibility.state = 'visible';
+           visibility.lastChecked = 0.2;
+-        } else if (distance <= nearbyRange) {
++        } else if (distanceSq <= nearbySq) {
+           visibility.state = 'nearby';
+           visibility.lastChecked = 0.3;
+diff --git a/src/ecs/systems/combatSfxSystem.ts b/src/ecs/systems/combatSfxSystem.ts
+index 3fc22e86..c3e96a82 100644
+--- a/src/ecs/systems/combatSfxSystem.ts
++++ b/src/ecs/systems/combatSfxSystem.ts
+@@ -185,5 +185,7 @@ export const CombatSfxSystem: ISystemFactory = world => {
+       attackEffects.drain(now, world.mapIndex);
+
+-      for (const e of query) {
++      const entities = query.entities;
++      for (let i = entities.length - 1; i >= 0; i--) {
++        const e = entities[i];
+         const model = e.modelObject;
+         const serial = model.actionSerial;
+diff --git a/src/ecs/systems/footprintSystem.ts b/src/ecs/systems/footprintSystem.ts
+index a96ad5fb..60f2f2e4 100644
+--- a/src/ecs/systems/footprintSystem.ts
++++ b/src/ecs/systems/footprintSystem.ts
+@@ -283,4 +283,5 @@ export const FootprintSystem: ISystemFactory = world => {
+   const players = world.with('transform', 'playerAnimation');
+   const characters = world.with('transform', 'npcType');
++  const groups = [players, characters];
+
+   let lastMap: ENUM_WORLD | null = null;
+@@ -538,4 +539,7 @@ export const FootprintSystem: ISystemFactory = world => {
+     const dx = x - walker.lastX;
+     const dz = z - walker.lastZ;
++    // Flight and teleports reset the trail even while standing still.
++    // A stationary walker with nothing left to reset needs no such checks.
++    if (dx === 0 && dz === 0 && !walker.havePrev && walker.travelled === 0) return false;
+     const moved = Math.sqrt(dx * dx + dz * dz);
+
+@@ -611,5 +615,5 @@ export const FootprintSystem: ISystemFactory = world => {
+     const rows: Record<string, unknown>[] = [];
+
+-    for (const group of [players, characters]) {
++    for (const group of groups) {
+       for (const entity of group) {
+         const { transform, modelObject } = entity;
+@@ -694,7 +698,9 @@ export const FootprintSystem: ISystemFactory = world => {
+
+       if (hero) {
+-        for (const group of [players, characters]) {
+-          for (const entity of group) {
+-            if (laid >= MAX_WALKERS) break;
++        for (const group of groups) {
++          if (laid >= MAX_WALKERS) break;
++          const bodies = group.entities;
++          for (let i = bodies.length - 1; i >= 0 && laid < MAX_WALKERS; i--) {
++            const entity = bodies[i];
+             if (entity === hero) continue;
+
+diff --git a/src/ecs/systems/gateSystem.ts b/src/ecs/systems/gateSystem.ts
+index 114fbaa6..1838ae27 100644
+--- a/src/ecs/systems/gateSystem.ts
++++ b/src/ecs/systems/gateSystem.ts
+@@ -2,5 +2,5 @@ import type { ISystemFactory } from '../world';
+ import { Store } from '../../store';
+ import { findEntranceGateAt, loadGates, type Gate } from '../../libs/mu/gates';
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { prefetchWorldTerrain } from '../../libs/mu/prefetchWorld';
+
+@@ -11,4 +11,5 @@ export const GateSystem: ISystemFactory = world => {
+
+   let requestedGate: number | null = null;
++  let lastX = NaN, lastY = NaN;
+
+   loadGates().then(
+@@ -20,6 +21,7 @@ export const GateSystem: ISystemFactory = world => {
+   );
+
+-  EventBus.on('warpCompleted', () => {
++  onWorldEvent(world, 'warpCompleted', () => {
+     requestedGate = null;
++    lastX = NaN;
+   });
+
+@@ -41,4 +43,5 @@ export const GateSystem: ISystemFactory = world => {
+         gatesOnMap = allGates.filter(gate => gate.map === map);
+         indexedMap = map;
++        lastX = NaN;
+         requestedGate = null;
+       }
+@@ -52,4 +55,10 @@ export const GateSystem: ISystemFactory = world => {
+       const y = Math.trunc(pos.z);
+
++      // The gate table is immutable. A completed warp invalidates this
++      // even if the exit is on the same tile.
++      if (x === lastX && y === lastY) return;
++      lastX = x;
++      lastY = y;
++
+       const gate = findEntranceGateAt(gatesOnMap, map, x, y);
+
+@@ -66,5 +75,10 @@ export const GateSystem: ISystemFactory = world => {
+       // now, so the `MapChanged` answer finds the files already in flight.
+       const exit = allGates[gate.target];
+-      if (exit && exit.map !== map) prefetchWorldTerrain(exit.map);
++      if (exit && exit.map !== map) {
++        prefetchWorldTerrain(exit.map, {
++          x: (exit.x1 + exit.x2) / 2,
++          y: (exit.y1 + exit.y2) / 2,
++        });
++      }
+
+       Store.enterGateRequest(gate.index);
+diff --git a/src/ecs/systems/headTrackingSystem.ts b/src/ecs/systems/headTrackingSystem.ts
+index 1597fc38..1cefa7fc 100644
+--- a/src/ecs/systems/headTrackingSystem.ts
++++ b/src/ecs/systems/headTrackingSystem.ts
+@@ -1,6 +1,8 @@
++import { screenProjectionToRef } from '../../common/screenProjection';
+ import {
+   Matrix,
+   Quaternion,
+   Vector3,
++  Viewport,
+   type Observer,
+   type Scene,
+@@ -8,5 +10,5 @@ import {
+ import { PlayerAction, ServerPlayerActionType } from '../../common/objects/enum';
+ import {
+-  approachAngle,
++  REFERENCE_TICK,
+   rotationByteOf,
+   signedAngleDelta,
+@@ -101,4 +103,7 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+   const sX = new Vector3();
+   const sZ = new Vector3();
++  const viewport = new Viewport(0, 0, 1, 1);
++  const projection = Matrix.Identity();
++  const cursor: CursorInfo = { yaw: 0, mouseY: 0, canvasH: 0 };
+
+   /** World yaw from the hero towards the cursor, or null when degenerate. */
+@@ -125,9 +130,9 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+     wZ.copyFrom(wHero).addInPlaceFromFloats(0, 0, 1);
+
+-    const viewport = camera.viewport.toGlobal(renderW, renderH);
+-    const transform = scene.getTransformMatrix();
+-    Vector3.ProjectToRef(wHero, Matrix.IdentityReadOnly, transform, viewport, sHero);
+-    Vector3.ProjectToRef(wX, Matrix.IdentityReadOnly, transform, viewport, sX);
+-    Vector3.ProjectToRef(wZ, Matrix.IdentityReadOnly, transform, viewport, sZ);
++    camera.viewport.toGlobalToRef(renderW, renderH, viewport);
++    screenProjectionToRef(scene.getTransformMatrix(), viewport, engine.isNDCHalfZRange, projection);
++    Vector3.TransformCoordinatesToRef(wHero, projection, sHero);
++    Vector3.TransformCoordinatesToRef(wX, projection, sX);
++    Vector3.TransformCoordinatesToRef(wZ, projection, sZ);
+
+     // Screen basis of the world X/Z axes at the hero; solve a·ex + b·ez = m.
+@@ -143,9 +148,16 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+     const b = (exx * my - exy * mx) / det;
+
+-    return { yaw: yawOf(a, b), mouseY, canvasH: renderH };
++    cursor.yaw = yawOf(a, b);
++    cursor.mouseY = mouseY;
++    cursor.canvasH = renderH;
++    return cursor;
+   }
+
+   function applyHeadBones() {
+-    for (const e of players) {
++    const bodies = players.entities;
++    for (let i = bodies.length - 1; i >= 0; i--) {
++      const e = bodies[i];
++      const h = heads.get(e);
++      if (!h || (h.yaw === 0 && h.pitch === 0)) continue;
+       const model = e.modelObject;
+       const bone = model.gltf?.skeleton?.bones[HEAD_BONE + 1];
+@@ -153,7 +165,4 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+       if (!node || !node.rotationQuaternion) continue;
+
+-      const h = heads.get(e);
+-      if (!h || (h.yaw === 0 && h.pitch === 0)) continue;
+-
+       // BMD::Animation: head bone X -= HeadAngle[0] (yaw), Z -= HeadAngle[1]
+       // (pitch), applied on top of the clip's pose.
+@@ -172,5 +181,10 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+       const ticks = dt * 25;
+
+-      for (const e of players) {
++      const bodies = players.entities;
++      if (!bodies.length) return;
++      // approachAngle's exponential gain is shared by all heads and axes.
++      const gain = 1 - Math.pow(1 - HEAD_TURN_FRACTION, dt / REFERENCE_TICK);
++      for (let i = bodies.length - 1; i >= 0; i--) {
++        const e = bodies[i];
+         const h = headOf(e);
+         const action = e.playerAnimation.action;
+@@ -237,6 +251,10 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+
+         h.targetYaw = Math.max(-HEAD_YAW_LIMIT, Math.min(HEAD_YAW_LIMIT, h.targetYaw));
+-        h.yaw = signedAngleDelta(0, approachAngle(h.yaw, h.targetYaw, HEAD_TURN_FRACTION, dt));
+-        h.pitch = signedAngleDelta(0, approachAngle(h.pitch, h.targetPitch, HEAD_TURN_FRACTION, dt));
++        if (h.yaw !== 0 || h.targetYaw !== 0) {
++          h.yaw = signedAngleDelta(0, h.yaw + signedAngleDelta(h.yaw, h.targetYaw) * gain);
++        }
++        if (h.pitch !== 0 || h.targetPitch !== 0) {
++          h.pitch = signedAngleDelta(0, h.pitch + signedAngleDelta(h.pitch, h.targetPitch) * gain);
++        }
+       }
+     },
+diff --git a/src/ecs/systems/itemGlowSystem.ts b/src/ecs/systems/itemGlowSystem.ts
+index 738aeb5d..cc4e4bf7 100644
+--- a/src/ecs/systems/itemGlowSystem.ts
++++ b/src/ecs/systems/itemGlowSystem.ts
+@@ -25,5 +25,5 @@ import { bonePos, entityGone, entityPos, entityYaw, followEntity, tmpA } from '.
+ import type { Vector3 } from '../../libs/babylon/exports';
+ import { requestGlowProbe } from '../../scenes/sceneLook';
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { itemSelfLight, lightItem, type ItemLampKind } from '../../lighting/items';
+ import type { LightSource } from '../../lighting/lightSource';
+@@ -272,5 +272,5 @@ export const ItemGlowSystem: ISystemFactory = world => {
+   // crackle vanishing across a gate was never this - see itemCrackle.ts's
+   // `disposeCrackleMaterial`, which is the actual cause and the actual fix.
+-  EventBus.on('warpCompleted', ({ map }) => {
++  onWorldEvent(world, 'warpCompleted', ({ map }) => {
+     // Warping to the map you are already on reloads nothing.
+     if (map === lampWorld) return;
+diff --git a/src/ecs/systems/keyboardInputSystem.ts b/src/ecs/systems/keyboardInputSystem.ts
+index 2b5aabc1..52adebd2 100644
+--- a/src/ecs/systems/keyboardInputSystem.ts
++++ b/src/ecs/systems/keyboardInputSystem.ts
+@@ -1,3 +1,4 @@
+ import { EventBus } from '../../libs/eventBus';
++import { inputListeners, onWorldEvent } from '../worldEvents';
+ import { Store } from '../../store';
+ import {
+@@ -42,4 +43,5 @@ export const isTypingInField = (): boolean => isTextField(document.activeElement
+ export const KeyboardInputSystem: ISystemFactory = world => {
+   const pressedKeys = new Set<string>();
++  const listeners = inputListeners(world);
+
+   document.addEventListener('keydown', e => {
+@@ -125,5 +127,5 @@ export const KeyboardInputSystem: ISystemFactory = world => {
+     }
+     pressedKeys.add(e.code);
+-  });
++  }, listeners);
+
+   document.addEventListener('keyup', e => {
+@@ -132,5 +134,5 @@ export const KeyboardInputSystem: ISystemFactory = world => {
+     }
+     pressedKeys.delete(e.code);
+-  });
++  }, listeners);
+
+   const clear = () => {
+@@ -142,12 +144,10 @@ export const KeyboardInputSystem: ISystemFactory = world => {
+   };
+
+-  EventBus.on('pageVisibilityChanged', visible => {
++  onWorldEvent(world, 'pageVisibilityChanged', visible => {
+     if (visible) return;
+     clear();
+   });
+
+-  window.addEventListener('blur', () => {
+-    clear();
+-  });
++  window.addEventListener('blur', clear, listeners);
+
+   const keyboardInput = world.keyboardInput;
+diff --git a/src/ecs/systems/loginSceneSystem.ts b/src/ecs/systems/loginSceneSystem.ts
+index 1aaab30a..dfca9a59 100644
+--- a/src/ecs/systems/loginSceneSystem.ts
++++ b/src/ecs/systems/loginSceneSystem.ts
+@@ -4,4 +4,5 @@ import { Store, UIState } from '../../store';
+ import { ENUM_WORLD } from '../../common';
+ import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { Vector3, type ArcRotateCamera } from '../../libs/babylon/exports';
+ import {
+@@ -231,4 +232,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+    */
+   let warmedCharacters: ENUM_WORLD | null = null;
++  let warmSerial = 0;
+
+   let waypoints: readonly CameraWaypoint[] | null = null;
+@@ -270,5 +272,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+   };
+
+-  EventBus.on('warpCompleted', resetTour);
++  onWorldEvent(world, 'warpCompleted', resetTour);
+
+   const tourPoint = { x: 0, y: 0, level: 8, accel: 0 };
+@@ -338,4 +340,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+
+       if (phase === null) {
++        if (requestedBackdrop !== null) warmSerial++;
+         requestedBackdrop = null;
+
+@@ -366,4 +369,5 @@ export const LoginSceneSystem: ISystemFactory = world => {
+
+       if (requestedBackdrop !== backdrop) {
++        warmSerial++;
+         requestedBackdrop = backdrop;
+         warmedCharacters = null;
+@@ -386,10 +390,15 @@ export const LoginSceneSystem: ISystemFactory = world => {
+           warmedCharacters = plan!.characters;
+           pregameLoad.setCharacters(0);
++          const ticket = warmSerial;
++          const current = () => ticket === warmSerial && !world.scene.isDisposed &&
++            world.mapIndex === backdrop && phaseFor(Store.uiState) === 'login';
++          const finish = () => { if (current()) pregameLoad.setCharacters(1); };
+           void warmWorldObjects(
+             plan!.characters,
+             world,
+             LOGIN_SCENE_ABSENT_MODELS[plan!.characters],
+-            done => pregameLoad.setCharacters(done)
+-          ).then(() => pregameLoad.setCharacters(1));
++            done => pregameLoad.setCharacters(done),
++            current
++          ).then(finish, finish);
+         }
+       }
+diff --git a/src/ecs/systems/mapDoorSystem.test.ts b/src/ecs/systems/mapDoorSystem.test.ts
+index 11fdf15f..a6467d39 100644
+--- a/src/ecs/systems/mapDoorSystem.test.ts
++++ b/src/ecs/systems/mapDoorSystem.test.ts
+@@ -1,3 +1,4 @@
+ import { beforeEach, describe, expect, it, vi } from 'vitest';
++import { World as Entities } from 'miniplex';
+ import { ENUM_WORLD } from '../../common/types';
+ import type { World } from '../world';
+@@ -25,11 +26,11 @@ function door(modelId: number, x: number, z: number) {
+ /** Just the fields the door system reads. */
+ function devias(doors: ReturnType<typeof door>[], hero: Pos) {
+-  const world = {
++  const world = Object.assign(new Entities<ReturnType<typeof door>>(), {
+     mapIndex: ENUM_WORLD.WD_2DEVIAS,
+     terrainScale: 100,
+     playerEntity: { transform: { pos: hero } },
+-    with: () => doors,
+-  };
+-  return MapDoorSystem(world as unknown as World);
++  });
++  for (const entry of doors) world.add(entry);
++  return { ...MapDoorSystem(world as unknown as World), world };
+ }
+
+@@ -43,4 +44,18 @@ describe('Devias door creaks', () => {
+   });
+
++  it('updates the door list when streamed entries replace others at equal length', () => {
++    const prop = door(1, 10, 10);
++    const { world, update } = devias([prop], { x: 10, y: 0, z: 10 });
++    update!(.04);
++    world.remove(prop);
++    const gate = world.add(door(SLIDING, 10, 10));
++    update!(.04);
++    expect(gate.transform.pos.z).toBe(14);
++    world.remove(gate);
++    gate.transform.pos.z = 3;
++    update!(.04);
++    expect(gate.transform.pos.z).toBe(3);
++  });
++
+   it('creaks again each time the last creak ends while the hero stays', () => {
+     const hero = { x: 10.5, y: 0, z: 10 };
+diff --git a/src/ecs/systems/mapDoorSystem.ts b/src/ecs/systems/mapDoorSystem.ts
+index bb9a255d..d2b3bb5e 100644
+--- a/src/ecs/systems/mapDoorSystem.ts
++++ b/src/ecs/systems/mapDoorSystem.ts
+@@ -83,4 +83,11 @@ export const MapDoorSystem: ISystemFactory = world => {
+   const query = world.with('modelId', 'worldIndex', 'transform');
+   const states = new WeakMap<Entity, DoorState>();
++  // A map placement's model id never changes. Invalidate on any change
++  // to the query, including a non-door removal that swaps the tail into
++  // an earlier slot. The first door in query order owns the sound channel.
++  type Door = (typeof query.entities)[number];
++  let doors: Door[] | undefined;
++  let watched = false;
++  const invalidate = () => { doors = undefined; };
+   /** Ms until each door wave's one channel is free again. */
+   let hingedBusy = 0;
+@@ -121,8 +128,17 @@ export const MapDoorSystem: ISystemFactory = world => {
+       slidingBusy -= dt * 1000;
+
+-      for (const e of query) {
++      if (!watched) {
++        query.onEntityAdded.subscribe(invalidate);
++        query.onEntityRemoved.subscribe(invalidate);
++        watched = true;
++      }
++      if (!doors) {
++        const list: Door[] = [];
++        for (const e of query) if (isMapDoorType(e.worldIndex, e.modelId)) list.push(e);
++        doors = list;
++      }
++      for (const e of doors) {
+         if (e.worldIndex !== world.mapIndex) continue;
+         const kind = table[e.modelId];
+-        if (!kind) continue;
+
+         const s = stateOf(e, kind);
+@@ -131,5 +147,8 @@ export const MapDoorSystem: ISystemFactory = world => {
+         const dx = heroX - s.homeX;
+         const dy = heroY - s.homeY;
+-        const distance = Math.sqrt(dx * dx + dy * dy);
++        // Almost every door is far away. Keep the original square root
++        // inside the range square so the open threshold stays exact.
++        const distance = Math.abs(dx) >= OPEN_RANGE || Math.abs(dy) >= OPEN_RANGE
++          ? Infinity : Math.sqrt(dx * dx + dy * dy);
+
+         let x = t.pos.x * world.terrainScale;
+@@ -159,5 +178,7 @@ export const MapDoorSystem: ISystemFactory = world => {
+           }
+         } else {
+-          s.angle = turnAngle2(s.angle, s.homeAngle, CLOSE_TURN_PER_TICK * ticks);
++          if (s.angle !== s.homeAngle) {
++            s.angle = turnAngle2(s.angle, s.homeAngle, CLOSE_TURN_PER_TICK * ticks);
++          }
+           const k = Math.min(1, CLOSE_SLIDE_PER_TICK * ticks);
+           x += (s.homeX - x) * k;
+diff --git a/src/ecs/systems/moveAlongPathSystem.ts b/src/ecs/systems/moveAlongPathSystem.ts
+index 0517b61e..929ba4a5 100644
+--- a/src/ecs/systems/moveAlongPathSystem.ts
++++ b/src/ecs/systems/moveAlongPathSystem.ts
+@@ -52,12 +52,12 @@ const HORN_OF_FENRIR = 37;
+  */
+ function runningMovementSpeed(entity: Entity, world: number): number {
+-  const items = Store.playerData.items;
+   const app = entity.charAppearance;
+-  const local = !!entity.localPlayer;
+-  const boots = local ? items[InventoryConstants.BootsSlot] : app?.boots;
+-  const gloves = local ? items[InventoryConstants.GlovesSlot] : app?.gloves;
+-  const wings = local ? items[InventoryConstants.WingsSlot] : app?.wings;
+-  const pet = local ? items[InventoryConstants.PetSlot] : app?.pet;
+-  const cls = local ? Store.playerData.charClass : app?.charClass;
++  const local = entity.localPlayer ? Store.playerData : null;
++  const items = local?.items;
++  const boots = items ? items[InventoryConstants.BootsSlot] : app?.boots;
++  const gloves = items ? items[InventoryConstants.GlovesSlot] : app?.gloves;
++  const wings = items ? items[InventoryConstants.WingsSlot] : app?.wings;
++  const pet = items ? items[InventoryConstants.PetSlot] : app?.pet;
++  const cls = local ? local.charClass : app?.charClass;
+
+   let speed = 0;
+@@ -116,8 +116,11 @@ export const MoveAlongPathSystem: ISystemFactory = world => {
+       lastTick = now;
+
+-      for (const entity of query) {
++      const bodies = query.entities;
++      for (let i = bodies.length - 1; i >= 0; i--) {
++        const entity = bodies[i];
+         const { pathfinding, transform, movement, localPlayer, attributeSystem } =
+           entity;
+
++        let currentFlag: number | undefined;
+         if (localPlayer) {
+           // Both setters are MobX actions: writing an unchanged value still
+@@ -132,6 +135,19 @@ export const MoveAlongPathSystem: ISystemFactory = world => {
+           }
+
+-          const flag = world.getTerrainFlag(tileX, tileY);
+-          if (playerData.tileFlag !== flag) playerData.setTileFlag(flag);
++          currentFlag = world.getTerrainFlag(tileX, tileY);
++          if (playerData.tileFlag !== currentFlag) playerData.setTileFlag(currentFlag);
++        }
++
++        // Even an idle hero mirrors the current tile above. Only walkers
++        // need gear stats, the rounded safe-zone sample and the sent limit.
++        if (
++          !pathfinding.path ||
++          pathfinding.path.length === 0 ||
++          !pathfinding.calculated
++        ) {
++          movement.velocity.x = 0;
++          movement.velocity.y = 0;
++
++          continue;
+         }
+
+@@ -140,8 +156,7 @@ export const MoveAlongPathSystem: ISystemFactory = world => {
+           // OpenMU's SafezoneMap is the terrain's SafeZone flag at the
+           // player's current (integer) position.
+-          const flag = world.getTerrainFlag(
+-            Math.round(transform.pos.x),
+-            Math.round(transform.pos.z)
+-          );
++          const x = Math.round(transform.pos.x), z = Math.round(transform.pos.z);
++          const flag = currentFlag !== undefined && x === ~~transform.pos.x && z === ~~transform.pos.z
++            ? currentFlag : world.getTerrainFlag(x, z);
+           speed = playerTilesPerSecond(
+             entity,
+@@ -167,5 +182,5 @@ export const MoveAlongPathSystem: ISystemFactory = world => {
+         // a tile the server has not reached, which is what it reports as a
+         // speedhack and what rubber-bands the player back a moment later.
+-        if (localPlayer && pathfinding.sentThrough && pathfinding.path) {
++        if (localPlayer && pathfinding.sentThrough) {
+           deltaSpeed = Math.min(
+             deltaSpeed,
+@@ -174,15 +189,4 @@ export const MoveAlongPathSystem: ISystemFactory = world => {
+         }
+
+-        if (
+-          !pathfinding.path ||
+-          pathfinding.path.length === 0 ||
+-          !pathfinding.calculated
+-        ) {
+-          movement.velocity.x = 0;
+-          movement.velocity.y = 0;
+-
+-          continue;
+-        }
+-
+         while (deltaSpeed > 0 && pathfinding.path.length > 0) {
+           let nextPoint = pathfinding.path[0];
+diff --git a/src/ecs/systems/nameTagSystem.ts b/src/ecs/systems/nameTagSystem.ts
+index 2613baeb..4b83025d 100644
+--- a/src/ecs/systems/nameTagSystem.ts
++++ b/src/ecs/systems/nameTagSystem.ts
+@@ -1,3 +1,3 @@
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import type { Entity, ISystemFactory, World } from '../world';
+ import { isNpcOrTrapType } from './attackSystem';
+@@ -46,6 +46,7 @@ export const NameTagSystem: ISystemFactory = world => {
+   const showName = (entity: Entity) => {
+     const existed = !!entity.nameTag;
+-    const tag = create(entity, nameColour(entity));
+-    tag.color = nameColour(entity);
++    const color = nameColour(entity);
++    const tag = create(entity, color);
++    tag.color = color;
+     tag.idLife = existed ? ID_LIFE_REFRESH : ID_LIFE_CREATE;
+   };
+@@ -53,6 +54,7 @@ export const NameTagSystem: ISystemFactory = world => {
+   /** `CreateChat` + `AddChat`: a chat line under the name. */
+   const addChat = (entity: Entity, text: string, lifetime: number) => {
+-    const tag = create(entity, nameColour(entity));
+-    tag.color = nameColour(entity);
++    const color = nameColour(entity);
++    const tag = create(entity, color);
++    tag.color = color;
+     // A line still showing is kept as the older, upper one.
+     if (tag.life[0] > 0) {
+@@ -74,5 +76,5 @@ export const NameTagSystem: ISystemFactory = world => {
+   const byNetId = (netId: number) => world.getByNetId(netId) ?? null;
+
+-  EventBus.on('objectMessage', ({ netId, message }) => {
++  onWorldEvent(world, 'objectMessage', ({ netId, message }) => {
+     const entity = byNetId(netId);
+     if (!entity || !entity.objectNameInWorld) return;
+@@ -80,10 +82,15 @@ export const NameTagSystem: ISystemFactory = world => {
+   });
+
+-  EventBus.on('chatMessage', ({ sender, message }) => {
++  onWorldEvent(world, 'chatMessage', ({ sender, message }) => {
+     // `AssignChat`: players first, then monsters/NPCs, matched by name.
+-    const entity =
+-      named.entities.find(
+-        e => e.playerAnimation && e.objectNameInWorld === sender
+-      ) ?? named.entities.find(e => e.objectNameInWorld === sender);
++    let entity: Entity | undefined;
++    for (const e of named.entities) {
++      if (e.objectNameInWorld !== sender) continue;
++      if (e.playerAnimation) {
++        entity = e;
++        break;
++      }
++      entity ??= e;
++    }
+     if (!entity) return;
+     addChat(entity, message, CHAT_LIFETIME);
+@@ -105,11 +112,13 @@ export const NameTagSystem: ISystemFactory = world => {
+       // on the balloon (buildLines swaps the guild lines for it the way
+       // `IsShopInViewport` does), so the balloon is kept alive per frame.
+-      for (const netId of Economy.shopTitles.keys()) {
++      if (Economy.shopTitles.size) for (const netId of Economy.shopTitles.keys()) {
+         const seller = byNetId(netId);
+         if (seller && !seller.objOutOfScope && !seller.dying) showName(seller);
+       }
+
+-      for (const entity of tags) {
+-        const tag = entity.nameTag!;
++      const visible = tags.entities;
++      for (let i = visible.length - 1; i >= 0; i--) {
++        const entity = visible[i];
++        const tag = entity.nameTag;
+         if (tag.idLife > 0) tag.idLife -= ticks;
+         if (tag.life[0] > 0) tag.life[0] -= ticks;
+diff --git a/src/ecs/systems/objectEffectSystem.ts b/src/ecs/systems/objectEffectSystem.ts
+index 98527182..52019ab6 100644
+--- a/src/ecs/systems/objectEffectSystem.ts
++++ b/src/ecs/systems/objectEffectSystem.ts
+@@ -1,4 +1,4 @@
+ import { Vector3, type Scene } from '../../libs/babylon/exports';
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { playBurst, type BurstKind } from '../../effects/bursts';
+ import { playUiSound } from '../../sound/ui';
+@@ -51,8 +51,9 @@ export const ObjectEffectSystem: ISystemFactory = world => {
+   const drops = world.with('droppedItem', 'transform');
+   const glows = new Map<Entity, TerrainDecal>();
++  const waiting = new Set<Entity>();
+   const pool: TerrainDecal[] = [];
+   let glowSeq = 0;
+
+-  EventBus.on('objectEffect', ({ entity, effect }) => {
++  onWorldEvent(world, 'objectEffect', ({ entity, effect }) => {
+     // ReceiveDisplayEffectViewport 0x10 (WSclient.cpp:9653): SOUND_LEVEL_UP,
+     // 2D, for any player in view.
+@@ -83,4 +84,5 @@ export const ObjectEffectSystem: ISystemFactory = world => {
+     );
+     glows.set(e, decal);
++    if (!decal.enabled) waiting.add(e);
+   });
+
+@@ -90,4 +92,5 @@ export const ObjectEffectSystem: ISystemFactory = world => {
+     decal.hide();
+     glows.delete(e);
++    waiting.delete(e);
+     pool.push(decal);
+   });
+@@ -95,7 +98,9 @@ export const ObjectEffectSystem: ISystemFactory = world => {
+   return {
+     update: () => {
+-      // Decals drape lazily once their texture arrives.
+-      for (const [e, decal] of glows) {
+-        if (decal.enabled) continue;
++      // Retry only decals waiting for a texture. The removal hook is
++      // the only place that hides an active drop and returns it to the pool.
++      if (!waiting.size) return;
++      for (const e of waiting) {
++        const decal = glows.get(e)!;
+         const tier = dropTier(e.droppedItem!);
+         if (tier === 'normal') continue;
+@@ -108,4 +113,5 @@ export const ObjectEffectSystem: ISystemFactory = world => {
+           GLOW_LIGHT[tier]
+         );
++        if (decal.enabled) waiting.delete(e);
+       }
+     },
+diff --git a/src/ecs/systems/petSystem.ts b/src/ecs/systems/petSystem.ts
+index 60a1cc1d..cd4b01ce 100644
+--- a/src/ecs/systems/petSystem.ts
++++ b/src/ecs/systems/petSystem.ts
+@@ -252,5 +252,5 @@ function sameItem(a: Item | null, b: Item | null): boolean {
+
+ /** What an owner currently has an actor for in one slot, and where. */
+-type Spawned = { item: Item; map: number };
++type Spawned = { item: Item; map: number; actor: Entity };
+
+ /**
+@@ -283,12 +283,10 @@ export const PetSystem: ISystemFactory = world => {
+
+   function despawn(owner: Entity, raven: boolean) {
+-    (raven ? spawnedRaven : spawned).delete(owner);
+-
+-    for (const actor of [...actors.entities]) {
+-      if (actor.petActor.owner !== owner) continue;
+-      if ((actor.petActor.kind === 'raven') !== raven) continue;
+-      world.remove(actor);
+-      actor.modelObject?.dispose();
+-    }
++    const slot = raven ? spawnedRaven : spawned;
++    const entry = slot.get(owner);
++    if (!entry) return;
++    slot.delete(owner);
++    world.remove(entry.actor);
++    entry.actor.modelObject?.dispose();
+   }
+
+@@ -305,5 +303,6 @@ export const PetSystem: ISystemFactory = world => {
+     ravenShoutIn.delete(actor);
+     const state = actor.petActor;
+-    (state.kind === 'raven' ? spawnedRaven : spawned).delete(state.owner);
++    const slot = state.kind === 'raven' ? spawnedRaven : spawned;
++    if (slot.get(state.owner)?.actor === actor) slot.delete(state.owner);
+   });
+
+@@ -320,5 +319,5 @@ export const PetSystem: ISystemFactory = world => {
+     const follower = spec.kind === 'follower';
+
+-    world.add({
++    const actor = world.add({
+       worldIndex: map,
+       transform: {
+@@ -367,5 +366,5 @@ export const PetSystem: ISystemFactory = world => {
+     });
+
+-    (raven ? spawnedRaven : spawned).set(owner, { item, map });
++    (raven ? spawnedRaven : spawned).set(owner, { item, map, actor });
+   }
+
+diff --git a/src/ecs/systems/pointerInputSystem.ts b/src/ecs/systems/pointerInputSystem.ts
+index 8628ab8c..d314567a 100644
+--- a/src/ecs/systems/pointerInputSystem.ts
++++ b/src/ecs/systems/pointerInputSystem.ts
+@@ -1,2 +1,3 @@
++import { inputListeners } from '../worldEvents';
+ import {
+   Color3,
+@@ -273,13 +274,14 @@ export const PointerInputSystem: ISystemFactory = world => {
+   });
+
++  const listeners = inputListeners(world);
+   window.addEventListener('lostpointercapture', () => {
+     world.pointerPressed = false;
+     world.rightPointerPressed = false;
+-  });
++  }, listeners);
+
+   scene
+     .getEngine()
+     .getRenderingCanvas()
+-    ?.addEventListener('contextmenu', e => e.preventDefault());
++    ?.addEventListener('contextmenu', e => e.preventDefault(), listeners);
+
+   let delay = 0;
+diff --git a/src/ecs/systems/sceneReadySystem.ts b/src/ecs/systems/sceneReadySystem.ts
+index 01af7e4a..b07964cb 100644
+--- a/src/ecs/systems/sceneReadySystem.ts
++++ b/src/ecs/systems/sceneReadySystem.ts
+@@ -1,5 +1,5 @@
+ import type { ISystemFactory } from '../world';
+ import { Store, UIState } from '../../store';
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { isStaged, sceneHeld } from '../../common/sceneGate';
+ import { packRepaintsPending } from '../../common/texturePacks';
+@@ -47,9 +47,9 @@ export const SceneReadySystem: ISystemFactory = world => {
+   };
+
+-  EventBus.on('warpCompleted', () => {
++  onWorldEvent(world, 'warpCompleted', () => {
+     mapLoaded = true;
+   });
+
+-  EventBus.on('requestWarp', () => {
++  onWorldEvent(world, 'requestWarp', () => {
+     mapLoaded = false;
+     waited = 0;
+diff --git a/src/ecs/systems/targetCycleSystem.ts b/src/ecs/systems/targetCycleSystem.ts
+index fbc34e98..5151597a 100644
+--- a/src/ecs/systems/targetCycleSystem.ts
++++ b/src/ecs/systems/targetCycleSystem.ts
+@@ -1,6 +1,6 @@
+-import { EventBus } from '../../libs/eventBus';
++import { onWorldEvent } from '../worldEvents';
+ import { isKey } from '../../common/keyBindings';
+ import { isAttackableEntity } from './attackSystem';
+-import type { Entity, ISystemFactory } from '../world';
++import type { Entity, ISystemFactory, NetEntity } from '../world';
+
+ /**
+@@ -32,19 +32,5 @@ export const TargetCycleSystem: ISystemFactory = world => {
+   let sinceCycle = CYCLE_MEMORY;
+
+-  const candidates = (hero: Entity): Entity[] => {
+-    const list: Entity[] = [];
+-    for (const e of world.netObjsQuery.entities) {
+-      if (!e.transform || !isAttackableEntity(world, e)) continue;
+-      if (tileDistance(hero, e) > TARGET_RANGE) continue;
+-      list.push(e);
+-    }
+-    // Nearest first, then by net id so the walk order is stable while the
+-    // monsters shuffle around at the same distance.
+-    return list.sort(
+-      (a, b) => tileDistance(hero, a) - tileDistance(hero, b) || a.netId! - b.netId!
+-    );
+-  };
+-
+-  EventBus.on('keyPressed', code => {
++  onWorldEvent(world, 'keyPressed', code => {
+     if (!isKey('targetNearest', code)) return;
+
+@@ -52,15 +38,32 @@ export const TargetCycleSystem: ISystemFactory = world => {
+     if (!hero || hero.dying) return;
+
+-    const list = candidates(hero);
+-    if (list.length === 0) {
+-      world.attackTarget = null;
+-      return;
+-    }
+-
+-    // A fresh press after the memory ran out starts again at the nearest;
+-    // a press while the current pick is still current takes the next one.
++    // Only the first eligible object and the successor of the current
++    // target are needed. Equal (distance, id) pairs retain query order,
++    // including a stale and fresh entity briefly sharing a network id.
+     const current = sinceCycle < CYCLE_MEMORY ? world.attackTarget : null;
+-    const at = current ? list.indexOf(current) : -1;
+-    world.attackTarget = list[(at + 1) % list.length];
++    const pivot = current?.transform ? tileDistance(hero, current) : Infinity;
++    const pivotId = current?.netId ?? Infinity;
++    let found = false;
++    let first: NetEntity | null = null, next: NetEntity | null = null;
++    let nearest = Infinity, successor = Infinity;
++    for (const e of world.netObjsQuery.entities) {
++      const d = tileDistance(hero, e);
++      if (d > TARGET_RANGE || !isAttackableEntity(world, e)) continue;
++      if (!first || d < nearest || (d === nearest && e.netId < first.netId)) {
++        first = e;
++        nearest = d;
++      }
++      if (e === current) {
++        found = true;
++      } else if (d > pivot || (d === pivot &&
++          (e.netId > pivotId || (found && e.netId === pivotId)))) {
++        if (!next || d < successor || (d === successor && e.netId < next.netId)) {
++          next = e;
++          successor = d;
++        }
++      }
++    }
++    world.attackTarget = (found && next) || first;
++    if (!first) return;
+     sinceCycle = 0;
+   });
+diff --git a/src/ecs/systems/terrainGrassSystem.ts b/src/ecs/systems/terrainGrassSystem.ts
+index 6a6b8ab8..fa9834d4 100644
+--- a/src/ecs/systems/terrainGrassSystem.ts
++++ b/src/ecs/systems/terrainGrassSystem.ts
+@@ -1,5 +1,5 @@
+ import type { ArcRotateCamera } from '../../libs/babylon/exports';
+ import { grassFieldForFrame, type GrassActor } from '../../libs/mu/terrainGrass';
+-import type { Entity, ISystemFactory } from '../world';
++import type { ISystemFactory } from '../world';
+
+ /**
+@@ -44,8 +44,6 @@ export const TerrainGrassSystem: ISystemFactory = world => {
+   ];
+
++  const distances: number[] = [];
+   const actors: GrassActor[] = [];
+-  // A server NPC carries both a `netId` and an `npcType`, so the buckets do
+-  // overlap. Reused across frames rather than allocated per frame.
+-  const seen = new Set<Entity>();
+
+   return {
+@@ -65,23 +63,40 @@ export const TerrainGrassSystem: ISystemFactory = world => {
+       field.setCenter(target.x, target.z);
+
+-      actors.length = 0;
+-      seen.clear();
++      const limit = field.actorBudget;
++      if (limit) {
++        // Match Miniplex's reverse order, including ties. An evicted body
++        // cannot re-enter via another group: the cutoff only gets closer.
++        let n = 0;
++        for (let g = 0; g < groups.length; g++) {
++          const entities = groups[g].entities;
++          for (let i = entities.length - 1; i >= 0; i--) {
++            const e = entities[i];
++            // Already considered in a higher-priority bucket. Miniplex
++            // matches a component by presence, not truthiness (id 0 counts).
++            if (g > 0 && (e.netId !== undefined ||
++                (g > 1 && e.localPlayer !== undefined) ||
++                (g > 2 && e.npcType !== undefined))) continue;
++            const p = e.transform.pos;
++            const x = p.x - target.x, z = p.z - target.z;
++            if (Math.abs(x) > ACTOR_RANGE || Math.abs(z) > ACTOR_RANGE) continue;
++            const d = x * x + z * z;
++            if (n === limit && d >= distances[n - 1]) continue;
+
+-      for (const group of groups) {
+-        for (const e of group) {
+-          const p = e.transform.pos;
+-
+-          // Cheap reject before anything else: the field only cares about
+-          // what is close enough to touch a blade.
+-          if (Math.abs(p.x - target.x) > ACTOR_RANGE) continue;
+-          if (Math.abs(p.z - target.z) > ACTOR_RANGE) continue;
+-          if (seen.has(e)) continue;
+-
+-          seen.add(e);
+-          actors.push({ x: p.x, y: p.y, z: p.z });
++            let at = n < limit ? n++ : n - 1;
++            while (at && distances[at - 1] > d) {
++              distances[at] = distances[at - 1];
++              actors[at] = actors[at - 1];
++              at--;
++            }
++            actors[at] = p;
++            distances[at] = d;
++          }
++        }
++        try {
++          field.setActors(actors, deltaTime); // Even an empty frame fades the trail.
++        } finally {
++          actors.length = 0;
+         }
+       }
+-
+-      field.setActors(actors, deltaTime);
+       field.step();
+     },
+diff --git a/src/skills/masterTree.ts b/src/skills/masterTree.ts
+index 5b57a518..9558ea13 100644
+--- a/src/skills/masterTree.ts
++++ b/src/skills/masterTree.ts
+@@ -27,4 +27,5 @@
+  * facade.
+  */
++import { preloadMasterIcons } from '../libs/mu/preloadSprites';
+ import { onLanguageChanged, t, textTable } from '../i18n';
+ import type { TextKey } from '../i18n/recipes';
+@@ -341,5 +342,6 @@ onLanguageChanged(() => {
+ export function ensureMasterTreeData(): Promise<void> {
+   if (!loading) {
+-    loading = Promise.all([
++    preloadMasterIcons();
++    const request = Promise.all([
+       downloadDataFile('Local/MasterSkillTreeData.bmd'),
+       downloadLocalDataFile('MasterSkillTooltip'),
+@@ -347,4 +349,5 @@ export function ensureMasterTreeData(): Promise<void> {
+     ])
+       .then(([tree, tips, skill]) => {
++        if (loading !== request) return;
+         treeRecords = parseTree(tree);
+         tooltipRecords = parseTooltips(tips);
+@@ -355,7 +358,8 @@ export function ensureMasterTreeData(): Promise<void> {
+       })
+       .catch(err => {
+-        loading = null;
++        if (loading === request) loading = null;
+         throw err;
+       });
++    loading = request;
+   }
+   return loading;

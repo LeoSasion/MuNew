@@ -1,0 +1,2561 @@
+diff --git a/src/common/terrain/borderVignette.ts b/src/common/terrain/borderVignette.ts
+index 942caec3..7df3e298 100644
+--- a/src/common/terrain/borderVignette.ts
++++ b/src/common/terrain/borderVignette.ts
+@@ -32,8 +32,4 @@ const VIGNETTE_CUT = 0.85;
+ const MAX_GAIN = 3;
+
+-function ringOf(x: number, y: number): number {
+-  return Math.min(x, y, TERRAIN_SIZE - 1 - x, TERRAIN_SIZE - 1 - y);
+-}
+-
+ /** Rec. 709 luma of one texel of the decoded bake. */
+ function luma(light: Float32Array, o: number): number {
+@@ -46,20 +42,14 @@ function luma(light: Float32Array, o: number): number {
+  */
+ export function liftBorderVignette(light: Float32Array): void {
+-  const sums = new Float64Array(SETTLED_TO);
+-  const counts = new Int32Array(SETTLED_TO);
+-
+-  for (let y = 0; y < TERRAIN_SIZE; y++) {
+-    for (let x = 0; x < TERRAIN_SIZE; x++) {
+-      const ring = ringOf(x, y);
+-      if (ring >= SETTLED_TO) continue;
+-
+-      sums[ring] += luma(light, (y * TERRAIN_SIZE + x) * 3);
+-      counts[ring]++;
+-    }
+-  }
+-
++  // Visit each perimeter in row order to preserve the previous luma sum.
+   const means = new Float64Array(SETTLED_TO);
+   for (let r = 0; r < SETTLED_TO; r++) {
+-    means[r] = counts[r] > 0 ? sums[r] / counts[r] : 0;
++    const end = TERRAIN_SIZE - 1 - r;
++    let total = 0;
++    for (let y = r; y <= end; y++) {
++      const step = y === r || y === end ? 1 : end - r;
++      for (let x = r; x <= end; x += step) total += luma(light, (y * TERRAIN_SIZE + x) * 3);
++    }
++    means[r] = total / (4 * (end - r));
+   }
+
+@@ -81,22 +71,16 @@ export function liftBorderVignette(light: Float32Array): void {
+   if (span < 0) return;
+
+-  const gains = new Float64Array(span + 1);
+   for (let r = 0; r <= span; r++) {
+-    const want = means[r] > 0 ? settled / means[r] : 1;
+-    gains[r] = Math.max(1, Math.min(MAX_GAIN, want));
+-  }
+-
+-  for (let y = 0; y < TERRAIN_SIZE; y++) {
+-    for (let x = 0; x < TERRAIN_SIZE; x++) {
+-      const ring = ringOf(x, y);
+-      if (ring > span) continue;
+-
+-      const gain = gains[ring];
+-      if (gain <= 1) continue;
+-
+-      const o = (y * TERRAIN_SIZE + x) * 3;
+-      light[o] = Math.min(1, light[o] * gain);
+-      light[o + 1] = Math.min(1, light[o + 1] * gain);
+-      light[o + 2] = Math.min(1, light[o + 2] * gain);
++    const gain = means[r] > 0 ? Math.min(MAX_GAIN, settled / means[r]) : 1;
++    if (gain <= 1) continue;
++    const end = TERRAIN_SIZE - 1 - r;
++    for (let y = r; y <= end; y++) {
++      const step = y === r || y === end ? 1 : end - r;
++      for (let x = r; x <= end; x += step) {
++        const o = (y * TERRAIN_SIZE + x) * 3;
++        light[o] = Math.min(1, light[o] * gain);
++        light[o + 1] = Math.min(1, light[o + 1] * gain);
++        light[o + 2] = Math.min(1, light[o + 2] * gain);
++      }
+     }
+   }
+diff --git a/src/common/terrain/createTerrainNormal.ts b/src/common/terrain/createTerrainNormal.ts
+index a45bea4f..d31c3bc3 100644
+--- a/src/common/terrain/createTerrainNormal.ts
++++ b/src/common/terrain/createTerrainNormal.ts
+@@ -1,92 +1,34 @@
+-import { TERRAIN_SCALE, TERRAIN_SIZE } from './consts';
+-import { TERRAIN_INDEX, TERRAIN_INDEX_REPEAT } from './utils';
++import { TERRAIN_SCALE, TERRAIN_SIZE, TERRAIN_SIZE_MASK } from './consts';
+
+ /**
+- * Per-texel terrain normals, packed as 3 floats per texel.
+- *
+- * This is the original `Vector3[]` routine transcribed to plain float math
+- * over one `Float32Array`. Two reasons: it is 65 536 fewer allocations, and
+- * it makes the whole normal → light chain Babylon-free, so it can run in the
+- * terrain worker (todo C8) and its result can be transferred rather than
+- * cloned. The arithmetic - two face normals per texel, summed, left
+- * un-normalised - is unchanged.
+- *
+- * Including the degenerate case: the original hoisted one `face_normal`
+- * scratch vector outside both loops and `FaceNormalize` returned early
+- * without writing to it when the cross product had zero length, so the
+- * *previous* face's normal was added instead. `fnx/fny/fnz` below are that
+- * same carried scratch. (With TERRAIN_SCALE = 1 the quad corners are always
+- * distinct in XY, so this branch is unreachable in practice - it is kept
+- * because "unreachable" is an assumption about the height data, not a
+- * guarantee.)
++ * Sum of the two unit face normals at each texel. The XY grid has a
++ * constant step, so the cross products need only their height differences.
++ * Preserve the original subtraction order even on steep slopes. A face
++ * has a positive Z component (step squared), so it cannot be degenerate.
+  */
+ export function createTerrainNormal(heightBuffer: Float32Array): Float32Array {
+   const result = new Float32Array(TERRAIN_SIZE * TERRAIN_SIZE * 3);
+-
+-  let fnx = 0;
+-  let fny = 0;
+-  let fnz = 0;
+-
+-  /** Cross product of (b-a)×(c-a), normalised, into the carried scratch. */
+-  const faceNormalize = (
+-    ax: number, ay: number, az: number,
+-    bx: number, by: number, bz: number,
+-    cx: number, cy: number, cz: number
+-  ) => {
+-    const nx = (by - ay) * (cz - az) - (cy - ay) * (bz - az);
+-    const ny = (bz - az) * (cx - ax) - (cz - az) * (bx - ax);
+-    const nz = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+-
+-    const dot = Math.sqrt(nx * nx + ny * ny + nz * nz);
+-
+-    if (dot === 0) return; // carries the previous face's normal, as the original does
+-
+-    fnx = nx / dot;
+-    fny = ny / dot;
+-    fnz = nz / dot;
+-  };
+-
+-  for (let y = 0; y < TERRAIN_SIZE; y++) {
+-    for (let x = 0; x < TERRAIN_SIZE; x++) {
+-      const o = TERRAIN_INDEX(x, y) * 3;
+-
+-      // The quad whose lower-left corner is (x, y). The original built these
+-      // as Vector3(x * SCALE, y * SCALE, height) - z is the height axis here.
+-      const v4x = x * TERRAIN_SCALE;
+-      const v4y = y * TERRAIN_SCALE;
+-      const v4z = heightBuffer[TERRAIN_INDEX_REPEAT(x, y)];
+-
+-      const v1x = (x + 1) * TERRAIN_SCALE;
+-      const v1y = y * TERRAIN_SCALE;
+-      const v1z = heightBuffer[TERRAIN_INDEX_REPEAT(x + 1, y)];
+-
+-      const v2x = (x + 1) * TERRAIN_SCALE;
+-      const v2y = (y + 1) * TERRAIN_SCALE;
+-      const v2z = heightBuffer[TERRAIN_INDEX_REPEAT(x + 1, y + 1)];
+-
+-      const v3x = x * TERRAIN_SCALE;
+-      const v3y = (y + 1) * TERRAIN_SCALE;
+-      const v3z = heightBuffer[TERRAIN_INDEX_REPEAT(x, y + 1)];
+-
+-      let nx = 0;
+-      let ny = 0;
+-      let nz = 0;
+-
+-      faceNormalize(v1x, v1y, v1z, v2x, v2y, v2z, v3x, v3y, v3z);
+-      nx += fnx;
+-      ny += fny;
+-      nz += fnz;
+-
+-      faceNormalize(v3x, v3y, v3z, v4x, v4y, v4z, v1x, v1y, v1z);
+-      nx += fnx;
+-      ny += fny;
+-      nz += fnz;
+-
+-      result[o] = nx;
+-      result[o + 1] = ny;
+-      result[o + 2] = nz;
++  const s = TERRAIN_SCALE;
++  const z = s * s;
++  for (let y = 0, o = 0; y < TERRAIN_SIZE; y++) {
++    const row = y * TERRAIN_SIZE;
++    const next = ((y + 1) & TERRAIN_SIZE_MASK) * TERRAIN_SIZE;
++    for (let x = 0; x < TERRAIN_SIZE; x++, o += 3) {
++      const right = (x + 1) & TERRAIN_SIZE_MASK;
++      const a = heightBuffer[row + right];
++      const b = heightBuffer[next + right];
++      const c = heightBuffer[next + x];
++      const d = heightBuffer[row + x];
++      const x1 = s * (c - a) - s * (b - a);
++      const y1 = -s * (b - a) - 0 * (c - a);
++      const x2 = -s * (a - c) + s * (d - c);
++      const y2 = s * (d - c) - 0 * (a - c);
++      const l = Math.sqrt(x1 * x1 + y1 * y1 + z * z);
++      const r = Math.sqrt(x2 * x2 + y2 * y2 + z * z);
++      result[o] = 0 + x1 / l + x2 / r;
++      result[o + 1] = 0 + y1 / l + y2 / r;
++      result[o + 2] = z / l + z / r;
+     }
+   }
+-
+   return result;
+ }
+diff --git a/src/common/terrain/groundArrays.test.ts b/src/common/terrain/groundArrays.test.ts
+index ca0bbc51..ea95482a 100644
+--- a/src/common/terrain/groundArrays.test.ts
++++ b/src/common/terrain/groundArrays.test.ts
+@@ -103,2 +103,45 @@ describe('refreshGroundTile', () => {
+   });
+ });
++
++it('keeps baked RGB independent from layer coverage, including the opaque sentinel', () => {
++  const alpha = new Uint8Array(N * N).fill(255);
++  alpha[0] = 0;
++  alpha[N] = 128;
++  const ground = buildGroundArrays(
++    new Float32Array(N * N), new Uint16Array(N * N),
++    new Uint8Array(N * N).fill(5), new Uint8Array(N * N).fill(255),
++    alpha, new Float32Array([1, 0.5, 0]), 0.25
++  );
++  expect(Array.from(ground.colors.slice(0, 4))).toEqual([1, 0.625, 0.25, 0]);
++  expect(ground.colors[15]).toBeCloseTo(128 / 255);
++  expect(ground.textures).toBeInstanceOf(Int16Array);
++  expect(Array.from(ground.textures.slice(0, 2))).toEqual([5, 255]);
++  expect(Array.from(ground.textures.slice(8, 10))).toEqual([255, -1]);
++  expect(ground.colors[19]).toBe(0);
++  expect(groundTiles(ground, [0]).colors).toEqual(ground.colors.slice(0, 16));
++});
++
++it('clears the sloped normal at all corners on a flat replacement', () => {
++  const h = new Float32Array(N * N);
++  h[1] = 1;
++  const normals = new Float32Array(12);
++  const data = new Float32Array(12);
++  const flags = new Uint16Array(N * N);
++  refreshGroundTile(data, normals, h, flags, 0, 0);
++  expect(normals[3]).toBeLessThan(0);
++  flags[0] = TWFlags.NoGround;
++  refreshGroundTile(data, normals, h, flags, 0, 0);
++  expect(Array.from(normals)).toEqual([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]);
++});
++
++it('copies row runs, duplicates and reordered quads with fresh indices', () => {
++  const ground = build(heights(), new Uint16Array(N * N));
++  const tiles = [N - 1, N, N + 1, 8, 8, 9, 12];
++  const copy = groundTiles(ground, tiles);
++  tiles.forEach((t, i) => {
++    expect(Array.from(copy.positions.slice(i * 12, i * 12 + 12))).toEqual(
++      Array.from(ground.positions.slice(t * 12, t * 12 + 12))
++    );
++    expect(copy.indices[i * 6]).toBe(i * 4);
++  });
++});
+diff --git a/src/common/terrain/groundArrays.ts b/src/common/terrain/groundArrays.ts
+index 6f133eb3..995285dc 100644
+--- a/src/common/terrain/groundArrays.ts
++++ b/src/common/terrain/groundArrays.ts
+@@ -2,12 +2,11 @@ import { TERRAIN_SIZE, TWFlags } from './consts';
+ import { TERRAIN_INDEX } from './utils';
+
+-/** A quad per tile; `textures` goes up as `uvs2`, `alphaColors` as `matricesWeights`. */
++/** A quad per tile; `textures` goes up as `uvs2`, colour alpha stores layer coverage. */
+ export type GroundArrays = {
+   positions: Float32Array;
+   normals: Float32Array;
+   uvs: Float32Array;
+-  textures: Float32Array;
++  textures: Int16Array;
+   colors: Float32Array;
+-  alphaColors: Float32Array;
+   indices: Uint32Array;
+ };
+@@ -43,7 +42,6 @@ export function buildGroundArrays(
+   const normals = new Float32Array(vertices * 3);
+   const uvs = new Float32Array(vertices * 2);
+-  const textures = new Float32Array(vertices * 2);
++  const textures = new Int16Array(vertices * 2);
+   const colors = new Float32Array(vertices * 4);
+-  const alphaColors = new Float32Array(vertices * 4);
+   const indices = new Uint32Array(tiles * 6);
+
+@@ -51,12 +49,5 @@ export function buildGroundArrays(
+   const keep = 1 - ambient;
+
+-  // Scaled in doubles before the float32 store, so it rounds once as before.
+-  const light = (
+-    index: number,
+-    out: Float32Array,
+-    o: number,
+-    scale: number,
+-    a: number
+-  ) => {
++  const light = (index: number, o: number, coverage: number) => {
+     const l = index * 3;
+     const r = index < lightCount ? lightPacked[l] : 0;
+@@ -64,8 +55,8 @@ export function buildGroundArrays(
+     const b = index < lightCount ? lightPacked[l + 2] : 0;
+
+-    out[o] = (ambient + r * keep) * scale;
+-    out[o + 1] = (ambient + g * keep) * scale;
+-    out[o + 2] = (ambient + b * keep) * scale;
+-    out[o + 3] = a;
++    colors[o] = ambient + r * keep;
++    colors[o + 1] = ambient + g * keep;
++    colors[o + 2] = ambient + b * keep;
++    colors[o + 3] = coverage;
+   };
+
+@@ -104,21 +95,10 @@ export function buildGroundArrays(
+       const isOpaque = (a1 & a2 & a3 & a4) === 255;
+       const hasAlpha = (a1 | a2 | a3 | a4) !== 0;
+-      // The alpha layer's light is scaled by its coverage; a tile without
+-      // one keeps the light whole at alpha 0.
+       const covered = !isOpaque && hasAlpha;
+-      const c1 = covered ? a1 / 255 : 1;
+-      const c2 = covered ? a2 / 255 : 1;
+-      const c3 = covered ? a3 / 255 : 1;
+-      const c4 = covered ? a4 / 255 : 1;
+-
+       const c = v * 4;
+-      light(idx1, colors, c, 1, 1);
+-      light(idx2, colors, c + 4, 1, 1);
+-      light(idx3, colors, c + 8, 1, 1);
+-      light(idx4, colors, c + 12, 1, 1);
+-      light(idx1, alphaColors, c, c1, covered ? c1 : 0);
+-      light(idx2, alphaColors, c + 4, c2, covered ? c2 : 0);
+-      light(idx3, alphaColors, c + 8, c3, covered ? c3 : 0);
+-      light(idx4, alphaColors, c + 12, c4, covered ? c4 : 0);
++      light(idx1, c, covered ? a1 / 255 : 0);
++      light(idx2, c + 4, covered ? a2 / 255 : 0);
++      light(idx3, c + 8, covered ? a3 / 255 : 0);
++      light(idx4, c + 12, covered ? a4 / 255 : 0);
+
+       const u = v * 2;
+@@ -147,11 +127,10 @@ export function buildGroundArrays(
+       indices[i++] = v + 2;
+
++      tileNormals(positions, normals, p);
+       v += 4;
+     }
+   }
+
+-  computeNormals(positions, indices, normals);
+-
+-  return { positions, normals, uvs, textures, colors, alphaColors, indices };
++  return { positions, normals, uvs, textures, colors, indices };
+ }
+
+@@ -183,11 +162,5 @@ export function refreshGroundTile(
+   positions[p + 10] = noGround ? NO_GROUND_HEIGHT : height[terrainIndex(x, y + 1)];
+
+-  // Tiles share no vertices, so the tile's own two faces are all its
+-  // normals ever summed.
+-  computeNormals(
+-    positions.subarray(p, p + 12),
+-    TILE_INDICES,
+-    normals.subarray(p, p + 12)
+-  );
++  tileNormals(positions, normals, p);
+ }
+
+@@ -206,83 +179,82 @@ export function groundTiles(
+     normals: new Float32Array(vertices * 3),
+     uvs: new Float32Array(vertices * 2),
+-    textures: new Float32Array(vertices * 2),
++    textures: new Int16Array(vertices * 2),
+     colors: new Float32Array(vertices * 4),
+-    alphaColors: new Float32Array(vertices * 4),
+     indices: new Uint32Array(tiles.length * 6),
+   };
+
+-  tiles.forEach((tile, k) => {
+-    const from = tile * 4;
+-    const to = k * 4;
+-    out.positions.set(arrays.positions.subarray(from * 3, from * 3 + 12), to * 3);
+-    out.normals.set(arrays.normals.subarray(from * 3, from * 3 + 12), to * 3);
+-    out.uvs.set(arrays.uvs.subarray(from * 2, from * 2 + 8), to * 2);
+-    out.textures.set(arrays.textures.subarray(from * 2, from * 2 + 8), to * 2);
+-    out.colors.set(arrays.colors.subarray(from * 4, from * 4 + 16), to * 4);
+-    out.alphaColors.set(
+-      arrays.alphaColors.subarray(from * 4, from * 4 + 16),
+-      to * 4
+-    );
+-    for (let i = 0; i < 6; i++) out.indices[k * 6 + i] = to + TILE_INDICES[i];
+-  });
++  // Room overlays often contain entire rows. Copy each consecutive run
++  // once without sorting, retaining duplicates and the original draw order.
++  for (let k = 0; k < tiles.length;) {
++    if (!(k in tiles)) { k++; continue; }
++    const tile = tiles[k];
++    let end = k + 1;
++    if (tile >= 0 && Number.isInteger(tile)) {
++      while (end < tiles.length && tiles[end] === tiles[end - 1] + 1) end++;
++    }
++    if (end === k + 1 && Number.isInteger(tile) && tile >= 0 && tile < arrays.indices.length / 6) {
++      // A single isolated quad needs no temporary typed-array views.
++      for (let j = 0; j < 12; j++) {
++        out.positions[k * 12 + j] = arrays.positions[tile * 12 + j];
++        out.normals[k * 12 + j] = arrays.normals[tile * 12 + j];
++      }
++      for (let j = 0; j < 8; j++) {
++        out.uvs[k * 8 + j] = arrays.uvs[tile * 8 + j];
++        out.textures[k * 8 + j] = arrays.textures[tile * 8 + j];
++      }
++      for (let j = 0; j < 16; j++) out.colors[k * 16 + j] = arrays.colors[tile * 16 + j];
++    } else {
++      const last = tile + (end - k);
++      out.positions.set(arrays.positions.subarray(tile * 12, last * 12), k * 12);
++      out.normals.set(arrays.normals.subarray(tile * 12, last * 12), k * 12);
++      out.uvs.set(arrays.uvs.subarray(tile * 8, last * 8), k * 8);
++      out.textures.set(arrays.textures.subarray(tile * 8, last * 8), k * 8);
++      out.colors.set(arrays.colors.subarray(tile * 16, last * 16), k * 16);
++    }
++    for (; k < end; k++) {
++      for (let i = 0; i < 6; i++) out.indices[k * 6 + i] = k * 4 + TILE_INDICES[i];
++    }
++  }
+
+   return out;
+ }
+
+-/** Babylon's `VertexData.ComputeNormals` with no options, without the engine. */
+-export function computeNormals(
+-  positions: Float32Array,
+-  indices: Uint32Array,
+-  normals: Float32Array
+-): void {
+-  // Summed in doubles as Babylon does, so it rounds to float once.
+-  const sums = new Float64Array(normals.length);
+-
+-  const faces = (indices.length / 3) | 0;
+-
+-  for (let f = 0; f < faces; f++) {
+-    const v1 = indices[f * 3] * 3;
+-    const v2 = indices[f * 3 + 1] * 3;
+-    const v3 = indices[f * 3 + 2] * 3;
+-
+-    const p1p2x = positions[v1] - positions[v2];
+-    const p1p2y = positions[v1 + 1] - positions[v2 + 1];
+-    const p1p2z = positions[v1 + 2] - positions[v2 + 2];
+-    const p3p2x = positions[v3] - positions[v2];
+-    const p3p2y = positions[v3 + 1] - positions[v2 + 1];
+-    const p3p2z = positions[v3 + 2] - positions[v2 + 2];
+-
+-    let nx = p1p2y * p3p2z - p1p2z * p3p2y;
+-    let ny = p1p2z * p3p2x - p1p2x * p3p2z;
+-    let nz = p1p2x * p3p2y - p1p2y * p3p2x;
+-
+-    let length = Math.sqrt(nx * nx + ny * ny + nz * nz);
+-    length = length === 0 ? 1 : length;
+-    nx /= length;
+-    ny /= length;
+-    nz /= length;
+-
+-    sums[v1] += nx;
+-    sums[v1 + 1] += ny;
+-    sums[v1 + 2] += nz;
+-    sums[v2] += nx;
+-    sums[v2 + 1] += ny;
+-    sums[v2 + 2] += nz;
+-    sums[v3] += nx;
+-    sums[v3 + 1] += ny;
+-    sums[v3 + 2] += nz;
+-  }
+-
+-  for (let n = 0; n < normals.length; n += 3) {
+-    const x = sums[n];
+-    const y = sums[n + 1];
+-    const z = sums[n + 2];
+-
+-    let length = Math.sqrt(x * x + y * y + z * z);
+-    length = length === 0 ? 1 : length;
+-
+-    normals[n] = x / length;
+-    normals[n + 1] = y / length;
+-    normals[n + 2] = z / length;
++// Ground quads are unit squares in XZ and have private vertices. The two
++// face normals are the height differences along their edges, with Y = 1.
++// Only vertices 0 and 2 share a normal. Keep the sums in double precision.
++function tileNormals(positions: Float32Array, out: Float32Array, p: number): void {
++  const a = positions[p + 1];
++  const b = positions[p + 4];
++  const c = positions[p + 7];
++  const d = positions[p + 10];
++  const x = a - b, z = b - c;
++  const u = d - c, v = a - d;
++  // Level quads (including hidden tiles) have unit face normals. Preserve
++  // the signs of zero when a height sample is negative zero.
++  if (x === 0 && z === 0 && u === 0 && v === 0) {
++    out[p] = out[p + 6] = x + u;
++    out[p + 2] = out[p + 8] = z + v;
++    out[p + 3] = x;
++    out[p + 5] = z;
++    out[p + 9] = u;
++    out[p + 11] = v;
++    out[p + 1] = out[p + 4] = out[p + 7] = out[p + 10] = 1;
++    return;
+   }
++  const l = Math.sqrt(x * x + 1 + z * z);
++  const r = Math.sqrt(u * u + 1 + v * v);
++  out[p + 3] = x / l;
++  out[p + 4] = 1 / l;
++  out[p + 5] = z / l;
++  out[p + 9] = u / r;
++  out[p + 10] = 1 / r;
++  out[p + 11] = v / r;
++
++  const nx = x / l + u / r;
++  const ny = 1 / l + 1 / r;
++  const nz = z / l + v / r;
++  const n = Math.sqrt(nx * nx + ny * ny + nz * nz);
++  out[p] = out[p + 6] = nx / n;
++  out[p + 1] = out[p + 7] = ny / n;
++  out[p + 2] = out[p + 8] = nz / n;
+ }
+diff --git a/src/common/terrain/parseTerrainLight.ts b/src/common/terrain/parseTerrainLight.ts
+index 5f76ed0e..f5ae03dc 100644
+--- a/src/common/terrain/parseTerrainLight.ts
++++ b/src/common/terrain/parseTerrainLight.ts
+@@ -1,6 +1,4 @@
+ import { liftBorderVignette } from './borderVignette';
+-import { TERRAIN_SIZE } from './consts';
+ import { createTerrainNormal } from './createTerrainNormal';
+-import { TERRAIN_INDEX } from './utils';
+
+ /** Direction the bake is lit from. The original's non-Battle-Castle value. */
+@@ -31,28 +29,15 @@ export function parseTerrainLightPacked(
+   if (liftBorder) liftBorderVignette(lightBuffer);
+
+-  const normals = createTerrainNormal(heightData);
+-  const result = new Float32Array(TERRAIN_SIZE * TERRAIN_SIZE * 3);
+-
+-  for (let y = 0; y < TERRAIN_SIZE; y++) {
+-    for (let x = 0; x < TERRAIN_SIZE; x++) {
+-      const i = TERRAIN_INDEX(x, y);
+-      const o = i * 3;
+-
+-      // Dot(normal, light) + 0.5, clamped - the original's Luminosity.
+-      const luminosity = clamp01(
+-        normals[o] * LIGHT_X +
+-          normals[o + 1] * LIGHT_Y +
+-          normals[o + 2] * LIGHT_Z +
+-          0.5
+-      );
+-
+-      // The lightmap sample is clamped to [0,1] per channel first, then
+-      // scaled by the luminosity.
+-      result[o] = clamp01(lightBuffer[o]) * luminosity;
+-      result[o + 1] = clamp01(lightBuffer[o + 1]) * luminosity;
+-      result[o + 2] = clamp01(lightBuffer[o + 2]) * luminosity;
+-    }
++  // Each RGB triple consumes exactly one normal. Reuse this private buffer
++  // after reading the whole triple, leaving the caller's lightmap intact.
++  const result = createTerrainNormal(heightData);
++  for (let o = 0; o < result.length; o += 3) {
++    const luminosity = clamp01(
++      result[o] * LIGHT_X + result[o + 1] * LIGHT_Y + result[o + 2] * LIGHT_Z + 0.5
++    );
++    result[o] = clamp01(lightBuffer[o]) * luminosity;
++    result[o + 1] = clamp01(lightBuffer[o + 1]) * luminosity;
++    result[o + 2] = clamp01(lightBuffer[o + 2]) * luminosity;
+   }
+-
+   return result;
+ }
+diff --git a/src/common/terrain/tilePack.ts b/src/common/terrain/tilePack.ts
+index 0abab9ea..425790f8 100644
+--- a/src/common/terrain/tilePack.ts
++++ b/src/common/terrain/tilePack.ts
+@@ -20,19 +20,26 @@ function blitNearest(
+   const base = layer * size * size * 4;
+
++  const { data, width, height } = tile;
++  // Treat RGBA as opaque 32-bit words when the decoder gave aligned rows.
++  const words = (data.byteOffset | data.byteLength) % 4 === 0 && out.byteLength % 4 === 0
++    ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4) : null;
++  const target = words && new Uint32Array(out.buffer);
++  let previous = -1;
+   for (let y = 0; y < size; y++) {
+-    const sy = ((y * tile.height) / size) | 0;
+-    const sourceRow = sy * tile.width * 4;
+-    const targetRow = base + y * size * 4;
+-
+-    for (let x = 0; x < size; x++) {
+-      const sx = ((x * tile.width) / size) | 0;
+-      const s = sourceRow + sx * 4;
+-      const t = targetRow + x * 4;
+-
+-      out[t] = tile.data[s];
+-      out[t + 1] = tile.data[s + 1];
+-      out[t + 2] = tile.data[s + 2];
+-      out[t + 3] = tile.data[s + 3];
++    const sy = Math.floor(y * height / size);
++    const start = base + y * size * 4;
++    if (y > 0 && sy === previous) {
++      out.copyWithin(start, start - size * 4, start);
++    } else if (target && words) {
++      for (let x = 0; x < size; x++) {
++        target[start / 4 + x] = words[sy * width + Math.floor(x * width / size)];
++      }
++    } else {
++      for (let x = 0; x < size; x++) {
++        const offset = (sy * width + Math.floor(x * width / size)) * 4;
++        for (let c = 0; c < 4; c++) out[start + x * 4 + c] = data[offset + c];
++      }
+     }
++    previous = sy;
+   }
+ }
+@@ -52,4 +59,15 @@ function blitLinear(
+   const { width, height, data } = tile;
+
++  // Column offsets and weights repeat on every target row. Retain double
++  // precision until Math.round, including wrapped seam samples.
++  const taps = new Float64Array(size * 3);
++  for (let x = 0; x < size; x++) {
++    const sx = ((x + 0.5) * width) / size - 0.5;
++    const x0 = Math.floor(sx);
++    taps[x * 3] = (((x0 % width) + width) % width) * 4;
++    taps[x * 3 + 1] = ((((x0 + 1) % width) + width) % width) * 4;
++    taps[x * 3 + 2] = sx - x0;
++  }
++
+   for (let y = 0; y < size; y++) {
+     const sy = ((y + 0.5) * height) / size - 0.5;
+@@ -61,9 +79,5 @@ function blitLinear(
+
+     for (let x = 0; x < size; x++) {
+-      const sx = ((x + 0.5) * width) / size - 0.5;
+-      const x0 = Math.floor(sx);
+-      const fx = sx - x0;
+-      const c0 = (((x0 % width) + width) % width) * 4;
+-      const c1 = ((((x0 + 1) % width) + width) % width) * 4;
++      const c0 = taps[x * 3], c1 = taps[x * 3 + 1], fx = taps[x * 3 + 2];
+       const t = targetRow + x * 4;
+
+@@ -82,5 +96,6 @@ export function packLayers(
+   tiles: readonly TilePixels[],
+   size: number,
+-  linear: boolean
++  linear: boolean,
++  upscale128?: (rgba: Uint8ClampedArray, linear: boolean) => Uint8Array | undefined
+ ): Uint8Array {
+   const data = new Uint8Array(size * size * 4 * tiles.length);
+@@ -88,5 +103,21 @@ export function packLayers(
+
+   for (let layer = 0; layer < tiles.length; layer++) {
+-    blit(tiles[layer], data, layer, size);
++    const tile = tiles[layer];
++    const { width, height, data: rgba } = tile;
++    const offset = layer * size * size * 4;
++    if (width === height && rgba.length === width * height * 4) {
++      if (width === size) {
++        data.set(rgba, offset);
++        continue;
++      }
++      if (size === 256 && width === 128) {
++        const result = upscale128?.(rgba, linear);
++        if (result) {
++          data.set(result, offset);
++          continue;
++        }
++      }
++    }
++    blit(tile, data, layer, size);
+   }
+
+diff --git a/src/libs/mu/customGroundMesh.ts b/src/libs/mu/customGroundMesh.ts
+index 90e299ec..697f5147 100644
+--- a/src/libs/mu/customGroundMesh.ts
++++ b/src/libs/mu/customGroundMesh.ts
+@@ -1,10 +1,44 @@
+-import { type Scene, VertexData, Mesh } from '../babylon/exports';
++import { type Scene, VertexBuffer, VertexData, Mesh } from '../babylon/exports';
++import { SubMesh } from '@babylonjs/core/Meshes/subMesh';
++import { TERRAIN_SIZE } from '../../common/terrain/consts';
+ import type { GroundArrays } from '../../common/terrain/groundArrays';
+
++// Keep the worker's vertex layout for walking, picking and tile edits.
++// Only the GPU index stream is grouped spatially, preserving winding.
++const SIDE = 16;
++const COUNT = SIDE * SIDE * 6;
++
++export function groundBlocks(indices: Uint32Array) {
++  // Consume the worker's index stream in place, a 16-row strip at a time.
++  // Tile edits use vertex offsets and detached tiles generate fresh indices.
++  const strip = new Uint32Array(TERRAIN_SIZE * SIDE * 6);
++  let start = 0;
++  for (let y = 0; y < TERRAIN_SIZE; y += SIDE) {
++    strip.set(indices.subarray(start, start + strip.length));
++    for (let x = 0; x < TERRAIN_SIZE; x += SIDE) {
++      for (let row = 0; row < SIDE; row++) {
++        const i = (row * TERRAIN_SIZE + x) * 6;
++        indices.set(strip.subarray(i, i + SIDE * 6), start);
++        start += SIDE * 6;
++      }
++    }
++  }
++  return indices;
++}
++
++// Both backends accept a normalized short pair as a vec2. The vertex
++// shader recovers exact integer layer IDs (-1 for missing, 0..255 for art).
++export function bindTerrainLayers(mesh: Mesh, ids: Int16Array): void {
++  mesh.setVerticesBuffer(new VertexBuffer(mesh.getEngine(), ids, VertexBuffer.UV2Kind, {
++    type: VertexBuffer.SHORT, size: 2, stride: 2, normalized: true,
++  }));
++}
++
+ /** Uploads the arrays `buildGroundArrays` built, in the terrain worker on a map load. */
+ export function createGroundMesh(
+   name: string,
+   scene: Scene,
+-  arrays: GroundArrays
++  arrays: GroundArrays,
++  partition = false
+ ): Mesh {
+   const ground = new Mesh(name, scene);
+@@ -12,14 +46,19 @@ export function createGroundMesh(
+   const vertexData = new VertexData();
+
+-  vertexData.indices = arrays.indices;
++  vertexData.indices = partition ? groundBlocks(arrays.indices) : arrays.indices;
+   vertexData.positions = arrays.positions;
+   vertexData.normals = arrays.normals;
+   vertexData.uvs = arrays.uvs;
+-  vertexData.uvs2 = arrays.textures;
+   vertexData.colors = arrays.colors;
+-  vertexData.matricesWeights = arrays.alphaColors;
+
+   vertexData.applyToMesh(ground, true);
++  bindTerrainLayers(ground, arrays.textures);
+
++  if (partition) {
++    ground.releaseSubMeshes();
++    for (let start = 0; start < arrays.indices.length; start += COUNT) {
++      SubMesh.CreateFromIndices(0, start, COUNT, ground);
++    }
++  }
+   return ground;
+ }
+diff --git a/src/libs/mu/getTerrainData.ts b/src/libs/mu/getTerrainData.ts
+index 460281a..b3e256e 100644
+--- a/src/libs/mu/getTerrainData.ts
++++ b/src/libs/mu/getTerrainData.ts
+@@ -35,6 +35,7 @@ import {
+   readOJZBufferAsJPEGBuffer,
+ } from '../../common/utils';
++import { terrainPlan } from './sharedTerrain';
++import { startTerrainInputs } from './terrainLayers';
+ import { consumeTerrainFile, terrainFilesFor } from './prefetchWorld';
+-import { unpackTerrainLight } from './unpackTerrainLight';
+ import {
+   parseTerrainBulk,
+@@ -88,130 +89,107 @@ function GetTerrainIndex(x: number, y: number) {
+ export type PreparedTerrain = Awaited<ReturnType<typeof prepareTerrain>>;
+
+-export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
++export async function prepareTerrain(
++  scene: Scene, map: ENUM_WORLD, pos?: { x: number; y: number }, signal?: AbortSignal
++) {
++  signal?.throwIfAborted();
+   // Blood / Chaos Castle instances all read one folder (worldAssets.ts).
+   const worldNum = assetWorldNum(map);
+   const textureNames = getTilesList(map);
+-
+-  // The five terrain files and the tiles go out together; a prefetch started
+-  // on the gate trigger / warp request is the same promise (prefetchWorld.ts).
+-  const [
+-    terrainAttributeBytes,
+-    terrainHeightBytes,
+-    terrainMappingBytes,
+-    terrainLightBytes,
+-    objsBuffer,
+-    ...tileBytes
+-  ] = await Promise.all(terrainFilesFor(map).map(consumeTerrainFile));
+-
+-  // Height, attributes, tile mapping and the object list are pure typed-array
+-  // work - no engine, no DOM - so they run in a worker (todo C8) instead of
+-  // blocking the frame for the length of a map change. The client falls back
+-  // to running them inline if the worker is unavailable.
+-  const bulk = await parseTerrainBulk(
+-    map,
+-    terrainHeightBytes,
+-    terrainAttributeBytes,
+-    terrainMappingBytes,
+-    objsBuffer
++  const names = terrainFilesFor(map);
++  const { core, tiles: tileBytes } = startTerrainInputs(
++    names, consumeTerrainFile,
++    (height, att, mapping, objects) => parseTerrainBulk(map, height, att, mapping, objects),
++    terrainPlan(names, pos), signal
+   );
+
+   const lightName = `World${worldNum}/TerrainLight.OZJ`;
+
+-  let terrainTextures: Texture[] = [];
+-  let tileArrayReady: Promise<TileTextureArray | null> = Promise.resolve(null);
+-  let lightReady: Promise<Float32Array>;
+-
+-  // The bake's border vignette comes off on the tiers that can frame it
+-  // (`common/terrain/borderVignette.ts`); Classic keeps the original's fade.
+-  if (LIGHT_DECODE_GPU) {
+-    const [lightTextureData, textures] = await Promise.all([
+-      readOJZBufferAsJPEGBuffer(scene, lightName, terrainLightBytes),
+-      createTileTextures(scene, worldNum, textureNames, tileBytes),
+-    ]);
+-    lightTextureData.Texture.dispose();
+-    terrainTextures = textures;
+-    lightReady = parseTerrainLightOffThread(
+-      lightTextureData.BufferFloat,
+-      bulk.height,
+-      lightingTier() !== null
+-    );
+-  } else {
++  const waterSpec = terrainWaterFor(map);
++  const liftBorder = lightingTier() !== null;
++
++  // The ground worker needs height, mapping and light. Slow tile URLs
++  // must not hold up either the light bake or the geometry build.
++  const geometryReady = core.then(async ({ bulk, terrainLightBytes }) => {
++    signal?.throwIfAborted();
+     if (terrainLightBytes.length < 24) {
+       throw new Error(`The file ${lightName} is too small to be as a OZJ`);
+     }
+-
+-    // A CPU decode in the worker, like the original's OpenTerrainLight; the
+-    // tiles decode and pack for the array meanwhile.
+-    const lightJpeg = terrainLightBytes.slice(24);
+-    if (USE_TILE_TEXTURE_ARRAY) {
+-      tileArrayReady = createTileArray(scene, tileBytes);
+-    }
+-    lightReady = parseTerrainLightJpegOffThread(
+-      lightJpeg,
+-      bulk.height,
+-      lightingTier() !== null
++    const terrainLight = await (LIGHT_DECODE_GPU
++      ? readOJZBufferAsJPEGBuffer(scene, lightName, terrainLightBytes).then(data => {
++          data.Texture.dispose();
++          signal?.throwIfAborted();
++          return parseTerrainLightOffThread(data.BufferFloat, bulk.height, liftBorder);
++        })
++      : parseTerrainLightJpegOffThread(terrainLightBytes.slice(24), bulk.height, liftBorder));
++    signal?.throwIfAborted();
++    const ground = await buildGroundOffThread(
++      bulk.height, bulk.attributes, bulk.layer1, bulk.layer2, bulk.alpha,
++      terrainLight, TERRAIN_AMBIENT
+     );
+-  }
+-
+-  try {
+-    const lightPacked = await lightReady;
+-    const terrainLight = unpackTerrainLight(lightPacked);
+-
+-    // The ground's vertex arrays, built in the worker while the tiles pack
+-    // and the water frames load; `getTerrainData` only uploads them.
+-    const ground = buildGroundOffThread(
+-      bulk.height,
+-      bulk.attributes,
+-      bulk.layer1,
+-      bulk.layer2,
+-      bulk.alpha,
+-      lightPacked,
+-      TERRAIN_AMBIENT
+-    );
+-
+-    if (LIGHT_DECODE_GPU) tileArrayReady = createTileArray(scene, tileBytes);
+-    const tileArray = await tileArrayReady;
+-
+-    // With an array the splat shader never binds a per-tile texture; they are
+-    // built only for the sampler chain it falls back to.
+-    if (!LIGHT_DECODE_GPU && !tileArray) {
+-      terrainTextures = await createTileTextures(
+-        scene,
+-        worldNum,
+-        textureNames,
+-        tileBytes
+-      );
+-    }
+-
+-    // Animated water (terrainWater.ts): the option and the registry are read
+-    // here, at load, so a map without water - or the option off - hands the
+-    // material nothing and the shader compiles exactly as before.
+-    const waterSpec = terrainWaterFor(map);
+-    const waterFrames = waterSpec
+-      ? await loadTerrainWaterFlipbook(scene, waterSpec)
+-      : [];
+-
+-    // The grass cards: which layer-1 slots grow anything here, and what colour.
+-    // Deliberately not in `terrainFilesFor` - that list is destructured
+-    // positionally above, and these are optional files besides.
+-    const grassCards = await loadGrassCards(scene, worldNum);
++    return { bulk, terrainLight, ground };
++  });
+
++  const tileArrayReady = LIGHT_DECODE_GPU || USE_TILE_TEXTURE_ARRAY
++    ? tileBytes.then(bytes => {
++        signal?.throwIfAborted();
++        return createTileArray(scene, bytes, signal);
++      })
++    : Promise.resolve(null);
++  const loadTiles = () => tileBytes.then(bytes => {
++    signal?.throwIfAborted();
++    return createTileTextures(scene, worldNum, textureNames, bytes);
++  });
++  // The GPU diagnostic path deliberately builds both sets. Otherwise the
++  // array replaces the individual samplers whenever it succeeds.
++  const texturesReady = LIGHT_DECODE_GPU
++    ? loadTiles()
++    : tileArrayReady.then(array => array ? [] : loadTiles());
++
++  // Each preparation owns its textures until installation. Release finished
++  // branches on cancellation even if another download is still outstanding.
++  const releases: (() => void)[] = [];
++  function discard() {
++    for (const release of releases.splice(0)) release();
++  }
++  function own<T>(task: Promise<T>, dispose: (value: T) => void) {
++    return task.then(value => {
++      if (signal?.aborted) {
++        dispose(value);
++        signal.throwIfAborted();
++      }
++      releases.push(() => dispose(value));
++      return value;
++    });
++  }
++  const waterReady = waterSpec ? core.then(() => {
++    signal?.throwIfAborted();
++    return loadTerrainWaterFlipbook(scene, waterSpec, signal);
++  }) : Promise.resolve([]);
++  signal?.addEventListener('abort', discard, { once: true });
++  const [geometry, array, tiles, water, grass] = await Promise.allSettled([
++    geometryReady,
++    own(tileArrayReady, array => array?.texture.dispose()),
++    own(texturesReady, tiles => { for (const tile of tiles) tile.dispose(); }),
++    own(waterReady, disposeTerrainWaterFrames),
++    own(loadGrassCards(scene, worldNum, signal), grass => grass.ramp?.dispose()),
++  ]);
++  signal?.removeEventListener('abort', discard);
++  signal?.throwIfAborted();
++
++  if (geometry.status === 'fulfilled' && array.status === 'fulfilled' &&
++      tiles.status === 'fulfilled' && water.status === 'fulfilled' && grass.status === 'fulfilled') {
+     return {
+       worldNum,
+-      bulk,
+-      terrainLight,
+-      terrainTextures,
+-      tileArray,
++      ...geometry.value,
++      terrainTextures: tiles.value,
++      tileArray: array.value,
+       waterSpec,
+-      waterFrames,
+-      grassCards,
+-      ground: await ground,
++      waterFrames: water.value,
++      grassCards: grass.value,
+     };
+-  } catch (error) {
+-    for (const texture of terrainTextures) texture.dispose();
+-    // A light map that fails first leaves the array still packing.
+-    void tileArrayReady.then(array => array?.texture.dispose());
+-    throw error;
+   }
++
++  discard();
++  throw [geometry, array, tiles, water, grass].find(r => r.status === 'rejected')!.reason;
+ }
+
+@@ -224,10 +202,13 @@ export async function prepareTerrain(scene: Scene, map: ENUM_WORLD) {
+ function createTileArray(
+   scene: Scene,
+-  tileBytes: readonly Uint8Array[]
++  tileBytes: readonly Uint8Array[],
++  signal?: AbortSignal
+ ): Promise<TileTextureArray | null> {
+   return createTileTextureArray(
+     scene,
+-    tileBytes.map(bytes => bytes.slice(24))
++    tileBytes.map(bytes => bytes.subarray(24)),
++    signal
+   ).catch((error: unknown) => {
++    signal?.throwIfAborted();
+     console.warn(
+       'Tile texture array unavailable, using per-tile samplers:',
+@@ -248,5 +229,6 @@ function createTileTextures(
+   // did decode on the GPU with nothing left holding it.
+   return Promise.allSettled(
+-    textureNames.map((t, i) =>
++    // A malformed OZJ throws before createOZJTexture returns a promise.
++    textureNames.map(async (t, i) =>
+       createOZJTexture(
+         scene,
+@@ -272,4 +254,5 @@ export function disposePreparedTerrain(prepared: PreparedTerrain): void {
+   prepared.tileArray?.texture.dispose();
+   disposeTerrainWaterFrames(prepared.waterFrames);
++  prepared.grassCards.ramp?.dispose();
+ }
+
+@@ -303,14 +286,13 @@ export async function getTerrainData(
+   updateTerrainHeightMap(scene, terrainHeight);
+
+-  const terrain = createGroundMesh('_world_' + worldNum, scene, ground);
++  const terrain = createGroundMesh('_world_' + worldNum, scene, ground, !TERRAIN_MESH_PICK);
+   // Ground picks go through `picker` (terrainPick.ts); a Babylon pick of this
+   // mesh walks all 131 072 triangles and first caches 262 144 Vector3s.
+   terrain.isPickable = TERRAIN_MESH_PICK;
++  // Density changes rebuild the grass field but reuse this map's ramp.
++  const ramp = grassCards.ramp;
++  if (ramp) terrain.onDisposeObservable.addOnce(() => ramp.dispose());
+   const picker = new TerrainPicker(ground.positions);
+
+-  // One submesh, so this octree never narrowed a pick. It still chooses the
+-  // frames the ground is drawn in (`getActiveSubMeshCandidates`).
+-  terrain.createOrUpdateSubmeshesOctree(64, 4);
+-
+   terrain.metadata = {
+     terrain: true,
+@@ -492,5 +474,6 @@ export async function getTerrainData(
+
+     if (groundChanged) {
+-      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions);
++      terrain.updateVerticesData(VertexBuffer.PositionKind, ground.positions, true);
++      for (const block of terrain.subMeshes) block.refreshBoundingInfo(ground.positions);
+       terrain.updateVerticesData(VertexBuffer.NormalKind, ground.normals);
+     }
+@@ -635,12 +618,11 @@ const xd = xf - xi;
+     if (lit) return lightScratch;
+
+-    const light = terrainLight[GetTerrainIndex(~~x, ~~y)];
+-
+-    if (!light) return Vector3.OneReadOnly;
++    const i = 3 * GetTerrainIndex(~~x, ~~y);
++    if (i + 2 >= terrainLight.length) return Vector3.OneReadOnly;
+
+     return lightScratch.set(
+-      TERRAIN_AMBIENT + light.x * (1 - TERRAIN_AMBIENT),
+-      TERRAIN_AMBIENT + light.y * (1 - TERRAIN_AMBIENT),
+-      TERRAIN_AMBIENT + light.z * (1 - TERRAIN_AMBIENT)
++      TERRAIN_AMBIENT + terrainLight[i] * (1 - TERRAIN_AMBIENT),
++      TERRAIN_AMBIENT + terrainLight[i + 1] * (1 - TERRAIN_AMBIENT),
++      TERRAIN_AMBIENT + terrainLight[i + 2] * (1 - TERRAIN_AMBIENT)
+     );
+   }
+diff --git a/src/libs/mu/minimap.ts b/src/libs/mu/minimap.ts
+index a9ca3fcd..433a8a78 100644
+--- a/src/libs/mu/minimap.ts
++++ b/src/libs/mu/minimap.ts
+@@ -7,6 +7,8 @@ import {
+ } from '../../common/minimapData';
+ import { i18n, onLanguageChanged } from '../../i18n';
+-import { resolveDataUrl } from './dataFolder';
+-import { clearSpriteCache, loadMuSprite, type MuSprite } from './sprites';
++import { GameOptions } from '../../common/gameOptions';
++import { hasDataFile, resolveDataUrl } from './dataFolder';
++import { minimapWarmer } from './spriteDemand';
++import { clearSpriteCache, loadMuSprite, packedSpriteUrl, type MuSprite } from './sprites';
+ import { fetchAssetBytes, prefetchAsset } from '../../common/compressedAssets';
+
+@@ -19,8 +21,6 @@ import { fetchAssetBytes, prefetchAsset } from '../../common/compressedAssets';
+  * whose names are Shift-JIS; it is the fallback when no localised file exists.
+  *
+- * Loading is in two steps: `prefetchWorldMinimap` on warp warms the browser's
+- * HTTP cache for the 4 MB picture (no decode, nothing held), and
+- * `loadWorldMinimap` decodes it on the first TAB. One decoded map is kept -
+- * the current one - `evictWorldMinimaps` on warp drops the others.
++ * Only a visible corner panel merits a warm on warp. The full map can
++ * still request the picture on TAB. Keep one decoded image at a time.
+  */
+
+@@ -72,6 +72,6 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+
+   if (!pending) {
+-    pending = readWorldMinimap(map).catch(err => {
+-      cache.delete(map);
++    pending = readWorldMinimap(map, () => cache.get(map) === pending).catch(err => {
++      if (cache.get(map) === pending) cache.delete(map);
+       throw err;
+     });
+@@ -82,18 +82,21 @@ export function loadWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null>
+ }
+
+-/** Warm the HTTP cache for the picture; the TGA decode waits for the first TAB. */
++const warmer = minimapWarmer(packedSpriteUrl, path => prefetchAsset(resolveDataUrl(path)));
++
++/** Do not warm a 4 MiB fallback when the corner panel is turned off. */
+ export function prefetchWorldMinimap(map: ENUM_WORLD): void {
+-  if (cache.has(map)) return;
+-  void prefetchAsset(resolveDataUrl(minimapImagePath(map)));
++  const path = minimapImagePath(map);
++  if (!hasDataFile(path)) return;
++  void warmer.start(path, () => GameOptions.minimapCorner && !cache.has(map)).catch(() => {});
+ }
+
+ /** Drop every decoded minimap but `keep`'s (their blob URLs with them). */
+ export function evictWorldMinimaps(keep: ENUM_WORLD): void {
+-  for (const map of [...cache.keys()]) {
+-    if (map === keep) continue;
+-    cache.delete(map);
+-    const key = minimapImagePath(map).toLowerCase();
+-    clearSpriteCache(path => path === key);
+-  }
++  warmer.reset();
++  for (const map of cache.keys()) if (map !== keep) cache.delete(map);
++  // A language switch clears marker data but leaves the image cache intact.
++  // Also preserve a shared picture when two instance maps use the same world.
++  const current = minimapImagePath(keep).toLowerCase();
++  clearSpriteCache(path => path !== current && /^world\d+\/mini_map\.ozt$/.test(path));
+ }
+
+@@ -107,7 +110,8 @@ async function fetchDataBytes(path: string): Promise<Uint8Array | null> {
+ }
+
+-async function readWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null> {
++async function readWorldMinimap(map: ENUM_WORLD, current: () => boolean): Promise<WorldMinimap | null> {
+   const worldNum = assetWorldNum(map);
+
++  if (!hasDataFile(minimapImagePath(map))) return null;
+   let image: MuSprite;
+   try {
+@@ -117,5 +121,7 @@ async function readWorldMinimap(map: ENUM_WORLD): Promise<WorldMinimap | null> {
+   }
+
+-  return { image, markers: await readMarkers(worldNum) };
++  if (!current()) return null;
++  const markers = await readMarkers(worldNum, current);
++  return current() ? { image, markers } : null;
+ }
+
+@@ -138,10 +144,12 @@ function translatePortalName(name: string): string {
+ }
+
+-async function readMarkers(worldNum: number): Promise<MinimapMarker[]> {
++async function readMarkers(worldNum: number, current: () => boolean): Promise<MinimapMarker[]> {
+   const legacy = await fetchDataBytes(`World${worldNum}/Minimap.bmd`);
++  if (!current()) return [];
+   const legacyMarkers = legacy ? parseMinimapData(legacy, 'shift_jis') : [];
+
+   for (const { path, encoding } of markerFiles(worldNum)) {
+     const bytes = await fetchDataBytes(path);
++    if (!current()) return [];
+     if (!bytes) continue;
+
+diff --git a/src/libs/mu/prefetchWorld.ts b/src/libs/mu/prefetchWorld.ts
+index e2508f2e..914d7974 100644
+--- a/src/libs/mu/prefetchWorld.ts
++++ b/src/libs/mu/prefetchWorld.ts
+@@ -1,2 +1,4 @@
++import { terrainPrefetch } from './terrainPrefetch';
++import { sharedTerrainImage, terrainPlan } from './sharedTerrain';
+ import { ENUM_WORLD } from '../../common';
+ import { downloadDataBytesBuffer } from '../../common/utils';
+@@ -4,30 +6,18 @@ import { getTilesList } from '../../common/terrain/getTilesList';
+ import { assetWorldNum } from '../../common/worldAssets';
+
+-/**
+- * One in-memory promise per terrain file URL, shared by `prefetchWorldTerrain`
+- * and `getTerrainData`: a prefetch started on the gate trigger / warp request
+- * is the very same promise the loader later awaits, so the download is never
+- * paid twice. Entries are consumed (deleted) by the loader, which keeps the
+- * map bounded to whatever was prefetched but never loaded.
+- */
+-const pending = new Map<string, Promise<Uint8Array>>();
+-
+-/** Fetch a `Data/` file through the shared cache (`World4/EncTerrain4.att`). */
+-export function fetchTerrainFile(url: string): Promise<Uint8Array> {
+-  let p = pending.get(url);
+-  if (!p) {
+-    p = downloadDataBytesBuffer(url);
+-    p.catch(() => pending.delete(url));
+-    pending.set(url, p);
++const terrain = terrainPrefetch(async (url, files) => {
++  const shared = files && sharedTerrainImage(url, files);
++  if (shared) {
++    const bytes = await shared;
++    if (bytes) return bytes;
+   }
+-  return p;
+-}
++  return downloadDataBytesBuffer(url);
++});
+
+-/** Same as `fetchTerrainFile`, but the entry leaves the cache with the caller. */
+-export function consumeTerrainFile(url: string): Promise<Uint8Array> {
+-  const p = fetchTerrainFile(url);
+-  pending.delete(url);
+-  return p;
+-}
++/** Shared reads for the scenery warmer and grass cards. */
++export const fetchTerrainFile = terrain.fetch;
++
++/** Take ownership of the bytes, including any queued or in-flight hint. */
++export const consumeTerrainFile = terrain.consume;
+
+ /** The five terrain files and the tile textures of one world, in load order. */
+@@ -46,7 +36,5 @@ export function terrainFilesFor(map: ENUM_WORLD): string[] {
+ }
+
+-export function prefetchWorldTerrain(map: ENUM_WORLD): void {
+-  for (const file of terrainFilesFor(map)) {
+-    fetchTerrainFile(file).catch(() => {});
+-  }
++export function prefetchWorldTerrain(map: ENUM_WORLD, pos?: { x: number; y: number }): void {
++  terrain.hint(map, terrainFilesFor, files => terrainPlan(files, pos));
+ }
+diff --git a/src/libs/mu/preloadSprites.ts b/src/libs/mu/preloadSprites.ts
+index f541bcb8..86e5c220 100644
+--- a/src/libs/mu/preloadSprites.ts
++++ b/src/libs/mu/preloadSprites.ts
+@@ -1,4 +1,5 @@
++import { panelSheets } from './spriteDemand';
+ import { clearSpriteCache, loadInterfaceSprite } from './sprites';
+-import { loadVersionUi } from '../../version';
++import { gameVersion, loadVersionUi } from '../../version';
+
+ /**
+@@ -15,11 +16,32 @@ import { loadVersionUi } from '../../version';
+ let pending: Promise<void> | null = null;
+
++// A direct offline boot goes straight to World. The normal picker can still
++// lead to any of these screens, so it keeps the full pregame list.
++const onlineOnly = new Set([
++  'cha_bt.OZT', // server groups and character creation
++  'server_b2_all.OZT',
++  'server_b2_loding.OZJ',
++  'server_deco_all.OZT',
++  'server_ex01.OZT',
++  'server_ex02.OZJ',
++  'server_ex03.OZT',
++  'login_back.OZT',
++  'login_me.OZT',
++  'cha_id.OZT',
++]);
++
+ export function preloadPregameSprites(
+-  onProgress?: (done: number, total: number) => void
++  onProgress?: (done: number, total: number) => void,
++  directOffline = false
+ ): Promise<void> {
+   if (pending) return pending;
+
+   pending = loadVersionUi().then(async ({ preload }) => {
+-    const files = preload.pregameSprites;
++    let files = preload.pregameSprites;
++    if (directOffline && gameVersion.id === 'season6') {
++      // The world pass skips every pregame name, so keep any shared sheets.
++      const world = new Set(preload.worldSprites.map(file => file.toLowerCase()));
++      files = files.filter(file => !onlineOnly.has(file) || world.has(file.toLowerCase()));
++    }
+     const total = files.length;
+     let done = 0;
+@@ -38,26 +60,84 @@ export function preloadPregameSprites(
+
+ let worldPending: Promise<void> | null = null;
+-let worldKeys: ReadonlySet<string> = new Set();
++const worldKeys = new Set<string>();
+
+-export function preloadWorldSprites(): Promise<void> {
+-  if (worldPending) return worldPending;
++// MuSpriteFrame (also used by MuButton) fetches these sheets when a
++// window mounts. Keep shared art such as the quest paging buttons (options)
++// and the quest divider (trade) in the normal preload.
++const windowOnly = new Set([
++  'newui_guild_tab01.OZT', // guild and friends
++  'newui_guild_tab02.OZT',
++  'newui_guild_tab03.OZT',
++  'newui_guild_tab04.OZT', // cash shop
++  'Quest_Bt_cast.OZT',
++  'Quest_Bt_open.OZT',
++  'Quest_tab01.OZT',
++  'Quest_tab02.OZT',
++  'Quest_tab03.OZT',
++  'new_Master_back01.OZJ',
++  'new_Master_back02.OZJ',
++  'new_Master_box.OZT',
++  'new_Master_exit.OZJ',
++  'new_Master_arrow01.OZT',
++  'new_Master_arrow02.OZT',
++  'new_Master_arrow03.OZT',
++  'new_Master_arrow04.OZT',
++  'new_Master_arrow05.OZT',
++  'new_Master_arrow06.OZT',
++  'new_Master_arrow07.OZT',
++  'new_Master_arrow08.OZT',
++]);
+
+-  worldPending = loadVersionUi().then(async ({ preload }) => {
+-    const files = preload.worldSprites;
++// SkillIcon, the pet command window and BuffBar select a sheet per cell.
++// MuSpriteFrame loads that sheet on demand. Keep the always-visible hotbar
++// frames, including the two skill boxes, in the normal preload.
++const onDemand = new Set([
++  ...panelSheets,
++  'newui_skill.OZJ', 'newui_skill2.OZJ', 'newui_skill3.OZJ',
++  'newui_non_skill.OZJ', 'newui_non_skill2.OZJ', 'newui_non_skill3.OZJ',
++  'newui_command.OZJ', 'newui_non_command.OZJ',
++  'newui_statusicon.OZJ', 'newui_statusicon2.OZJ', 'newui_statusicon3.OZJ',
++]);
+
+-    worldKeys = new Set(
+-      files.map(file => `interface/${file}`.toLowerCase())
+-    );
++// The icons appear only after the master tables arrive. Start both reads
++// together, including when a hotbar skill is the first consumer.
++const masterIcons = ['new_Master_Icon.OZJ', 'new_Master_non_Icon.OZJ'];
++let masterNeeded = false;
+
+-    await Promise.all(
+-      files.map(file =>
+-        loadInterfaceSprite(file).catch(err =>
+-          console.error(`Could not preload ${file}:`, err)
+-        )
+-      )
+-    );
++function warm(file: string) {
++  return loadInterfaceSprite(file).catch(err => console.error(`Could not preload ${file}:`, err));
++}
++
++export function preloadMasterIcons(): void {
++  masterNeeded = true;
++  // A hotbar request can precede loadVersionUi() resolving.
++  for (const file of masterIcons) worldKeys.add(`interface/${file}`.toLowerCase());
++  masterIcons.forEach(warm);
++}
++
++export function preloadWorldSprites(): Promise<void> {
++  if (worldPending) return worldPending;
++
++  // The HUD can mount and unmount before the version module resolves.
++  const season6 = gameVersion.id === 'season6';
++  if (season6) {
++    for (const file of onDemand) worldKeys.add(`interface/${file}`.toLowerCase());
++  }
++  const request = loadVersionUi().then(async ({ preload }) => {
++    if (worldPending !== request) return;
++    // Retain shared login/options sheets across logout and re-entry.
++    const shared = new Set(preload.pregameSprites.map(file => file.toLowerCase()));
++    for (const file of shared) worldKeys.delete(`interface/${file}`);
++    const files = preload.worldSprites.filter(file => !shared.has(file.toLowerCase()));
++    // Include on-demand sprites in logout cleanup even if no window opens.
++    for (const file of files) worldKeys.add(`interface/${file}`.toLowerCase());
++    await Promise.all(files
++      .filter(file => !season6 || !onDemand.has(file))
++      .filter(file => !windowOnly.has(file) && (masterNeeded || !masterIcons.includes(file)))
++      .map(warm));
+   });
+
+-  return worldPending;
++  worldPending = request;
++  return request;
+ }
+
+@@ -69,4 +149,6 @@ export function preloadWorldSprites(): Promise<void> {
+ export function clearWorldSprites(): void {
+   clearSpriteCache(key => worldKeys.has(key));
++  worldKeys.clear();
++  masterNeeded = false;
+   worldPending = null;
+ }
+diff --git a/src/libs/mu/sprites.ts b/src/libs/mu/sprites.ts
+index 83e0b7f8..6082974b 100644
+--- a/src/libs/mu/sprites.ts
++++ b/src/libs/mu/sprites.ts
+@@ -1,3 +1,3 @@
+-import { downloadDataFile, hasDataFile } from './dataFolder';
++import { DATA_FOLDER, downloadDataFile, hasDataFile } from './dataFolder';
+ import { decodeTGA } from './tga';
+
+@@ -35,9 +35,9 @@ export function loadMuSprite(path: string): Promise<MuSprite> {
+     sprite = loadSprite(path).then(
+       loaded => {
+-        ready.set(key, loaded);
++        if (cache.get(key) === sprite) ready.set(key, loaded);
+         return loaded;
+       },
+       err => {
+-        cache.delete(key);
++        if (cache.get(key) === sprite) cache.delete(key);
+         throw err;
+       }
+@@ -77,5 +77,7 @@ export function clearSpriteCache(filter?: (path: string) => boolean): void {
+     ready.delete(key);
+     pending.then(
+-      sprite => URL.revokeObjectURL(sprite.url),
++      sprite => {
++        if (sprite.url.startsWith('blob:')) URL.revokeObjectURL(sprite.url);
++      },
+       () => {}
+     );
+@@ -83,7 +85,37 @@ export function clearSpriteCache(filter?: (path: string) => boolean): void {
+ }
+
++// Generated by prepare.py from the local installation. Leave alternate
++// versions and CDN overrides alone. Invalid or absent images use the OZT.
++const ART = './munew-sprites/';
++let catalog: Promise<Record<string, string> | null> | undefined;
++export async function packedSpriteUrl(path: string): Promise<string | undefined> {
++  if (DATA_FOLDER !== './Data/' || !/\.ozt$/i.test(path)) return;
++  catalog ??= fetch(ART + 'index.json')
++    .then(r => r.ok ? r.json() : null)
++    .catch(() => null);
++  const file = (await catalog)?.[path.toLowerCase()];
++  if (typeof file === 'string' && /^[a-f0-9]{24}\.(png|webp)$/.test(file)) return ART + file;
++}
++
++async function packedSprite(path: string): Promise<MuSprite | undefined> {
++  const url = await packedSpriteUrl(path);
++  if (!url) return;
++  try {
++    const image = new Image();
++    image.src = url;
++    await image.decode();
++    return { url: image.src, width: image.naturalWidth, height: image.naturalHeight };
++  } catch {
++    return;
++  }
++}
++
+ async function loadSprite(path: string): Promise<MuSprite> {
+   if (!hasDataFile(path)) return ABSENT_SPRITE;
+
++  if (/\.ozt$/i.test(path)) {
++    const sprite = await packedSprite(path);
++    if (sprite) return sprite;
++  }
+   const buffer = await downloadDataFile(path);
+   const ext = path.split('.').pop()?.toLowerCase();
+@@ -149,5 +181,5 @@ async function spriteFromJPEG(
+   }
+
+-  const jpeg = buffer.slice(OZJ_HEADER_SIZE);
++  const jpeg = buffer.subarray(OZJ_HEADER_SIZE);
+
+   if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+@@ -155,5 +187,5 @@ async function spriteFromJPEG(
+   }
+
+-  const blob = new Blob([jpeg], { type: 'image/jpeg' });
++  const blob = new Blob([jpeg as BlobPart], { type: 'image/jpeg' });
+   const size = jpegSize(jpeg);
+
+@@ -181,5 +213,5 @@ async function spriteFromTGA(
+   const { width, height, pixels } = decodeTGA(
+     path,
+-    buffer.slice(OZT_HEADER_SIZE)
++    buffer.subarray(OZT_HEADER_SIZE)
+   );
+
+diff --git a/src/libs/mu/terrainDetail.ts b/src/libs/mu/terrainDetail.ts
+index 7fa27371..d7722f2c 100644
+--- a/src/libs/mu/terrainDetail.ts
++++ b/src/libs/mu/terrainDetail.ts
+@@ -191,5 +191,5 @@ export function bindTerrainDetail(effect: Effect, scene: Scene): void {
+
+ /** What the ground multiplies its art by. 1 while the strength is 0. */
+-export function terrainDetailGlsl(): string {
++export function terrainDetailGlsl(webgpu = false): string {
+   return `
+   uniform sampler2D ${TERRAIN_DETAIL_SAMPLER};
+@@ -205,5 +205,5 @@ export function terrainDetailGlsl(): string {
+     ));
+
+-    if (w <= 0.0) return 1.0;
++    ${webgpu ? '' : 'if (w <= 0.0) return 1.0;'}
+
+     float n = texture2D(
+diff --git a/src/libs/mu/terrainEdge.ts b/src/libs/mu/terrainEdge.ts
+index 0eaf4b55..a86cd43b 100644
+--- a/src/libs/mu/terrainEdge.ts
++++ b/src/libs/mu/terrainEdge.ts
+@@ -1,7 +1,7 @@
++import { bindTerrainLayers } from './customGroundMesh';
+ import { TERRAIN_SIZE } from '../../common/terrain/consts';
+ import { TERRAIN_INDEX } from '../../common/terrain/utils';
+ import {
+   type Scene,
+-  type IVector3Like,
+   Mesh,
+   VertexData,
+@@ -88,5 +88,5 @@ type Buffers = {
+   readonly layer2: Uint8Array;
+   readonly alpha: Uint8Array;
+-  readonly light: readonly IVector3Like[];
++  readonly light: Float32Array;
+   readonly ambient: Vector3;
+ };
+@@ -168,4 +168,5 @@ export function createTerrainEdge(
+   const mesh = new Mesh(name, scene);
+   data.applyToMesh(mesh, false);
++  bindTerrainLayers(mesh, new Int16Array(builder.textures));
+
+   // Scenery, not ground: nothing walks on it and click-to-move must never
+@@ -219,7 +220,6 @@ class EdgeBuilder {
+   private readonly positions: number[] = [];
+   private readonly uvs: number[] = [];
+-  private readonly textures: number[] = [];
++  readonly textures: number[] = [];
+   private readonly colors: number[] = [];
+-  private readonly alphaColors: number[] = [];
+   private readonly indices: number[] = [];
+
+@@ -246,11 +246,9 @@ class EdgeBuilder {
+     const data = new VertexData();
+
+-    data.positions = this.positions;
+-    data.indices = this.indices;
+-    data.normals = normals;
+-    data.uvs = this.uvs;
+-    data.uvs2 = this.textures;
+-    data.colors = this.colors;
+-    data.matricesWeights = this.alphaColors;
++    data.positions = new Float32Array(this.positions);
++    data.indices = new Uint32Array(this.indices);
++    data.normals = new Float32Array(normals);
++    data.uvs = new Float32Array(this.uvs);
++    data.colors = new Float32Array(this.colors);
+
+     return data;
+@@ -495,8 +493,8 @@ class EdgeBuilder {
+   private lightOf(tile: number): Rgb {
+     const { light, ambient } = this.buffers;
+-    const source = tile < light.length ? light[tile] : null;
+-    const r = source ? source.x : 0;
+-    const g = source ? source.y : 0;
+-    const b = source ? source.z : 0;
++    const i = tile * 3;
++    const r = light[i] ?? 0;
++    const g = light[i + 1] ?? 0;
++    const b = light[i + 2] ?? 0;
+
+     return [
+@@ -594,6 +592,5 @@ class EdgeBuilder {
+       this.uvs.push(uvX / TERRAIN_SIZE, uvZ / TERRAIN_SIZE);
+       this.textures.push(texture, -1);
+-      this.colors.push(lr, lg, lb, 1);
+-      this.alphaColors.push(lr, lg, lb, 0);
++      this.colors.push(lr, lg, lb, 0);
+     }
+
+diff --git a/src/libs/mu/terrainGrass.ts b/src/libs/mu/terrainGrass.ts
+index 9a4c2c1f..62464901 100644
+--- a/src/libs/mu/terrainGrass.ts
++++ b/src/libs/mu/terrainGrass.ts
+@@ -1,9 +1,8 @@
++import type { GrassBatch } from './grassCompute';
++import { grassTileVisible } from './grassVisibility';
+ import {
+-  BoundingInfo,
+   Mesh,
+   ShaderMaterial,
+   VertexData,
+-  Vector3,
+-  type IVector3Like,
+   type Scene,
+ } from '../babylon/exports';
+@@ -412,29 +411,4 @@ const ACTOR_BUDGET = 4;
+ const TRAIL_SLOTS = GRASS_ACTORS - ACTOR_BUDGET;
+
+-/** The `n` entries closest to a point, without sorting or allocating. */
+-function nearest(
+-  actors: readonly GrassActor[],
+-  cx: number,
+-  cz: number,
+-  n: number
+-): GrassActor[] {
+-  picked.length = 0;
+-
+-  for (const a of actors) {
+-    const d = (a.x - cx) ** 2 + (a.z - cz) ** 2;
+-
+-    let at = picked.length;
+-    while (at > 0 && picked[at - 1].d > d) at--;
+-
+-    if (at >= n) continue;
+-
+-    picked.splice(at, 0, { a, d });
+-    if (picked.length > n) picked.length = n;
+-  }
+-
+-  return picked.map(p => p.a);
+-}
+-
+-const picked: { a: GrassActor; d: number }[] = [];
+ /**
+  * Tiles from an actor at which the grass is untouched.
+@@ -531,5 +505,6 @@ function createGrassMaterial(
+   scene: Scene,
+   cards: GrassCards,
+-  kind: BladeKind
++  kind: BladeKind,
++  gpuBatch: boolean
+ ): ShaderMaterial {
+   const detailed = kind === 'detailed';
+@@ -571,4 +546,5 @@ ${detailed ? '  varying vec3 vFace;\n  varying vec3 vSide;' : ''}
+
+   void main() {
++${gpuBatch ? '      if (iTint.a < 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }' : ''}
+       float v = position.y;
+       int slot = int(iRoot.w);
+@@ -1004,5 +980,5 @@ export type GrassSource = {
+   readonly cutout: number | null;
+   readonly height: Float32Array;
+-  readonly light: readonly IVector3Like[];
++  readonly light: Float32Array;
+   /** Which layer-1 slots grow grass here, and the map's authored grass colour. */
+   readonly cards: GrassCards;
+@@ -1024,8 +1000,6 @@ export type GrassField = {
+   /** Where the camera is, in tiles; drives residency. */
+   setCenter(x: number, z: number): void;
+-  /**
+-   * Who is in the field this frame. The nearest `GRASS_ACTORS` to the centre
+-   * win the slots; everyone else is ignored, which is the whole budget.
+-   */
++  /** The ECS supplies up to this many actors, nearest first. */
++  readonly actorBudget: number;
+   setActors(actors: readonly GrassActor[], dt: number): void;
+   /** One block of work, at most. Called once per frame. */
+@@ -1044,8 +1018,135 @@ export function createGrassField(
+   if (perTile <= 0 || !src.cards.slots.size || !src.cards.ramp) return null;
+
+-  const material = createGrassMaterial(scene, src.cards, src.blade);
++  const engine = scene.getEngine();
++  const gpuBatch = engine.isWebGPU && new URLSearchParams(location.search).get('gpuBatch') === '1';
++  const material = createGrassMaterial(scene, src.cards, src.blade, gpuBatch);
+   const blade = bladeVertexData(src.blade);
+
+-  const blocks = new Map<number, Mesh | null>();
++  // Residency stays block-based. Only visible tile ranges are uploaded,
++  // as one draw. Wind and actor interaction still run in the shader.
++  type Tile = { key: number; x: number; z: number; low: number; high: number; start: number; end: number };
++  type Block = { roots: Float32Array; tints: Float32Array; tiles: Tile[] };
++  const blocks = new Map<number, Block | null>();
++  const mesh = new Mesh('_grass_field', scene);
++  blade.applyToMesh(mesh, false);
++  mesh.material = material;
++  mesh.isPickable = false;
++  mesh.alwaysSelectAsActiveMesh = true;
++  mesh.isVisible = false;
++  const visible: Tile[] = [];
++  // Every occupied tile contributes exactly perTile vec4s to each stream.
++  const stride = perTile * 4;
++  let rootData = new Float32Array(0);
++  let tintData = new Float32Array(0);
++  function upload(kind: string, data: Float32Array, start: number, end: number) {
++    // Keep Babylon's full CPU array for context restoration. A partial
++    // VertexBuffer.updateDirectly would discard or shorten that copy.
++    const buffer = mesh.getVertexBuffer(kind)?.getBuffer();
++    if (buffer) engine.updateDynamicVertexBuffer(
++      buffer, data.subarray(start, end), start * Float32Array.BYTES_PER_ELEMENT
++    );
++  }
++  let dirty = true;
++  let lastMargin = 0;
++  const lastMatrix = new Float32Array(16);
++  const active: Block[] = [];
++  let batch: GrassBatch | undefined;
++  if (gpuBatch) {
++    void import('./grassCompute').then(async ({ createGrassBatch }) => {
++      if (mesh.isDisposed()) return;
++      const invalidate = () => { lastMargin = -1; };
++      const next = await createGrassBatch(mesh, perTile, invalidate);
++      if (mesh.isDisposed()) return next.dispose();
++      batch = next;
++      invalidate();
++    }).catch(error => console.warn('Using CPU grass', error));
++  }
++
++  const observer = scene.onBeforeActiveMeshesEvaluationObservable.add(() => {
++    const planes = scene.frustumPlanes;
++    if (!planes) return;
++    // The detailed blade sums the nearby actors' pushes. Their absolute
++    // strengths bound even the worst case of all pushes in one direction.
++    let margin = BLADE_MAX_H;
++    if (src.blade === 'detailed') {
++      margin += ARC_MAX * BLADE_MAX_H;
++      for (let i = 3; i < actorSlots.length; i += 4) {
++        margin += Math.abs(actorSlots[i]) * BLADE_MAX_H;
++      }
++      margin = Math.ceil(margin * 2) / 2;
++    }
++    const view = scene.getTransformMatrix().m;
++    const viewChanged = margin !== lastMargin || !lastMatrix.every((v, i) => v === view[i]);
++    if (!dirty && !viewChanged) return;
++    lastMatrix.set(view);
++    lastMargin = margin;
++    dirty = false;
++
++    let n = 0, from = -1, to = 0;
++    if (batch) active.length = 0;
++    for (const block of blocks.values()) {
++      if (!block) continue;
++      const first = n;
++      for (const tile of block.tiles) {
++        if (!grassTileVisible(planes, tile, margin)) continue;
++        if (visible[n] !== tile) {
++          if (from < 0) from = n;
++          to = n + 1;
++          visible[n] = tile;
++        }
++        n++;
++      }
++      if (batch && n !== first) active.push(block);
++    }
++    const changed = to > 0 || n !== visible.length;
++    // Loading or evicting off-screen blocks alone requires no GPU work.
++    if (!changed && !(batch && viewChanged)) return;
++    visible.length = n;
++    mesh.isVisible = n > 0;
++    if (!n) return;
++    mesh.forcedInstanceCount = n * perTile;
++
++    if (batch) {
++      // Release the temporary CPU path once the GPU pipeline has compiled.
++      if (rootData.length) {
++        mesh.thinInstanceSetBuffer('iRoot', null);
++        mesh.thinInstanceSetBuffer('iTint', null);
++        rootData = tintData = new Float32Array(0);
++      }
++      if (batch.run(active, visible, changed, planes, margin)) return;
++      batch.dispose();
++      batch = undefined;
++      active.length = 0;
++    }
++    const floats = n * stride;
++    const grow = floats > rootData.length;
++    if (grow) {
++      const capacity = 2 ** Math.ceil(Math.log2(floats));
++      rootData = new Float32Array(capacity);
++      tintData = new Float32Array(capacity);
++      from = 0;
++      to = n;
++    }
++    if (!to) return; // Only the tail disappeared. The draw count is enough.
++    // Copy consecutive tiles together, without walking invisible blocks again.
++    for (let i = from; i < to;) {
++      const offset = i * stride;
++      const { key, start } = visible[i];
++      let end = visible[i++].end;
++      while (i < to && visible[i].key === key && visible[i].start === end) {
++        end = visible[i++].end;
++      }
++      const block = blocks.get(key)!;
++      rootData.set(block.roots.subarray(start, end), offset);
++      tintData.set(block.tints.subarray(start, end), offset);
++    }
++    if (grow) {
++      mesh.thinInstanceSetBuffer('iRoot', rootData, 4, false);
++      mesh.thinInstanceSetBuffer('iTint', tintData, 4, false);
++    } else {
++      upload('iRoot', rootData, from * stride, to * stride);
++      upload('iTint', tintData, from * stride, to * stride);
++    }
++  });
+
+   let centerX = 0;
+@@ -1056,21 +1157,7 @@ export function createGrassField(
+
+
+-  /**
+-   * How much of this tile is drawn as grass, and which slot the blades take
+-   * their colour from.
+-   *
+-   * The two have to be decided together. Picking the weight from either
+-   * layer and the slot from the layer the *mesh* happens to draw as its base
+-   * gives a tile whose grass is painted over sand a blade tinted sand - the
+-   * blade is standing there precisely because of the other layer. So the
+-   * slot is whichever grass layer put most of the weight there.
+-   */
+-  function grassAt(
+-    x: number,
+-    y: number,
+-    out: { weight: number; slot: number }
+-  ): void {
+-    out.weight = 0;
+-    out.slot = 0;
++  /** Only fully covered tiles grow blades. Slot zero is a valid card. */
++  function grassSlot(x: number, y: number): number {
++    const i = TERRAIN_INDEX(x, y);
+
+     // Before any of the original's rules: is there ground here at all?
+@@ -1082,7 +1169,5 @@ export function createGrassField(
+     // hanging in the air over Devias' precipices. Same flag, same index, same
+     // answer as the mesh (customGroundMesh.ts:96).
+-    if (isFlagInBinaryMask(src.attributes[TERRAIN_INDEX(x, y)], TWFlags.NoGround)) {
+-      return;
+-    }
++    if (isFlagInBinaryMask(src.attributes[i], TWFlags.NoGround)) return -1;
+
+     // The same question of the tile mapping. A map with an `AlphaTile*` slot
+@@ -1093,7 +1178,6 @@ export function createGrassField(
+     // tiles of bridge span, and blades standing in the gap between the planks
+     // are the same mistake as blades over a precipice.
+-    if (src.cutout !== null && src.layer1[TERRAIN_INDEX(x, y)] === src.cutout) {
+-      return;
+-    }
++    const slot = src.layer1[i];
++    if (slot === src.cutout) return -1;
+
+     // The original's rule, in its own order (ZzzLodTerrain.cpp:1611-1625).
+@@ -1103,6 +1187,4 @@ export function createGrassField(
+     //    through, so a blend is where it stops. Not a fade: a hard edge, and
+     //    that is what the original looks like.
+-    const i = TERRAIN_INDEX(x, y);
+-
+     if (
+       src.alpha[i] > 0 ||
+@@ -1111,15 +1193,10 @@ export function createGrassField(
+       src.alpha[TERRAIN_INDEX(x + 1, y + 1)] > 0
+     ) {
+-      return;
++      return -1;
+     }
+
+     // 2. Layer 1 - never layer 2 - indexes the card set, and the card has to
+     //    exist. `cards.slots` is that `FindTexture` null check.
+-    const slot = src.layer1[i];
+-
+-    if (!src.cards.slots.has(slot)) return;
+-
+-    out.weight = 1;
+-    out.slot = slot;
++    return src.cards.slots.has(slot) ? slot : -1;
+   }
+
+@@ -1145,13 +1222,12 @@ export function createGrassField(
+   /**
+    * The blade's bake, from the same array the ground mesh's own vertex
+-   * colours come from (`unpackTerrainLight`) - one source, sampled twice,
++   * colours come from (`parseTerrainLight`) - one source, sampled twice,
+    * rather than a second opinion about what the bake says.
+    */
+   function bakeAt(x: number, y: number, out: [number, number, number]): void {
+-    const c = src.light[TERRAIN_INDEX(x, y)];
+-
+-    out[0] = c.x;
+-    out[1] = c.y;
+-    out[2] = c.z;
++    const i = 3 * TERRAIN_INDEX(x, y);
++    out[0] = src.light[i];
++    out[1] = src.light[i + 1];
++    out[2] = src.light[i + 2];
+   }
+
+@@ -1163,8 +1239,5 @@ export function createGrassField(
+     const tints: number[] = [];
+     const bake: [number, number, number] = [0, 0, 0];
+-    const tile = { weight: 0, slot: 0 };
+-
+-    let minY = Infinity;
+-    let maxY = -Infinity;
++    const tiles: Tile[] = [];
+
+     for (let z = bz; z < bz + BLOCK_TILES; z++) {
+@@ -1173,14 +1246,11 @@ export function createGrassField(
+         if (x >= TERRAIN_SIZE - 1 || z >= TERRAIN_SIZE - 1) continue;
+
+-        grassAt(x, z, tile);
+-
+-        if (tile.weight <= 0) continue;
+-
+-        const slot = tile.slot;
+-        const count = Math.round(tile.weight * perTile);
+-
++        const slot = grassSlot(x, z);
++        if (slot < 0) continue;
++        const start = roots.length;
++        let low = Infinity, high = -Infinity;
+         bakeAt(x, z, bake);
+
+-        for (let b = 0; b < count; b++) {
++        for (let b = 0; b < perTile; b++) {
+           const hx = hash01(x, z, b * 3);
+           const hz = hash01(x, z, b * 3 + 1);
+@@ -1205,7 +1275,8 @@ export function createGrassField(
+           tints.push(bake[0], bake[1], bake[2], height);
+
+-          if (y < minY) minY = y;
+-          if (y + height > maxY) maxY = y + height;
++          if (y < low) low = y;
++          if (y + height > high) high = y + height;
+         }
++        tiles.push({ key, x, z, low, high, start, end: roots.length });
+       }
+     }
+@@ -1218,40 +1289,6 @@ export function createGrassField(
+     }
+
+-    const mesh = new Mesh(`_grass_${key}`, scene);
+-    blade.applyToMesh(mesh, false);
+-
+-    mesh.material = material;
+-    mesh.isPickable = false;
+-    mesh.doNotSyncBoundingInfo = true;
+-    mesh.alwaysSelectAsActiveMesh = false;
+-
+-    mesh.thinInstanceSetBuffer('iRoot', new Float32Array(roots), 4, true);
+-    mesh.thinInstanceSetBuffer('iTint', new Float32Array(tints), 4, true);
+-
+-    // `forcedInstanceCount`, not `thinInstanceCount`: the latter's setter
+-    // sizes itself against the *matrix* buffer and silently ignores any
+-    // count when there is none (thinInstanceMesh.js:75-81), and this layer
+-    // carries no matrices - a 4x4 per blade would be 64 bytes to hold a yaw
+-    // the vertex shader rebuilds from `iRoot.w` in two instructions. Both
+-    // satisfy `hasThinInstances` and both drive the instanced draw
+-    // (mesh.js:205, :1542).
+-    mesh.forcedInstanceCount = roots.length / 4;
+-
+-    // Set by hand: `thinInstanceRefreshBoundingInfo` derives bounds from a
+-    // matrix buffer this layer deliberately does not carry, and the block
+-    // already knows its own footprint. The bend can push a tip a blade's
+-    // height past the tile edge, hence the margin.
+-    mesh.setBoundingInfo(
+-      new BoundingInfo(
+-        new Vector3(bx - BLADE_MAX_H, minY, bz - BLADE_MAX_H),
+-        new Vector3(
+-          bx + BLOCK_TILES + BLADE_MAX_H,
+-          maxY,
+-          bz + BLOCK_TILES + BLADE_MAX_H
+-        )
+-      )
+-    );
+-
+-    blocks.set(key, mesh);
++    blocks.set(key, {roots:new Float32Array(roots), tints:new Float32Array(tints), tiles});
++    dirty = true;
+   }
+
+@@ -1268,5 +1305,5 @@ export function createGrassField(
+
+   function dropBlock(key: number): void {
+-    blocks.get(key)?.dispose();
++    if (blocks.get(key)) dirty = true;
+     blocks.delete(key);
+   }
+@@ -1277,13 +1314,9 @@ export function createGrassField(
+   // walk into a second time. Fire therefore crosses a field and stops at the
+   // flagstones, on the original's own rule for where grass grows, for free.
+-  const fuel = { weight: 0, slot: 0 };
+-
+-  setGrassProbe((x, z) => {
+-    grassAt(Math.floor(x), Math.floor(z), fuel);
+-    return fuel.weight > 0;
+-  });
++  setGrassProbe((x, z) => grassSlot(Math.floor(x), Math.floor(z)) >= 0);
+   setGroundProbe(heightAt);
+
+   return {
++    actorBudget: src.blade === 'detailed' ? ACTOR_BUDGET : 0,
+     setCenter(x, z) {
+       centerX = x;
+@@ -1301,14 +1334,4 @@ export function createGrassField(
+       }
+
+-      // Nearest to the centre first, and only that many stamp anything.
+-      //
+-      // Without this the slots went first-come: the hero, who is what the
+-      // camera is looking at, lost all ten of them to whichever monsters the
+-      // query happened to yield first, and the grass pressed itself down
+-      // around bodies fifteen tiles away while the player walked through an
+-      // untouched field. The budget is deliberately below the slot count so
+-      // there is room left for the trail these actors leave behind them.
+-      const near = nearest(actors, centerX, centerZ, ACTOR_BUDGET);
+-
+       actorSlots.fill(0);
+
+@@ -1329,5 +1352,5 @@ export function createGrassField(
+       }
+
+-      for (const a of near) {
++      for (const a of actors) {
+         // Flying is measured against the ground the blade grows from, not
+         // read off a state flag: anything far enough above it is overhead.
+@@ -1458,5 +1481,7 @@ export function createGrassField(
+
+     dispose() {
+-      for (const mesh of blocks.values()) mesh?.dispose();
++      scene.onBeforeActiveMeshesEvaluationObservable.remove(observer);
++      batch?.dispose();
++      mesh.dispose();
+       blocks.clear();
+       material.dispose();
+diff --git a/src/libs/mu/terrainGrassCards.ts b/src/libs/mu/terrainGrassCards.ts
+index c1261fa..400bf10 100644
+--- a/src/libs/mu/terrainGrassCards.ts
++++ b/src/libs/mu/terrainGrassCards.ts
+@@ -2,4 +2,5 @@ import { RawTexture, Texture, type Scene } from '../babylon/exports';
+ import { decodeTGA } from './tga';
+ import { fetchTerrainFile } from './prefetchWorld';
++import { getGrassRamp } from './sharedTerrain';
+
+ /**
+@@ -143,9 +144,5 @@ function rampRows(pixels: Uint8ClampedArray, width: number, height: number) {
+  * `FindTexture` null gives, reached the same way.
+  */
+-export async function loadGrassCards(
+-  scene: Scene,
+-  worldNum: number
+-): Promise<GrassCards> {
+-  const slots = new Set<number>();
++async function readCards(worldNum: number, signal?: AbortSignal) {
+   const bytes = new Uint8Array(GRASS_CARD_SLOTS * RAMP_ROWS * 4);
+
+@@ -159,4 +156,5 @@ export async function loadGrassCards(
+         // OZT is a TGA behind a 4-byte header, like everywhere else.
+         const file = await fetchTerrainFile(name);
++        if (signal?.aborted) return;
+         const card = decodeTGA(name, file.slice(4));
+
+@@ -168,6 +166,4 @@ export async function loadGrassCards(
+       }
+
+-      slots.add(slot);
+-
+       for (let r = 0; r < RAMP_ROWS; r++) {
+         const i = (r * GRASS_CARD_SLOTS + slot) * 4;
+@@ -181,4 +177,24 @@ export async function loadGrassCards(
+   );
+
++  return bytes;
++}
++
++export async function loadGrassCards(
++  scene: Scene,
++  worldNum: number,
++  signal?: AbortSignal
++): Promise<GrassCards> {
++  const cached = await getGrassRamp(worldNum).catch(() => undefined);
++  signal?.throwIfAborted();
++  if (cached?.length === 0) return NO_GRASS_CARDS;
++  const bytes = cached?.length === GRASS_CARD_SLOTS * RAMP_ROWS * 4
++    ? cached : await readCards(worldNum, signal);
++  signal?.throwIfAborted();
++
++  // A present card sets alpha to 255 on every row, even for black roots.
++  const slots = new Set<number>();
++  for (let slot = 0; slot < GRASS_CARD_SLOTS; slot++) {
++    if (bytes[slot * 4 + 3] === 255) slots.add(slot);
++  }
+   if (!slots.size) return NO_GRASS_CARDS;
+
+diff --git a/src/libs/mu/terrainLighting.test.ts b/src/libs/mu/terrainLighting.test.ts
+index 08b728a1..6a702dd1 100644
+--- a/src/libs/mu/terrainLighting.test.ts
++++ b/src/libs/mu/terrainLighting.test.ts
+@@ -117,4 +117,19 @@ describe('terrain light GLSL', () => {
+   });
+
++  it('keeps baked light and the dynamic delta without updating the Classic light pool', async () => {
++    const m = await load(null);
++    const effect = {
++      defines: '#define MU_CLASSIC_GROUND',
++      setFloat: vi.fn(), setFloat3: vi.fn(), setTexture: vi.fn(), setArray4: vi.fn(),
++    };
++    m.bindTerrainLight(effect as never, {} as never, false);
++    expect(effect.setTexture).toHaveBeenCalledWith('dynamicLight', null);
++    expect(effect.setFloat).toHaveBeenCalledWith('keyGain', 1);
++    expect(effect.setArray4).not.toHaveBeenCalled();
++    effect.defines = '';
++    m.bindTerrainLight(effect as never, {} as never, false);
++    expect(effect.setArray4).toHaveBeenCalledTimes(2);
++  });
++
+   it('binds range 0 for every slot the pool does not fill', async () => {
+     const m = await load(null);
+diff --git a/src/libs/mu/terrainLighting.ts b/src/libs/mu/terrainLighting.ts
+index 3fe3f983..7a51d008 100644
+--- a/src/libs/mu/terrainLighting.ts
++++ b/src/libs/mu/terrainLighting.ts
+@@ -145,5 +145,9 @@ export function terrainLightDeclarationsGlsl(clouds: boolean): string {
+   uniform float time;
+   uniform float linearOut;
++#ifdef MU_CLASSIC_GROUND
++  const float linearLight = 0.0;
++#else
+   uniform float linearLight;
++#endif
+   uniform float keyGain;
+   uniform float ${LIGHT_TINT_UNIFORM};
+@@ -181,4 +185,5 @@ export function terrainSkyLightGlsl(): string {
+     float skyOpen = dynSample.a;
+
++  #ifndef MU_CLASSIC_GROUND
+     // Tiers >= 1: the lights the pool holds, per pixel, with the same
+     // footprint the tile map would have stamped for them - the stamp is one
+@@ -200,4 +205,5 @@ ${
+     : MIXED_GLSL.groundLightLoop
+ }
++  #endif
+ `;
+ }
+@@ -217,4 +223,8 @@ export function terrainGroundLightGlsl(o: {
+ }): string {
+   return `
++  #ifdef MU_CLASSIC_GROUND
++    float sunShadow = 1.0;
++    float bakeShadow = 1.0;
++  #else
+     // The sun's cascaded shadow, weighted by the openness mask: both
+     // interiors take their roof *out* of the shadow map on purpose so the
+@@ -234,4 +244,5 @@ ${o.clouds ? '    sunShadow *= mix(1.0, muCloudShadow(vWorldPos), skyOpen);' : '
+     // (csmParams.y, the policy floor). 1 while Classic (no cascades).
+     float bakeShadow = mix(csmParams.y, 1.0, sunShadow);
++  #endif
+
+     // The ground light sum. Tiers >= 1 (linearLight): lin(bake) + delta, the
+@@ -323,5 +334,6 @@ export function bindTerrainLight(
+   effect.setFloat('time', terrainClock());
+   effect.setFloat('linearOut', linearBufferActive(scene) ? 1 : 0);
+-  effect.setFloat('linearLight', linearLightActive(scene) ? 1 : 0);
++  const classic = effect.defines?.includes('MU_CLASSIC_GROUND');
++  if (!classic) effect.setFloat('linearLight', linearLightActive(scene) ? 1 : 0);
+
+   const look = lookDirector()?.state();
+@@ -353,4 +365,5 @@ export function bindTerrainLight(
+   effect.setTexture('dynamicLight', getTerrainLightTexture(scene));
+
++  if (classic) return;
+   const lights = pointLightPoolGroundLights();
+
+diff --git a/src/libs/mu/terrainMaterial.ts b/src/libs/mu/terrainMaterial.ts
+index ee5c643e..9ace181b 100644
+--- a/src/libs/mu/terrainMaterial.ts
++++ b/src/libs/mu/terrainMaterial.ts
+@@ -104,5 +104,22 @@ function branchChainGlsl(
+  * clamped. `vAlphaTexture` is -1 when a tile has no second layer.
+  */
+-function textureArrayGlsl(layers: number): string {
++function textureArrayGlsl(layers: number, gpu: boolean): string {
++  // For WebGPU compute both samples on a uniform path. Invalid layers
++  // already map to index 0, so masking afterwards keeps the same result.
++  const taps = (bias: string) => {
++    const a = `texture2D(tileTextures, vec3(uv1, float(index1))${bias}).rgb`;
++    const b = `texture2D(tileTextures, vec3(uv2, float(index2))${bias}).rgb`;
++    return gpu ? `
++      vec3 firstTile = ${a};
++      vec3 secondTile = ${b};
++      if (valid1) opaqueColor = firstTile;
++      if (valid2) alphaColor = secondTile;
++      alphaRendered = valid2;` : `
++      if (valid1) opaqueColor = ${a};
++      if (valid2) {
++        alphaColor = ${b};
++        alphaRendered = true;
++      }`;
++  };
+   return `
+   int layer1 = int(m1);
+@@ -115,6 +132,6 @@ function textureArrayGlsl(layers: number): string {
+   int index2 = valid2 ? layer2 : 0;
+
+-  vec2 uv1 = vUV * tileScales[index1];
+-  vec2 uv2 = vUV * tileScales[index2];
++  vec2 uv1 = vUV * vTileScales.x;
++  vec2 uv2 = vUV * vTileScales.y;
+
+   if (index1 == ${WATER_LAYER}) uv1 += vec2(WaterMove, GrassWind);
+@@ -124,21 +141,7 @@ function textureArrayGlsl(layers: number): string {
+   // makes it to the levels (renderingStyle.ts).
+   #ifdef MU_TOON_FLAT
+-  if (valid1) {
+-      opaqueColor = texture2D(tileTextures, vec3(uv1, float(index1)), muToonFilter.x).rgb;
+-  }
+-
+-  if (valid2) {
+-      alphaColor = texture2D(tileTextures, vec3(uv2, float(index2)), muToonFilter.x).rgb;
+-      alphaRendered = true;
+-  }
++  ${taps(', muToonFilter.x')}
+   #else
+-  if (valid1) {
+-      opaqueColor = texture2D(tileTextures, vec3(uv1, float(index1))).rgb;
+-  }
+-
+-  if (valid2) {
+-      alphaColor = texture2D(tileTextures, vec3(uv2, float(index2))).rgb;
+-      alphaRendered = true;
+-  }
++  ${taps('')}
+   #endif
+   `;
+@@ -167,5 +170,5 @@ function cutoutGlsl(slot: number): string {
+   return `
+     if (int(m1) == ${slot}) {
+-      if (!alphaRendered || vAlphaColor.a < 0.5) discard;
++      if (!alphaRendered || vColor.a < 0.5) discard;
+       opaqueColor = alphaColor;
+     }
+@@ -200,5 +203,5 @@ export function createTerrainMaterial(
+
+   const finalColorStr = tileArray
+-    ? textureArrayGlsl(tileArray.layers)
++    ? textureArrayGlsl(tileArray.layers, scene.getEngine().isWebGPU)
+     : branchChainGlsl(config.texturesData);
+
+@@ -214,14 +217,13 @@ export function createTerrainMaterial(
+   attribute vec2 uv2;
+   attribute vec4 color;
+-  attribute vec4 matricesWeights; // used for alpha blending
+   uniform mat4 viewProjection;
+   uniform mat4 view;
+   uniform mat4 world;
++${tileArray ? `  uniform float tileScales[${tileArray.layers}];
++  flat varying vec2 vTileScales;` : ''}
+   varying vec2 vUV;
+   flat varying float vOpaqueTexture;
+   flat varying float vAlphaTexture;
+   varying vec4 vColor;
+-  varying vec4 vAlphaColor;
+-  varying vec2 vWorldXZ;
+   varying vec3 vWorldPos;
+   varying vec3 vNormal;
+@@ -231,13 +233,18 @@ ${water ? terrainWaterVertexDeclarationsGlsl() : ''}
+
+   void main() {
++      vec2 tileLayers = floor(uv2 * 32767.0 + 0.5);
+       vec4 p = vec4(position, 1.);
+       vec4 worldPosition = world * p;
+ ${water ? terrainWaterVertexGlsl(water.spec) : ''}
+       vUV = uv;
+-      vOpaqueTexture = uv2.x;
+-      vAlphaTexture = uv2.y;
++      vOpaqueTexture = tileLayers.x;
++      vAlphaTexture = tileLayers.y;
++${tileArray ? `
++      // The four vertices of a tile carry the same two layer indices.
++      // Read their scales once per vertex, preserving the original UV math.
++      ivec2 layers = ivec2(tileLayers + 0.1);
++      vTileScales = vec2(tileScales[clamp(layers.x, 0, ${tileArray.layers - 1})],
++                         tileScales[clamp(layers.y, 0, ${tileArray.layers - 1})]);` : ''}
+       vColor = color;
+-      vAlphaColor = matricesWeights;
+-      vWorldXZ = worldPosition.xz;
+       vWorldPos = worldPosition.xyz;
+       // Guarded: ComputeNormals leaves a zero normal on any degenerate quad,
+@@ -255,5 +262,5 @@ ${
+   tileArray
+     ? `  uniform highp sampler2DArray tileTextures;
+-  uniform float tileScales[${tileArray.layers}];
++  flat varying vec2 vTileScales;
+   uniform sampler2D terrainBurn;
+   uniform float terrainBurnOn;`
+@@ -265,6 +272,5 @@ ${water && water.frames.length ? `  uniform sampler2D waterFlip;` : ''}
+   flat varying float vAlphaTexture;
+   varying vec4 vColor;
+-  varying vec4 vAlphaColor;
+-  varying vec2 vWorldXZ;
++  #define vWorldXZ vWorldPos.xz
+   varying vec3 vWorldPos;
+   varying vec3 vNormal;
+@@ -273,5 +279,5 @@ ${water && water.frames.length ? `  uniform sampler2D waterFlip;` : ''}
+ ${terrainLightDeclarationsGlsl(!!tileArray)}
+ ${terrainOverlayDeclarationsGlsl(overlays)}
+-${tileArray ? terrainDetailGlsl() : ''}
++${tileArray ? terrainDetailGlsl(scene.getEngine().isWebGPU) : ''}
+
+   void main()
+@@ -282,5 +288,4 @@ ${tileArray ? terrainDetailGlsl() : ''}
+
+     float WaterMove = float(int(time*50.0) % 20000) * 0.0005;
+-    float WindSpeed = float(int(time*200.0) % 72000) * 0.004;
+     float GrassWind = ${water ? terrainWaterGrassWindGlsl() : '0.0'};
+
+@@ -296,6 +301,6 @@ ${cutout === null ? '' : cutoutGlsl(cutout)}
+
+     if(alphaRendered){
+-      ${FINAL_COLOR_VAR_NAME} *= (1.0 - vAlphaColor.a);
+-      ${FINAL_COLOR_VAR_NAME} += vec4(alphaColor, 1.0) * vAlphaColor.a;
++      ${FINAL_COLOR_VAR_NAME} *= (1.0 - vColor.a);
++      ${FINAL_COLOR_VAR_NAME} += vec4(alphaColor, 1.0) * vColor.a;
+     }
+
+@@ -363,6 +368,8 @@ ${
+     // sixteen fragment units, and a seventeenth is a draw error that takes the
+     // terrain with it.
+-    float burnt = texture2D(terrainBurn, vWorldXZ / 256.0).r * terrainBurnOn;
+-    f *= mix(vec3(1.0), vec3(${BURN_GROUND[0].toFixed(3)}, ${BURN_GROUND[1].toFixed(3)}, ${BURN_GROUND[2].toFixed(3)}), burnt);`
++    if (terrainBurnOn > 0.5) {
++      float burnt = texture2D(terrainBurn, vWorldXZ / 256.0).r;
++      f *= mix(vec3(1.0), vec3(${BURN_GROUND[0].toFixed(3)}, ${BURN_GROUND[1].toFixed(3)}, ${BURN_GROUND[2].toFixed(3)}), burnt);
++    }`
+     : ''
+ }
+@@ -381,5 +388,4 @@ ${terrainOutputDecodeGlsl('f')}
+         'uv2',
+         'color',
+-        'matricesWeights',
+       ],
+       uniforms: [
+diff --git a/src/libs/mu/terrainOverlay.ts b/src/libs/mu/terrainOverlay.ts
+index b13b9cf7..85f1e8bd 100644
+--- a/src/libs/mu/terrainOverlay.ts
++++ b/src/libs/mu/terrainOverlay.ts
+@@ -1464,5 +1464,5 @@ ${artGlsl}${grainGlsl}${reliefGlsl}
+     .map((o, i) =>
+       o.bed
+-        ? `    float ovBedHere${i} = mix(ovBed${i}(int(m1)), ovBed${i}(int(m2)), alphaRendered ? vAlphaColor.a : 0.0);\n`
++        ? `    float ovBedHere${i} = mix(ovBed${i}(int(m1)), ovBed${i}(int(m2)), alphaRendered ? vColor.a : 0.0);\n`
+         : ''
+     )
+@@ -1757,5 +1757,5 @@ export function terrainOverlayDeclarationsGlsl(
+   // The two mapping layers are mixed by the same per-vertex alpha the tile
+   // textures are, so the layer thins across a painted path exactly where
+-  // the path texture fades in. `m1`, `m2`, `alphaRendered` and `vAlphaColor`
++  // the path texture fades in. `m1`, `m2`, `alphaRendered` and `vColor.a`
+   // are the terrain shader's own; this is inlined into its main().
+   const bedFns = overlays
+diff --git a/src/libs/mu/terrainParse.worker.ts b/src/libs/mu/terrainParse.worker.ts
+index c5d32b91..31dc2bde 100644
+--- a/src/libs/mu/terrainParse.worker.ts
++++ b/src/libs/mu/terrainParse.worker.ts
+@@ -34,4 +34,5 @@ import {
+   type GroundArrays,
+ } from '../../common/terrain/groundArrays';
++import { upscale128 } from '../../common/terrain/upscale128';
+ import { packLayers, type TilePixels } from '../../common/terrain/tilePack';
+ import {
+@@ -153,5 +154,4 @@ ctx.onmessage = async (ev: MessageEvent<TerrainWorkerRequest>) => {
+         ground.textures.buffer,
+         ground.colors.buffer,
+-        ground.alphaColors.buffer,
+         ground.indices.buffer,
+       ]);
+@@ -160,5 +160,5 @@ ctx.onmessage = async (ev: MessageEvent<TerrainWorkerRequest>) => {
+
+     if (req.kind === 'pack') {
+-      const layers = packLayers(req.tiles, req.size, req.linear);
++      const layers = packLayers(req.tiles, req.size, req.linear, upscale128);
+
+       ctx.postMessage({ id: req.id, ok: true, kind: 'pack', result: layers }, [
+diff --git a/src/libs/mu/terrainWater.ts b/src/libs/mu/terrainWater.ts
+index 22d7a9d..c8c99ba 100644
+--- a/src/libs/mu/terrainWater.ts
++++ b/src/libs/mu/terrainWater.ts
+@@ -77,5 +77,6 @@ export function createTerrainWaterRuntime(
+ export async function loadTerrainWaterFlipbook(
+   scene: Scene,
+-  spec: TerrainWaterSpec
++  spec: TerrainWaterSpec,
++  signal?: AbortSignal
+ ): Promise<Texture[]> {
+   if (!spec.flipbook) return [];
+@@ -84,7 +85,8 @@ export async function loadTerrainWaterFlipbook(
+     Array.from({ length: FLIP_FRAMES }, (_, i) => {
+       const name = `Object8/wt${String(i).padStart(2, '0')}.OZJ`;
+-      return downloadDataFile(name).then(bytes =>
+-        createOZJTexture(scene, name, bytes)
+-      );
++      return downloadDataFile(name).then(bytes => {
++        signal?.throwIfAborted();
++        return createOZJTexture(scene, name, bytes);
++      });
+     })
+   );
+@@ -94,6 +96,7 @@ export async function loadTerrainWaterFlipbook(
+     .map(r => r.value);
+
+-  if (frames.length !== FLIP_FRAMES) {
+-    for (const t of frames) t.dispose();
++  if (signal?.aborted || frames.length !== FLIP_FRAMES) {
++    disposeTerrainWaterFrames(frames);
++    signal?.throwIfAborted();
+     console.warn('Water flipbook unavailable, caustics disabled');
+     return [];
+@@ -180,6 +183,6 @@ export function terrainWaterVertexGlsl(spec: TerrainWaterSpec): string {
+   return `
+   float muWaterW = 0.0;
+-  if (uv2.x > ${lo} && uv2.x < ${hi}) muWaterW = 1.0;
+-  else if (uv2.y > ${lo} && uv2.y < ${hi}) muWaterW = matricesWeights.a;
++  if (tileLayers.x > ${lo} && tileLayers.x < ${hi}) muWaterW = 1.0;
++  else if (tileLayers.y > ${lo} && tileLayers.y < ${hi}) muWaterW = color.a;
+   if (muWaterW > 0.0) {
+     worldPosition.y += muWaterWave(worldPosition.xz, time) * muWaterW * ${f(spec.scale)};
+@@ -228,5 +231,5 @@ export function terrainWaterCausticsGlsl(
+     float muCausticW = 0.0;
+     if (vOpaqueTexture > ${lo} && vOpaqueTexture < ${hi}) muCausticW = 1.0;
+-    else if (vAlphaTexture > ${lo} && vAlphaTexture < ${hi}) muCausticW = vAlphaColor.a;
++    else if (vAlphaTexture > ${lo} && vAlphaTexture < ${hi}) muCausticW = vColor.a;
+     if (muCausticW > 0.0) {
+       ${colorVar} += texture2D(waterFlip, vUV * ${f(
+diff --git a/src/libs/mu/tga.ts b/src/libs/mu/tga.ts
+index b0c7bbb8..8dfea458 100644
+--- a/src/libs/mu/tga.ts
++++ b/src/libs/mu/tga.ts
+@@ -50,4 +50,17 @@ export function decodeTGA(name: string, tga: Uint8Array): DecodedTGA {
+   const pixels = new Uint8ClampedArray(width * height * 4);
+
++  if (pixelDepth === 32) {
++    const out = new DataView(pixels.buffer);
++    let dst = 0;
++    for (let y = 0; y < height; y++) {
++      let src = start + (topDown ? y : height - y - 1) * width * 4;
++      for (let x = 0; x < width; x++, src += 4, dst += 4) {
++        const bgra = view.getUint32(src, true);
++        out.setUint32(dst, (bgra & 0xff00ff00) | ((bgra & 255) << 16) | ((bgra >>> 16) & 255), true);
++      }
++    }
++    return { width, height, pixels };
++  }
++
+   for (let y = 0; y < height; y++) {
+     const srcRow = topDown ? y : height - 1 - y;
+@@ -59,5 +72,5 @@ export function decodeTGA(name: string, tga: Uint8Array): DecodedTGA {
+       pixels[dst + 1] = tga[src + 1];
+       pixels[dst + 2] = tga[src];
+-      pixels[dst + 3] = bytesPerPixel === 4 ? tga[src + 3] : 255;
++      pixels[dst + 3] = 255;
+
+       src += bytesPerPixel;
+diff --git a/src/libs/mu/tileTextureArray.ts b/src/libs/mu/tileTextureArray.ts
+index 7af39b6..e2ace20 100644
+--- a/src/libs/mu/tileTextureArray.ts
++++ b/src/libs/mu/tileTextureArray.ts
+@@ -35,4 +35,5 @@ import { packTilesOffThread } from './terrainParseClient';
+  * flip be a live `updateSamplingMode` call. The blit flip is one `update` of
+  * the array from the decoded tiles kept beside it, not a map reload.
++ * A uniform array needs neither the blit flip nor those decoded tiles.
+  *
+  * Per-layer filtering is safe on a `sampler2DArray`: layers are independent
+@@ -43,5 +44,5 @@ import { packTilesOffThread } from './terrainParseClient';
+ type LiveArray = {
+   texture: RawTexture2DArray;
+-  tiles: TilePixels[];
++  tiles: TilePixels[] | null;
+   size: number;
+   /** Whether the layers were packed with the bilinear upscale. */
+@@ -60,5 +61,5 @@ function syncTileFiltering(): void {
+     live.texture.anisotropicFilteringLevel = anisotropy;
+
+-    if (live.linear !== linear) {
++    if (live.tiles && live.linear !== linear) {
+       live.linear = linear;
+       live.texture.update(packLayers(live.tiles, live.size, linear));
+@@ -86,7 +87,33 @@ function uvScaleFor(size: number): number {
+ }
+
++// A missing tile can be filled by another slot's image. Keep both logical
++// layers (water and cutouts use their indices), but share the decode within
++// this load. Compare the JPEG views, not their potentially larger buffers.
++function decodeTiles(jpegs: readonly Uint8Array[]) {
++  const bySize = new Map<number, { bytes: Uint8Array; pixels: Promise<TilePixels> }[]>();
++  return Promise.all(jpegs.map(bytes => {
++    let bucket = bySize.get(bytes.length);
++    if (!bucket) {
++      bucket = [];
++      bySize.set(bytes.length, bucket);
++    }
++    const hit = bucket.find(entry => {
++      if (entry.bytes === bytes) return true;
++      for (let i = 0; i < bytes.length; i++) {
++        if (entry.bytes[i] !== bytes[i]) return false;
++      }
++      return true;
++    });
++    if (hit) return hit.pixels;
++    const pixels = decodeJpegPixels(bytes);
++    bucket.push({ bytes, pixels });
++    return pixels;
++  }));
++}
++
+ export async function createTileTextureArray(
+   scene: Scene,
+-  jpegs: readonly Uint8Array[]
++  jpegs: readonly Uint8Array[],
++  signal?: AbortSignal
+ ): Promise<TileTextureArray | null> {
+   if (jpegs.length === 0) return null;
+@@ -96,5 +123,6 @@ export async function createTileTextureArray(
+   if ((engine.webGLVersion ?? 2) < 2) return null;
+
+-  const tiles = await Promise.all(jpegs.map(jpeg => decodeJpegPixels(jpeg)));
++  const tiles = await decodeTiles(jpegs);
++  signal?.throwIfAborted();
+
+   let size = 0;
+@@ -112,8 +140,13 @@ export async function createTileTextureArray(
+   const { sampling, anisotropy } = textureFiltering();
+   const linear = sampling !== Texture.NEAREST_NEAREST;
+-  // Resampled in the terrain worker: on the main thread this was 200-300 ms
+-  // of a map load, in the frames that already carry the rest of it.
+-  const data = await packTilesOffThread(tiles, size, linear);
+-
++  // Native-size layers are a straight copy in both filtering modes. Pack
++  // them locally to avoid cloning the pixels to the worker and rebuilding
++  // an identical texture on a quality change. Keep resampling off-thread.
++  const nativeSize = tiles.every(t => t.width === size && t.height === size);
++  const data = nativeSize
++    ? packLayers(tiles, size, linear)
++    : await packTilesOffThread(tiles, size, linear);
++
++  signal?.throwIfAborted();
+   const texture = new RawTexture2DArray(
+     data,
+@@ -139,5 +172,5 @@ export async function createTileTextureArray(
+   // A map change disposes the old array; without this the map would pin it
+   // and the next quality flip would touch a dead texture.
+-  liveArrays.set(texture, { texture, tiles, size, linear });
++  liveArrays.set(texture, { texture, tiles: nativeSize ? null : tiles, size, linear });
+   texture.onDisposeObservable.add(() => liveArrays.delete(texture));
+
+diff --git a/src/libs/mu/warmWorld.ts b/src/libs/mu/warmWorld.ts
+index e626b3fd..9582a2ba 100644
+--- a/src/libs/mu/warmWorld.ts
++++ b/src/libs/mu/warmWorld.ts
+@@ -1,2 +1,3 @@
++import { warmSceneModels } from './sceneLoading';
+ import type { World } from '../../ecs/world';
+ import type { ENUM_WORLD } from '../../common';
+@@ -40,5 +41,6 @@ export function warmWorldObjects(
+   absent: readonly number[] = [],
+   /** 0..1, as the object list and then each model arrive. */
+-  onProgress?: (fraction: number) => void
++  onProgress?: (fraction: number) => void,
++  current: () => boolean = () => !world.scene.isDisposed
+ ): Promise<void> {
+   const file = terrainFilesFor(map).find(f => f.endsWith('.obj'));
+@@ -49,17 +51,9 @@ export function warmWorldObjects(
+   return fetchTerrainFile(file).then(
+     bytes => {
++      if (!current()) return;
+       const files = [...objectTypesIn(bytes)]
+         .filter(type => !absent.includes(type) && !isEffectOnlyObject(map, type))
+         .map(type => `${dir}Object${(type + 1).toString().padStart(2, '0')}.glb`);
+-      let done = 0;
+-
+-      // The object list itself is the first step.
+-      onProgress?.(1 / (files.length + 1));
+-
+-      return Promise.all(
+-        files.map(path =>
+-          warmGLTF(path, world).then(() => onProgress?.(++done / files.length))
+-        )
+-      ).then(() => undefined);
++      return warmSceneModels(files, path => warmGLTF(path, world), current, onProgress);
+     },
+     () => undefined
+diff --git a/src/maps/rooms.ts b/src/maps/rooms.ts
+index 6f77bfab..99e0c8bb 100644
+--- a/src/maps/rooms.ts
++++ b/src/maps/rooms.ts
+@@ -1,2 +1,3 @@
++import { roomObjects } from '../libs/mu/sceneLoading';
+ import type { ENUM_WORLD } from '../common/types';
+ import { parseTerrainObjects } from '../common/terrain/parseTerrainObjects';
+@@ -11,15 +12,11 @@ export { enumerateRooms, sameRoom } from './roomEnumeration';
+ export type { RoomFrame, RoomRecord, RoomSpec } from './roomEnumeration';
+
+-/**
+- * The map's object records in tiles, from the same file the terrain loader
+- * reads (a cache hit by the time a map's `create` runs).
+- */
++/** Outside map setup, standalone callers still have the file-based path. */
+ export async function loadRoomRecords(map: ENUM_WORLD): Promise<RoomRecord[]> {
+   const worldNum = assetWorldNum(map);
+-  const bytes = await downloadDataBytesBuffer(
++  const records = roomObjects(map) ?? parseTerrainObjects(await downloadDataBytesBuffer(
+     `World${worldNum}/EncTerrain${worldNum}.obj`
+-  );
+-
+-  return parseTerrainObjects(bytes).map(o => ({
++  ));
++  return records.map(o => ({
+     id: o.id,
+     x: o.pos.x / 100,

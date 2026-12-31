@@ -156,3 +156,49 @@ class CheckoutTests(unittest.TestCase):
         self.state.write_text(json.dumps(state))
         prepare.prepare(False)
         self.check_paths(runtime=True, full=True)
+
+
+class PatchGroups(unittest.TestCase):
+    def test_all_groups_are_processed_once(self):
+        folder = prepare.SOURCE / 'patches'
+        patches = [folder / f'{group}.diff' for group in prepare.PATCH_GROUPS]
+        self.assertCountEqual(patches, folder.glob('*.diff'))
+        with patch.object(prepare, 'WORK', prepare.ROOT):
+            targets = set(prepare.patch_targets(patches))
+        self.assertTrue(prepare.BUILD_FILES <= targets)
+        self.assertIn('src/boot.tsx', targets)
+        self.assertIn('src/libs/mu/getTerrainData.ts', targets)
+
+    def test_invalid_or_ambiguous_target(self):
+        for bad in ('src/../bad', 'src/a/../b', 'src//b', 'tools/bad', 'src/b.ts', 'src/B.ts'):
+            with self.subTest(name=bad), patch.object(prepare, 'git', return_value=f'1\t1\tsrc/b.ts\n1\t1\t{bad}'):
+                with self.assertRaises(SystemExit):
+                    list(prepare.patch_targets([]))
+
+    @patch.dict('os.environ', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.autocrlf',
+                GIT_CONFIG_VALUE_0='true')
+    def test_read_pinned_blobs_not_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / 'work'
+            source = root / 'client'
+            staged = root / 'staged'
+            (source / 'patches').mkdir(parents=True)
+            staged.mkdir()
+            (work / 'src').mkdir(parents=True)
+            with patch.multiple(prepare, WORK=work, SOURCE=source, REV='HEAD', PATCH_GROUPS=('a', 'b')):
+                prepare.git('init', '--quiet')
+                for group in ('a', 'b'):
+                    (work / 'src' / group).write_bytes(b'original\n')
+                prepare.git('add', '.')
+                prepare.git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'base')
+                for group in ('a', 'b'):
+                    target = work / 'src' / group
+                    target.write_bytes(group.encode() + b'\n')
+                    diff = prepare.git('diff', '--', 'src/' + group)
+                    (source / 'patches' / (group + '.diff')).write_bytes((diff + '\n').encode())
+                    target.write_bytes(b'local\n')
+                files = prepare.overlay(staged)
+                for group in ('a', 'b'):
+                    self.assertEqual(files['src/' + group].read_bytes(), group.encode() + b'\n')
+                    self.assertEqual((work / 'src' / group).read_bytes(), b'local\n')

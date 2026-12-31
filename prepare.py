@@ -1,7 +1,9 @@
 """Prepare a disposable upstream checkout with the MuNew source changes."""
 import argparse
 import hashlib
+from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +23,7 @@ WORK = ROOT / "runtime" / "client"
 UPSTREAM = "https://github.com/Ignies/OpenMu-Client-Babylon.git"
 REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
+PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui")
 BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
 
@@ -34,21 +37,37 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def overlay(directory):
-    # Rebuild the patched files from the pinned commit, never from a locally
-    # edited checkout. Only these few source files are read from Git.
-    patch = SOURCE / "upstream.diff"
-    stats = git("apply", "--numstat", str(patch))
-    files = {}
-    for line in stats.splitlines():
+def patch_targets(patches):
+    # Reject collisions before writing anything, including on Windows.
+    seen = set()
+    for line in git("apply", "--numstat", *patches).splitlines():
         name = line.split("\t")[2]
-        target = directory / name
-        if (name not in BUILD_FILES and not name.startswith("src/")) or ".." in Path(name).parts:
-            raise SystemExit(f"Unexpected patch target {name}")
+        if ((name not in BUILD_FILES and not name.startswith("src/")) or
+                ".." in Path(name).parts or Path(name).as_posix() != name or
+                "\\" in name or ":" in name or name.casefold() in seen):
+            raise SystemExit(f"Unexpected or duplicate patch target {name}")
+        seen.add(name.casefold())
+        yield name
+
+
+def overlay(directory):
+    # Read the pinned blobs together, independent of local edits and the index.
+    patches = [SOURCE / "patches" / f"{group}.diff" for group in PATCH_GROUPS]
+    files = {name: directory / name for name in patch_targets(patches)}
+    refs = "".join(f"{REV}:{name}\n" for name in files).encode()
+    batch = BytesIO(subprocess.check_output(["git", "-C", WORK, "cat-file", "--batch"], input=refs))
+    for name, target in files.items():
+        header = batch.readline().split()
+        if len(header) != 3 or header[1] != b"blob":
+            raise SystemExit(f"Missing upstream file {name}")
+        body = batch.read(int(header[2]))
+        if batch.read(1) != b"\n":
+            raise SystemExit(f"Incomplete upstream file {name}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(subprocess.check_output(["git", "-C", WORK, "show", f"{REV}:{name}"]))
-        files[name] = target
-    subprocess.run(["git", "apply", "--no-index", str(patch)], cwd=directory, check=True)
+        target.write_bytes(body)
+    # A parent Git checkout would otherwise filter paths by its own prefix.
+    subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", *patches], cwd=directory, check=True,
+                   env={**os.environ, "GIT_CEILING_DIRECTORIES": str(directory.parent.resolve())})
     files.update({p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")})
     files["tools/trimDist.mjs"] = SOURCE / "tools/trimDist.mjs"
     files["tools/downloadCatalog.ts"] = SOURCE / "tools/downloadCatalog.ts"

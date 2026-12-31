@@ -1,0 +1,1155 @@
+diff --git a/src/i18n/bulgarian.ts b/src/i18n/bulgarian.ts
+index b84ec0d7..f9866e4f 100644
+--- a/src/i18n/bulgarian.ts
++++ b/src/i18n/bulgarian.ts
+@@ -191,4 +191,14 @@ export const bulgarianLayer: LanguageLayer = {
+     'options.lightingQuality': 'Осветление',
+     'options.materialQuality': 'Материали',
++    'renderer.testing': 'Проверка на графичната производителност…',
++    'options.renderer': 'Рендер при следващ старт',
++    'options.rendererActive': 'Активен · {renderer}',
++    'options.rendererAuto': 'Авто',
++    'options.rendererRetest': 'Нов тест',
++    'options.rendererReload': 'Рестарт',
++    'options.help.renderer': 'Автоматичният режим сравнява WebGL и WebGPU, ако са налични, и запомня резултата. Можеш да избереш и ръчно.',
++    'options.confirmReload': 'Рестарт на играта сега? Сесията ще приключи.',
++    'options.confirmRetest': 'Автоматичен режим и нов тест при рестарт? Сесията ще приключи.',
++    'options.rendererSaveError': 'Настройката не бе запазена. Провери хранилището на браузъра.',
+     'options.renderScale': 'Мащаб на рендиране',
+     'options.upscale': 'Мащабиране',
+diff --git a/src/i18n/chinese.ts b/src/i18n/chinese.ts
+index 1c2818be..045b0006 100644
+--- a/src/i18n/chinese.ts
++++ b/src/i18n/chinese.ts
+@@ -192,4 +192,14 @@ export const chineseLayer: LanguageLayer = {
+     'options.lightingQuality': '光照',
+     'options.materialQuality': '材质',
++    'renderer.testing': '正在测试图形性能…',
++    'options.renderer': '下次启动的渲染方式',
++    'options.rendererActive': '当前使用 · {renderer}',
++    'options.rendererAuto': '自动',
++    'options.rendererRetest': '重新测速',
++    'options.rendererReload': '重启游戏',
++    'options.help.renderer': '自动模式会在设备支持时对比 WebGL 和 WebGPU 的性能并记住结果。你也可以手动选择。',
++    'options.confirmReload': '现在重启游戏？当前游戏会话将结束。',
++    'options.confirmRetest': '切换到自动模式并重启测速？当前游戏会话将结束。',
++    'options.rendererSaveError': '无法保存渲染设置，请检查浏览器存储权限。',
+     'options.renderScale': '渲染比例',
+     'options.upscale': '超分辨率',
+diff --git a/src/i18n/coverage.test.ts b/src/i18n/coverage.test.ts
+index 59cf7587..57c678cf 100644
+--- a/src/i18n/coverage.test.ts
++++ b/src/i18n/coverage.test.ts
+@@ -12,7 +12,13 @@ import { LANGUAGE_LAYERS } from './layers';
+ const KEYS = Object.keys(EN_TEXT) as TextKey[];
+
+-describe('language coverage', () => {
+-  for (const layer of LANGUAGE_LAYERS) {
++describe('language coverage', async () => {
++  for (const choice of LANGUAGE_LAYERS) {
++    const layer = 'load' in choice ? await choice.load() : choice;
+     it(`${layer.name} translates every key`, () => {
++      expect(choice.code).toBe(layer.code);
++      expect(choice.label).toBe(layer.label);
++      expect(choice.region).toBe(layer.region);
++      expect(choice.aliases).toEqual(layer.aliases);
++      expect(!!choice.dataPack).toBe(!!layer.dataPack);
+       const missing = KEYS.filter(key => layer.strings[key] === undefined);
+       expect(missing).toEqual([]);
+diff --git a/src/i18n/french.ts b/src/i18n/french.ts
+index 8c3c54e1..26bbcb5a 100644
+--- a/src/i18n/french.ts
++++ b/src/i18n/french.ts
+@@ -191,4 +191,14 @@ export const frenchLayer: LanguageLayer = {
+     'options.lightingQuality': 'Éclairage',
+     'options.materialQuality': 'Matériaux',
++    'renderer.testing': 'Test des performances graphiques…',
++    'options.renderer': 'Moteur au prochain lancement',
++    'options.rendererActive': 'Actif · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Retester',
++    'options.rendererReload': 'Redémarrer',
++    'options.help.renderer': 'Le mode Auto compare WebGL et WebGPU si possible et mémorise le résultat. Vous pouvez aussi choisir le moteur.',
++    'options.confirmReload': 'Redémarrer le jeu maintenant ? La session prendra fin.',
++    'options.confirmRetest': 'Passer en mode Auto et redémarrer pour refaire le test ? La session prendra fin.',
++    'options.rendererSaveError': 'Échec de la sauvegarde du moteur. Vérifiez le stockage du navigateur.',
+     'options.renderScale': 'Échelle de rendu',
+     'options.upscale': "Mise à l'échelle",
+diff --git a/src/i18n/german.ts b/src/i18n/german.ts
+index 6ccc5537..c3c9d63e 100644
+--- a/src/i18n/german.ts
++++ b/src/i18n/german.ts
+@@ -191,4 +191,14 @@ export const germanLayer: LanguageLayer = {
+     'options.lightingQuality': 'Beleuchtung',
+     'options.materialQuality': 'Materialien',
++    'renderer.testing': 'Grafikleistung wird getestet…',
++    'options.renderer': 'Renderer beim nächsten Start',
++    'options.rendererActive': 'Aktiv · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Neu testen',
++    'options.rendererReload': 'Neustart',
++    'options.help.renderer': 'Auto vergleicht WebGL und WebGPU, wenn verfügbar, und speichert das Ergebnis. Du kannst auch selbst wählen.',
++    'options.confirmReload': 'Spiel jetzt neu starten? Die laufende Sitzung endet.',
++    'options.confirmRetest': 'Auf Auto wechseln und beim Neustart neu testen? Die Sitzung endet.',
++    'options.rendererSaveError': 'Einstellung nicht gespeichert. Prüfe den Browserspeicher.',
+     'options.renderScale': 'Renderskalierung',
+     'options.upscale': 'Hochskalierung',
+diff --git a/src/i18n/index.ts b/src/i18n/index.ts
+index b6decd22..42efddc3 100644
+--- a/src/i18n/index.ts
++++ b/src/i18n/index.ts
+@@ -11,5 +11,5 @@
+  */
+
+-import { makeAutoObservable, runInAction } from 'mobx';
++import { makeAutoObservable, observable, runInAction } from 'mobx';
+ import { LocalStorage } from '../libs/localStorage';
+ import { EN_TEXT, type TextKey } from './recipes';
+@@ -18,5 +18,7 @@ import type { PackRepairs } from './packRepairs';
+ import type { ItemNameFixes } from './itemNames';
+ import type { DialogPageFixes } from './dialogPages';
+-import { LANGUAGE_LAYERS } from './layers';
++import { LANGUAGE_LAYERS, type LanguageChoice } from './layers';
++import { installedLanguages } from '../common/installedAssets';
++import { englishLayer } from './english';
+
+ const LANGUAGE_KEY = 'mu_language';
+@@ -54,7 +56,7 @@ function fill(text: string, params?: Params): string {
+  */
+ function match(
+-  layers: readonly LanguageLayer[],
++  layers: readonly LanguageChoice[],
+   locale: string
+-): LanguageLayer | undefined {
++): LanguageChoice | undefined {
+   const wanted = locale.toLowerCase();
+   const primary = wanted.split('-')[0];
+@@ -68,5 +70,5 @@ function match(
+ }
+
+-function load(layers: readonly LanguageLayer[]): string {
++function load(layers: readonly LanguageChoice[]): string {
+   const stored = LocalStorage.load(LANGUAGE_KEY);
+   if (stored && layers.some(l => l.code === stored)) return stored;
+@@ -87,43 +89,39 @@ function load(layers: readonly LanguageLayer[]): string {
+
+ class I18n {
+-  private readonly layers: LanguageLayer[] = [...LANGUAGE_LAYERS];
++  private readonly layers: LanguageChoice[] = [...LANGUAGE_LAYERS];
+
+-  /** The active BCP-47 code. Observable - this is what redraws the UI. */
+-  private code: string;
++  // Never ask MobX to instrument thousands of immutable catalogue entries.
++  private active: LanguageLayer = englishLayer;
++  private request = 0;
++  private edition = 'season6';
+
+   constructor() {
+-    this.code = load(this.layers);
+-
+-    // `t` and `translated` stay plain methods: MobX runs an action untracked,
+-    // and a `t()` that did not register a dependency would leave every string
+-    // on screen frozen at the language the component first rendered in.
+-    makeAutoObservable<this, 'layers'>(this, {
+-      layers: false,
++    makeAutoObservable<this, 'active' | 'layers' | 'request'>(this, {
++      active: observable.ref,
++      layers: observable.shallow,
++      request: false,
+       t: false,
+       translated: false,
+     });
+-
+     this.applyDocumentLanguage();
+   }
+
+-  // ---- readers -----------------------------------------------------------
++  /** Awaited alongside the version, before any application module reads t(). */
++  initialize(edition = 'season6') {
++    this.edition = edition;
++    return this.setLanguage(load(this.languages), false);
++  }
+
+-  /** The active code, e.g. `es`. */
+   get language(): string {
+-    return this.code;
++    return this.active.code;
+   }
+
+-  /** The active entry. Never undefined - falls back to English. */
+   get current(): LanguageLayer {
+-    return (
+-      this.layers.find(l => l.code === this.code) ??
+-      this.layers.find(l => l.code === FALLBACK_CODE) ??
+-      this.layers[0]
+-    );
++    return this.active;
+   }
+
+   /** Every language, in `layers.ts` order - what the selector lists. */
+-  get languages(): readonly LanguageLayer[] {
+-    return this.layers;
++  get languages(): readonly LanguageChoice[] {
++    return installedLanguages(this.layers, this.edition);
+   }
+
+@@ -165,5 +163,5 @@ class I18n {
+    */
+   t(key: TextKey, params?: Params): string {
+-    const line = this.current.strings[key] ?? EN_TEXT[key];
++    const line = this.active.strings[key] ?? EN_TEXT[key];
+     return fill(line, params);
+   }
+@@ -171,21 +169,34 @@ class I18n {
+   /** Has this language actually translated the key, or is English showing? */
+   translated(key: TextKey): boolean {
+-    return this.current.strings[key] !== undefined;
++    return this.active.strings[key] !== undefined;
+   }
+
+   // ---- commands ----------------------------------------------------------
+
+-  setLanguage(code: string): void {
+-    if (code === this.code) return;
+-    if (!this.layers.some(l => l.code === code)) return;
+-
++  async setLanguage(code: string, persist = true): Promise<void> {
++    const choice = this.languages.find(layer => layer.code === code);
++    if (!choice) return;
++
++    // Choosing the *current* language also cancels an in-flight switch.
++    const next = ++this.request;
++    if (code === this.language) return;
++
++    let layer: LanguageLayer;
++    try {
++      layer = 'load' in choice ? await choice.load() : choice;
++    } catch (error) {
++      // Keep the complete previous language (English on cold start) and its
++      // matching data pack. A transient failure must not change preferences.
++      if (next === this.request) console.warn('[i18n] Missing language', code, error);
++      return;
++    }
++    if (next !== this.request) return;
++    checkCoverage(layer);
+     runInAction(() => {
+-      this.code = code;
++      this.active = layer;
++      if (persist) LocalStorage.save(LANGUAGE_KEY, code);
++      this.applyDocumentLanguage();
+     });
+-
+-    LocalStorage.save(LANGUAGE_KEY, code);
+-    this.applyDocumentLanguage();
+-
+-    for (const listener of listeners) listener(this.code);
++    for (const listener of listeners) listener(code);
+   }
+
+@@ -196,4 +207,5 @@ class I18n {
+       const at = this.layers.indexOf(layer);
+       if (at >= 0) this.layers.splice(at, 1);
++      if (this.active === layer) void this.setLanguage(FALLBACK_CODE);
+     };
+   }
+@@ -222,18 +234,13 @@ class I18n {
+ export const i18n = new I18n();
+
+-// Dev only: a language that has fallen behind the catalogue shows English for
+-// the keys it is missing, which is easy to miss on screen. Say so once.
+-if (import.meta.env?.DEV) {
++function checkCoverage(layer: LanguageLayer) {
++  if (!import.meta.env?.DEV || layer.code === FALLBACK_CODE) return;
+   const keys = Object.keys(EN_TEXT) as TextKey[];
+-
+-  for (const layer of LANGUAGE_LAYERS) {
+-    if (layer.code === FALLBACK_CODE) continue;
+-    const missing = keys.filter(key => layer.strings[key] === undefined);
+-    if (missing.length) {
+-      console.warn(
+-        `[i18n] ${layer.name} is missing ${missing.length} of ${keys.length} keys ` +
+-          `(showing English): ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ' …' : ''}`
+-      );
+-    }
++  const missing = keys.filter(key => layer.strings[key] === undefined);
++  if (missing.length) {
++    console.warn(
++      `[i18n] ${layer.name} is missing ${missing.length} of ${keys.length} keys ` +
++        `(showing English): ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ' …' : ''}`
++    );
+   }
+ }
+diff --git a/src/i18n/italian.ts b/src/i18n/italian.ts
+index f4cd7cb9..ae9e6682 100644
+--- a/src/i18n/italian.ts
++++ b/src/i18n/italian.ts
+@@ -191,4 +191,14 @@ export const italianLayer: LanguageLayer = {
+     'options.lightingQuality': 'Illuminazione',
+     'options.materialQuality': 'Materiali',
++    'renderer.testing': 'Test delle prestazioni grafiche…',
++    'options.renderer': 'Motore al prossimo avvio',
++    'options.rendererActive': 'In uso · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Ripeti test',
++    'options.rendererReload': 'Riavvia',
++    'options.help.renderer': 'Auto confronta WebGL e WebGPU se disponibili e memorizza il risultato. Puoi anche scegliere manualmente.',
++    'options.confirmReload': 'Riavviare il gioco ora? La sessione terminerà.',
++    'options.confirmRetest': 'Passare ad Auto e ripetere il test al riavvio? La sessione terminerà.',
++    'options.rendererSaveError': 'Impossibile salvare la scelta. Verifica lo spazio di archiviazione del browser.',
+     'options.renderScale': 'Scala di rendering',
+     'options.upscale': 'Upscaling',
+diff --git a/src/i18n/itemNames.test.ts b/src/i18n/itemNames.test.ts
+index defcf016..7a1b438a 100644
+--- a/src/i18n/itemNames.test.ts
++++ b/src/i18n/itemNames.test.ts
+@@ -30,7 +30,5 @@ const code = (key: string) => {
+
+ describe('Spanish item names', () => {
+-  beforeEach(() => {
+-    i18n.setLanguage('es');
+-  });
++  beforeEach(() => i18n.setLanguage('es'));
+
+   it('is wired into the layer', () => {
+diff --git a/src/i18n/japanese.ts b/src/i18n/japanese.ts
+index 811cb01e..1f44b5b1 100644
+--- a/src/i18n/japanese.ts
++++ b/src/i18n/japanese.ts
+@@ -194,4 +194,14 @@ export const japaneseLayer: LanguageLayer = {
+     'options.lightingQuality': 'ライティング',
+     'options.materialQuality': 'マテリアル',
++    'renderer.testing': '描画性能を測定中…',
++    'options.renderer': '次回起動時の描画方式',
++    'options.rendererActive': '使用中 · {renderer}',
++    'options.rendererAuto': '自動',
++    'options.rendererRetest': '再測定',
++    'options.rendererReload': '再起動',
++    'options.help.renderer': '自動では、利用可能な場合に WebGL と WebGPU の性能を比較して結果を記憶します。手動でも選べます。',
++    'options.confirmReload': 'ゲームを再起動しますか？現在のセッションは終了します。',
++    'options.confirmRetest': '自動に切り替えて再起動し、再測定しますか？現在のセッションは終了します。',
++    'options.rendererSaveError': '描画設定を保存できません。ブラウザーのストレージを確認してください。',
+     'options.renderScale': 'レンダリング解像度',
+     'options.upscale': 'アップスケール',
+diff --git a/src/i18n/korean.ts b/src/i18n/korean.ts
+index 49e96eb3..900bcb97 100644
+--- a/src/i18n/korean.ts
++++ b/src/i18n/korean.ts
+@@ -193,4 +193,14 @@ export const koreanLayer: LanguageLayer = {
+     'options.lightingQuality': '조명',
+     'options.materialQuality': '재질',
++    'renderer.testing': '그래픽 성능 측정 중…',
++    'options.renderer': '다음 실행 시 렌더러',
++    'options.rendererActive': '사용 중 · {renderer}',
++    'options.rendererAuto': '자동',
++    'options.rendererRetest': '다시 측정',
++    'options.rendererReload': '재시작',
++    'options.help.renderer': '자동 모드에서는 WebGL과 WebGPU를 모두 지원할 경우 성능을 비교하여 결과를 저장합니다. 직접 선택할 수도 있습니다.',
++    'options.confirmReload': '지금 게임을 다시 시작할까요? 현재 세션이 종료됩니다.',
++    'options.confirmRetest': '자동 모드로 전환하고 다시 시작하여 성능을 측정할까요? 현재 세션이 종료됩니다.',
++    'options.rendererSaveError': '렌더러 설정을 저장할 수 없습니다. 브라우저 저장소를 확인하세요.',
+     'options.renderScale': '렌더링 배율',
+     'options.upscale': '업스케일링',
+diff --git a/src/i18n/layers.ts b/src/i18n/layers.ts
+index 848c49d4..a55aac4d 100644
+--- a/src/i18n/layers.ts
++++ b/src/i18n/layers.ts
+@@ -1,43 +1,61 @@
+-/**
+- * THE LIST - every language the client ships, in the order the selector shows
+- * them. English first (it is the fallback), then the rest alphabetically by
+- * their English name.
+- *
+- * The only place languages are enumerated.
+- */
++import type { FlagRegion, LanguageLayer } from './layer';
++import { englishLayer } from './english';
+
+-import type { LanguageLayer } from './layer';
++// Production chunks share English keys, with explicit indices for order
++// changes and missing lines. Decode each imported catalogue only once.
++function unpack(layer: LanguageLayer): LanguageLayer {
++  if (Array.isArray(layer.strings)) {
++    const keys = Object.keys(englishLayer.strings);
++    const strings: Record<string, string> = {};
++    let index = 0;
++    for (const part of layer.strings) {
++      if (typeof part === 'number') index = part;
++      else strings[keys[index++]] = part;
++    }
++    Object.assign(layer, { strings });
++  }
++  return layer;
++}
+
+-import { englishLayer } from './english';
+-import { bulgarianLayer } from './bulgarian';
+-import { chineseLayer } from './chinese';
+-import { frenchLayer } from './french';
+-import { germanLayer } from './german';
+-import { italianLayer } from './italian';
+-import { japaneseLayer } from './japanese';
+-import { koreanLayer } from './korean';
+-import { polishLayer } from './polish';
+-import { portugueseLayer } from './portuguese';
+-import { romanianLayer } from './romanian';
+-import { russianLayer } from './russian';
+-import { spanishLayer } from './spanish';
+-import { thaiLayer } from './thai';
+-import { vietnameseLayer } from './vietnamese';
++// The selector needs flags, names and pack availability before a translation
++// is fetched. Coverage tests check these hints against every real layer.
++function lazy(
++  code: string, label: string, region: FlagRegion, aliases: readonly string[],
++  load: () => Promise<LanguageLayer>
++) {
++  return { code, label, region, aliases, dataPack: true, load: () => load().then(unpack) };
++}
++
++export type LanguageChoice = LanguageLayer | ReturnType<typeof lazy>;
+
+-export const LANGUAGE_LAYERS: readonly LanguageLayer[] = [
++export const LANGUAGE_LAYERS: readonly LanguageChoice[] = [
+   englishLayer,
+-  bulgarianLayer,
+-  chineseLayer,
+-  frenchLayer,
+-  germanLayer,
+-  italianLayer,
+-  japaneseLayer,
+-  koreanLayer,
+-  polishLayer,
+-  portugueseLayer,
+-  romanianLayer,
+-  russianLayer,
+-  spanishLayer,
+-  thaiLayer,
+-  vietnameseLayer,
++  lazy('bg', 'Български', 'BG', ['bg-BG'],
++    () => import('./bulgarian').then(m => m.bulgarianLayer)),
++  lazy('zh', '中文', 'CN', ['zh-CN', 'zh-Hans', 'zh-SG', 'zh-TW', 'zh-HK'],
++    () => import('./chinese').then(m => m.chineseLayer)),
++  lazy('fr', 'Français', 'FR', ['fr-FR', 'fr-CA', 'fr-BE', 'fr-CH'],
++    () => import('./french').then(m => m.frenchLayer)),
++  lazy('de', 'Deutsch', 'DE', ['de-DE', 'de-AT', 'de-CH'],
++    () => import('./german').then(m => m.germanLayer)),
++  lazy('it', 'Italiano', 'IT', ['it-IT', 'it-CH'],
++    () => import('./italian').then(m => m.italianLayer)),
++  lazy('ja', '日本語', 'JP', ['ja-JP'],
++    () => import('./japanese').then(m => m.japaneseLayer)),
++  lazy('ko', '한국어', 'KR', ['ko-KR'],
++    () => import('./korean').then(m => m.koreanLayer)),
++  lazy('pl', 'Polski', 'PL', ['pl-PL'],
++    () => import('./polish').then(m => m.polishLayer)),
++  lazy('pt', 'Português', 'PT', ['pt-BR', 'pt-PT'],
++    () => import('./portuguese').then(m => m.portugueseLayer)),
++  lazy('ro', 'Română', 'RO', ['ro-RO', 'ro-MD'],
++    () => import('./romanian').then(m => m.romanianLayer)),
++  lazy('ru', 'Русский', 'RU', ['ru-RU', 'ru-UA', 'ru-BY', 'ru-KZ'],
++    () => import('./russian').then(m => m.russianLayer)),
++  lazy('es', 'Español', 'ES', ['es-ES', 'es-MX', 'es-AR', 'es-CL', 'es-CO', 'es-419'],
++    () => import('./spanish').then(m => m.spanishLayer)),
++  lazy('th', 'ไทย', 'TH', ['th-TH'],
++    () => import('./thai').then(m => m.thaiLayer)),
++  lazy('vi', 'Tiếng Việt', 'VN', ['vi-VN'],
++    () => import('./vietnamese').then(m => m.vietnameseLayer)),
+ ];
+diff --git a/src/i18n/polish.ts b/src/i18n/polish.ts
+index e1d44be9..dc8971c7 100644
+--- a/src/i18n/polish.ts
++++ b/src/i18n/polish.ts
+@@ -304,4 +304,14 @@ export const polishLayer: LanguageLayer = {
+     'options.lightingQuality': 'Oświetlenie',
+     'options.materialQuality': 'Materiały',
++    'renderer.testing': 'Testowanie wydajności grafiki…',
++    'options.renderer': 'Renderer po uruchomieniu',
++    'options.rendererActive': 'Aktywny · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Ponów test',
++    'options.rendererReload': 'Restart',
++    'options.help.renderer': 'Tryb Auto porównuje WebGL i WebGPU, jeśli są dostępne, i zapamiętuje wynik. Możesz też wybrać ręcznie.',
++    'options.confirmReload': 'Uruchomić grę ponownie? Bieżąca sesja zakończy się.',
++    'options.confirmRetest': 'Włączyć tryb Auto i ponowić test po restarcie? Sesja zakończy się.',
++    'options.rendererSaveError': 'Nie można zapisać ustawienia. Sprawdź pamięć przeglądarki.',
+     'options.renderScale': 'Skala renderowania',
+     'options.upscale': 'Skalowanie',
+diff --git a/src/i18n/portuguese.ts b/src/i18n/portuguese.ts
+index 9a6d85a8..87219537 100644
+--- a/src/i18n/portuguese.ts
++++ b/src/i18n/portuguese.ts
+@@ -201,4 +201,14 @@ export const portugueseLayer: LanguageLayer = {
+     'options.lightingQuality': 'Iluminação',
+     'options.materialQuality': 'Materiais',
++    'renderer.testing': 'Testando o desempenho gráfico…',
++    'options.renderer': 'Renderizador na próxima abertura',
++    'options.rendererActive': 'Em uso · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Testar de novo',
++    'options.rendererReload': 'Reiniciar',
++    'options.help.renderer': 'O modo Auto compara WebGL e WebGPU quando disponíveis e salva o resultado. Você também pode escolher manualmente.',
++    'options.confirmReload': 'Reiniciar o jogo agora? A sessão atual será encerrada.',
++    'options.confirmRetest': 'Ativar o modo Auto e reiniciar para testar de novo? A sessão será encerrada.',
++    'options.rendererSaveError': 'Não foi possível salvar a escolha. Verifique o armazenamento do navegador.',
+     'options.renderScale': 'Escala de renderização',
+     'options.upscale': 'Escalonamento',
+diff --git a/src/i18n/recipes.ts b/src/i18n/recipes.ts
+index e9c161f2..90a4f53d 100644
+--- a/src/i18n/recipes.ts
++++ b/src/i18n/recipes.ts
+@@ -340,4 +340,14 @@ export const EN_TEXT = {
+   'options.lightingQuality': 'Lighting',
+   'options.materialQuality': 'Materials',
++  'renderer.testing': 'Testing graphics performance…',
++  'options.renderer': 'Renderer on next launch',
++  'options.rendererActive': 'Active · {renderer}',
++  'options.rendererAuto': 'Auto',
++  'options.rendererRetest': 'Retest',
++  'options.rendererReload': 'Restart',
++  'options.help.renderer': 'Auto compares WebGL and WebGPU when available and remembers the result. You can also choose a renderer yourself.',
++  'options.confirmReload': 'Restart the game now? This ends your current session.',
++  'options.confirmRetest': 'Switch to Auto and retest on restart? Your session will end.',
++  'options.rendererSaveError': 'Could not save the renderer setting. Check browser storage.',
+   'options.renderScale': 'Render scale',
+   'options.upscale': 'Upscaling',
+diff --git a/src/i18n/romanian.ts b/src/i18n/romanian.ts
+index 0bf10f3e..f91558ad 100644
+--- a/src/i18n/romanian.ts
++++ b/src/i18n/romanian.ts
+@@ -191,4 +191,14 @@ export const romanianLayer: LanguageLayer = {
+     'options.lightingQuality': 'Iluminare',
+     'options.materialQuality': 'Materiale',
++    'renderer.testing': 'Se testează performanța grafică…',
++    'options.renderer': 'Motor grafic la următoarea pornire',
++    'options.rendererActive': 'Activ · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Retestează',
++    'options.rendererReload': 'Repornește',
++    'options.help.renderer': 'Modul Auto compară WebGL și WebGPU când sunt disponibile și reține rezultatul. Poți alege și manual.',
++    'options.confirmReload': 'Repornești jocul acum? Sesiunea se va încheia.',
++    'options.confirmRetest': 'Treci la Auto și repeți testul la repornire? Sesiunea se va încheia.',
++    'options.rendererSaveError': 'Nu s-a putut salva alegerea. Verifică spațiul de stocare al browserului.',
+     'options.renderScale': 'Scalare randare',
+     'options.upscale': 'Scalare imagine',
+diff --git a/src/i18n/russian.ts b/src/i18n/russian.ts
+index 2ffc17b2..2605fbd0 100644
+--- a/src/i18n/russian.ts
++++ b/src/i18n/russian.ts
+@@ -191,4 +191,14 @@ export const russianLayer: LanguageLayer = {
+     'options.lightingQuality': 'Освещение',
+     'options.materialQuality': 'Материалы',
++    'renderer.testing': 'Проверка производительности графики…',
++    'options.renderer': 'Рендерер при следующем запуске',
++    'options.rendererActive': 'Сейчас · {renderer}',
++    'options.rendererAuto': 'Авто',
++    'options.rendererRetest': 'Новый тест',
++    'options.rendererReload': 'Перезапуск',
++    'options.help.renderer': 'Авторежим сравнивает WebGL и WebGPU, если оба доступны, и запоминает результат. Можно выбрать вручную.',
++    'options.confirmReload': 'Перезапустить игру сейчас? Текущий сеанс завершится.',
++    'options.confirmRetest': 'Включить авторежим и повторить тест при перезапуске? Сеанс завершится.',
++    'options.rendererSaveError': 'Выбор не сохранён. Проверьте хранилище браузера.',
+     'options.renderScale': 'Масштаб рендеринга',
+     'options.upscale': 'Масштабирование',
+diff --git a/src/i18n/serverText.test.ts b/src/i18n/serverText.test.ts
+index 4bc56e7c..7f2a90cc 100644
+--- a/src/i18n/serverText.test.ts
++++ b/src/i18n/serverText.test.ts
+@@ -23,7 +23,5 @@ function asSent(key: TextKey): string {
+
+ describe('server text', () => {
+-  beforeEach(() => {
+-    i18n.setLanguage('en');
+-  });
++  beforeEach(() => i18n.setLanguage('en'));
+
+   it('recognises every catalogued message as itself', () => {
+@@ -49,6 +47,6 @@ describe('server text', () => {
+   });
+
+-  it('shows the line in the chosen language', () => {
+-    i18n.setLanguage('es');
++  it('shows the line in the chosen language', async () => {
++    await i18n.setLanguage('es');
+
+     expect(translateServerText('Inventory is full')).toBe(
+@@ -60,6 +58,6 @@ describe('server text', () => {
+   });
+
+-  it('carries the values into the translation', () => {
+-    i18n.setLanguage('es');
++  it('carries the values into the translation', async () => {
++    await i18n.setLanguage('es');
+
+     expect(translateServerText('You got killed by Ann')).toContain('Ann');
+diff --git a/src/i18n/spanish.ts b/src/i18n/spanish.ts
+index 2eceaa80..ddb612a4 100644
+--- a/src/i18n/spanish.ts
++++ b/src/i18n/spanish.ts
+@@ -203,4 +203,14 @@ export const spanishLayer: LanguageLayer = {
+     'options.lightingQuality': 'Iluminación',
+     'options.materialQuality': 'Materiales',
++    'renderer.testing': 'Midiendo el rendimiento gráfico…',
++    'options.renderer': 'Motor gráfico al volver a iniciar',
++    'options.rendererActive': 'En uso · {renderer}',
++    'options.rendererAuto': 'Auto',
++    'options.rendererRetest': 'Repetir prueba',
++    'options.rendererReload': 'Reiniciar',
++    'options.help.renderer': 'El modo Auto compara WebGL y WebGPU cuando están disponibles y guarda el resultado. También puedes elegir manualmente.',
++    'options.confirmReload': '¿Reiniciar el juego ahora? Se cerrará la sesión actual.',
++    'options.confirmRetest': '¿Activar Auto y reiniciar para repetir la prueba? Se cerrará la sesión.',
++    'options.rendererSaveError': 'No se pudo guardar la selección. Comprueba el almacenamiento del navegador.',
+     'options.renderScale': 'Escala de renderizado',
+     'options.upscale': 'Escalado',
+diff --git a/src/i18n/thai.ts b/src/i18n/thai.ts
+index 8afb1bd9..8de5d532 100644
+--- a/src/i18n/thai.ts
++++ b/src/i18n/thai.ts
+@@ -193,4 +193,14 @@ export const thaiLayer: LanguageLayer = {
+     'options.lightingQuality': 'แสง',
+     'options.materialQuality': 'วัสดุ',
++    'renderer.testing': 'กำลังทดสอบประสิทธิภาพกราฟิก…',
++    'options.renderer': 'ระบบแสดงผลเมื่อเปิดเกมครั้งถัดไป',
++    'options.rendererActive': 'ใช้อยู่ · {renderer}',
++    'options.rendererAuto': 'อัตโนมัติ',
++    'options.rendererRetest': 'ทดสอบใหม่',
++    'options.rendererReload': 'เริ่มเกมใหม่',
++    'options.help.renderer': 'โหมดอัตโนมัติจะเปรียบเทียบ WebGL และ WebGPU เมื่อใช้ได้ทั้งคู่และบันทึกผลไว้ คุณเลือกเองได้เช่นกัน',
++    'options.confirmReload': 'เริ่มเกมใหม่ตอนนี้หรือไม่ เซสชันปัจจุบันจะสิ้นสุดลง',
++    'options.confirmRetest': 'เปลี่ยนเป็นโหมดอัตโนมัติแล้วเริ่มเกมใหม่เพื่อทดสอบอีกครั้งหรือไม่ เซสชันนี้จะสิ้นสุดลง',
++    'options.rendererSaveError': 'บันทึกการตั้งค่ากราฟิกไม่ได้ โปรดตรวจสอบพื้นที่เก็บข้อมูลของเบราว์เซอร์',
+     'options.renderScale': 'สเกลการเรนเดอร์',
+     'options.upscale': 'การขยายภาพ',
+diff --git a/src/i18n/vietnamese.ts b/src/i18n/vietnamese.ts
+index 99fab329..ce7a90b2 100644
+--- a/src/i18n/vietnamese.ts
++++ b/src/i18n/vietnamese.ts
+@@ -304,4 +304,14 @@ export const vietnameseLayer: LanguageLayer = {
+     'options.lightingQuality': 'Ánh sáng',
+     'options.materialQuality': 'Chất liệu',
++    'renderer.testing': 'Đang kiểm tra hiệu năng đồ họa…',
++    'options.renderer': 'Bộ kết xuất khi mở lại trò chơi',
++    'options.rendererActive': 'Đang dùng · {renderer}',
++    'options.rendererAuto': 'Tự động',
++    'options.rendererRetest': 'Đo lại',
++    'options.rendererReload': 'Khởi động lại',
++    'options.help.renderer': 'Chế độ tự động so sánh WebGL và WebGPU nếu cả hai khả dụng rồi lưu kết quả. Bạn cũng có thể tự chọn.',
++    'options.confirmReload': 'Khởi động lại trò chơi ngay? Phiên hiện tại sẽ kết thúc.',
++    'options.confirmRetest': 'Chuyển sang tự động và khởi động lại để đo lại? Phiên hiện tại sẽ kết thúc.',
++    'options.rendererSaveError': 'Không thể lưu lựa chọn. Hãy kiểm tra bộ nhớ trình duyệt.',
+     'options.renderScale': 'Tỉ lệ kết xuất',
+     'options.upscale': 'Nâng độ phân giải',
+diff --git a/src/ui/components/optionsWindow/catalogue.ts b/src/ui/components/optionsWindow/catalogue.ts
+index cecd2651..171dd214 100644
+--- a/src/ui/components/optionsWindow/catalogue.ts
++++ b/src/ui/components/optionsWindow/catalogue.ts
+@@ -121,5 +121,5 @@ export type ButtonRow = RowBase & {
+
+ export type WidgetRow = RowBase & {
+-  kind: 'presets' | 'language' | 'texturePack' | 'fullscreen';
++  kind: 'presets' | 'language' | 'texturePack' | 'fullscreen' | 'renderer';
+ };
+
+@@ -436,4 +436,9 @@ export const CATEGORIES: Category[] = [
+           {
+             rows: [
++              {
++                kind: 'renderer',
++                labelKey: 'options.renderer',
++                helpKey: 'options.help.renderer',
++              },
+               {
+                 kind: 'presets',
+diff --git a/src/ui/components/optionsWindow/dialogs.tsx b/src/ui/components/optionsWindow/dialogs.tsx
+index bc379aff..30f7ae89 100644
+--- a/src/ui/components/optionsWindow/dialogs.tsx
++++ b/src/ui/components/optionsWindow/dialogs.tsx
+@@ -28,5 +28,6 @@ function useAnswerKeys(answer: (yes: boolean) => void): void {
+       e.preventDefault();
+       e.stopImmediatePropagation();
+-      answer(e.key === 'Enter');
++      // Holding Enter on the Restart button must not confirm the new dialog.
++      if (!e.repeat) answer(e.key === 'Enter');
+     };
+     document.addEventListener('keydown', onKeyDown, true);
+diff --git a/src/ui/components/optionsWindow/index.tsx b/src/ui/components/optionsWindow/index.tsx
+index 9d50a49c..a16162ad 100644
+--- a/src/ui/components/optionsWindow/index.tsx
++++ b/src/ui/components/optionsWindow/index.tsx
+@@ -27,4 +27,6 @@ import {
+ } from '../../../common/keyBindings';
+ import { SessionExit, type ExitKind } from '../../../common/sessionExit';
++import { allowUnload } from '../../../common/browserHotkeys';
++import { rendererMode, setRendererMode, type Renderer } from '../../../libs/babylon/renderer';
+ import { t, type TextKey } from '../../../i18n';
+ import { EN_TEXT } from '../../../i18n/recipes';
+@@ -206,4 +208,6 @@ export const OptionsWindow = observer(() => {
+   const [confirming, setConfirming] = useState<ExitKind | null>(null);
+   const [confirmingDefaults, setConfirmingDefaults] = useState(false);
++  const [renderer, setRenderer] = useState(() => rendererMode(location.search));
++  const [restart, setRestart] = useState<'retest' | 'reload' | null>(null);
+   const [notice, setNotice] = useState<TextKey | null>(null);
+
+@@ -247,7 +251,11 @@ export const OptionsWindow = observer(() => {
+
+   useEffect(() => {
+-    if (Store.optionsEnabled) return;
++    if (Store.optionsEnabled) {
++      setRenderer(rendererMode(location.search));
++      return;
++    }
+     setCapturing(null);
+     setConfirming(null);
++    setRestart(null);
+     setConfirmingDefaults(false);
+     setNotice(null);
+@@ -335,6 +343,21 @@ export const OptionsWindow = observer(() => {
+   };
+
++  const saveRenderer = (mode: Renderer, retest = false) => {
++    if (!setRendererMode(mode, retest)) {
++      setNotice('options.rendererSaveError');
++      return false;
++    }
++    setRenderer(mode);
++    return true;
++  };
++
+   const actions: RowActions = {
+     set,
++    renderer,
++    saveRenderer,
++    restart: action => {
++      setCapturing(null);
++      setRestart(action);
++    },
+     applyPreset,
+     capturing,
+@@ -357,4 +380,5 @@ export const OptionsWindow = observer(() => {
+   const restoreDefaults = () => {
+     if (isKeysPage) resetKeyBindings();
++    if (page.id === 'quality') saveRenderer('auto');
+     for (const key of optionKeys) set(key, defaultGameOption(key));
+   };
+@@ -566,4 +590,16 @@ export const OptionsWindow = observer(() => {
+       )}
+
++      {restart && (
++        <ConfirmBox
++          text={t(restart === 'retest' ? 'options.confirmRetest' : 'options.confirmReload')}
++          onAnswer={yes => {
++            setRestart(null);
++            if (!yes || (restart === 'retest' && !saveRenderer('auto', true))) return;
++            allowUnload();
++            location.reload();
++          }}
++        />
++      )}
++
+       {confirmingDefaults && (
+         <ConfirmBox
+diff --git a/src/ui/components/optionsWindow/rows.tsx b/src/ui/components/optionsWindow/rows.tsx
+index e24a155b..f5b53056 100644
+--- a/src/ui/components/optionsWindow/rows.tsx
++++ b/src/ui/components/optionsWindow/rows.tsx
+@@ -3,4 +3,5 @@ import { observer } from 'mobx-react-lite';
+ import { MuSpriteFrame } from '../muSprite';
+ import { uiClick } from '../../../libs/sfx';
++import type { Renderer } from '../../../libs/babylon/renderer';
+ import { t } from '../../../i18n';
+ import {
+@@ -34,4 +35,7 @@ const SELECT_ROWS = 7;
+
+ export type RowActions = {
++  renderer: Renderer;
++  saveRenderer: (mode: Renderer) => void;
++  restart: (action: 'retest' | 'reload') => void;
+   set: <K extends keyof GameOptionsType>(key: K, value: GameOptionsType[K]) => void;
+   applyPreset: (preset: TierPreset) => void;
+@@ -84,4 +88,37 @@ const Presets = observer(({ actions }: { actions: RowActions }) => {
+ });
+
++const backendName = (mode: string | undefined) =>
++  mode === 'webgpu' ? 'WebGPU' : mode === 'webgl' ? 'WebGL' : t('options.rendererAuto');
++
++const RendererControl = observer(({ actions }: { actions: RowActions }) => (
++  <div className="options-renderer" role="group" aria-label={t('options.renderer')}>
++    {(['auto', 'webgl', 'webgpu'] as const).map(mode => (
++      <button
++        type="button"
++        key={mode}
++        data-renderer-mode={mode}
++        aria-pressed={actions.renderer === mode}
++        className={`options-plate options-preset${actions.renderer === mode ? ' is-active' : ''}`}
++        onClick={uiClick(() => actions.saveRenderer(mode))}
++      >
++        <FitText style={{ width: '100%' }}>{backendName(mode)}</FitText>
++      </button>
++    ))}
++    {(['retest', 'reload'] as const).map(action => (
++      <button
++        type="button"
++        key={action}
++        data-renderer-action={action}
++        className="options-plate"
++        onClick={uiClick(() => actions.restart(action))}
++      >
++        <FitText style={{ width: '100%' }}>
++          {t(action === 'retest' ? 'options.rendererRetest' : 'options.rendererReload')}
++        </FitText>
++      </button>
++    ))}
++  </div>
++));
++
+ const Control = observer(
+   ({ row, inert, actions }: { row: Row; inert: boolean; actions: RowActions }) => {
+@@ -172,4 +209,7 @@ const Control = observer(
+         return <Presets actions={actions} />;
+
++      case 'renderer':
++        return <RendererControl actions={actions} />;
++
+       case 'language':
+         return (
+@@ -251,5 +291,14 @@ export const OptionRow = observer(
+           className="options-row-bullet"
+         />
+-        <span className="options-row-label">{t(row.labelKey)}</span>
++        <span className="options-row-label">
++          {t(row.labelKey)}
++          {row.kind === 'renderer' && (
++            <span className="options-value options-renderer-active">
++              {t('options.rendererActive', {
++                renderer: backendName(document.querySelector<HTMLCanvasElement>('canvas.game-canvas')?.dataset.renderer),
++              })}
++            </span>
++          )}
++        </span>
+         <div className="options-row-control" style={{ width: CONTROL_WIDTH }}>
+           <Control row={row} inert={inert} actions={actions} />
+diff --git a/src/ui/components/optionsWindow/style.less b/src/ui/components/optionsWindow/style.less
+index 96599589..7b4b1807 100644
+--- a/src/ui/components/optionsWindow/style.less
++++ b/src/ui/components/optionsWindow/style.less
+@@ -374,4 +374,31 @@
+   }
+
++  [data-row-id='renderer'] .options-row-control {
++    height: auto;
++  }
++
++  .options-renderer-active {
++    display: block;
++    margin-top: 5px;
++  }
++
++  .options-renderer {
++    display: grid;
++    grid-template-columns: repeat(6, minmax(0, 1fr));
++    gap: 4px;
++    width: 100%;
++
++    button {
++      grid-column: span 2;
++      height: 24px;
++      font-family: inherit;
++      padding: 0 2px;
++
++      &[data-renderer-action] {
++        grid-column: span 3;
++      }
++    }
++  }
++
+   // The preset every stored value matches is lit.
+   .options-preset.is-active {
+@@ -562,4 +589,5 @@
+   position: absolute;
+   inset: 0;
++  pointer-events: auto;
+   display: grid;
+   place-content: center;
+diff --git a/src/ui/pages/preloaderPage/downloadView.tsx b/src/ui/pages/preloaderPage/downloadView.tsx
+index 8081b38f..43086250 100644
+--- a/src/ui/pages/preloaderPage/downloadView.tsx
++++ b/src/ui/pages/preloaderPage/downloadView.tsx
+@@ -2,5 +2,7 @@ import { useEffect, useState } from 'react';
+ import { observer } from 'mobx-react-lite';
+ import { uiClick } from '../../../libs/sfx';
+-import { t, type TextKey } from '../../../i18n';
++import { loadHDUrls } from '../../../common/hdDownloads';
++import { profileLabels } from '../../../common/profileLabels';
++import { i18n, t, type TextKey } from '../../../i18n';
+ import { Store } from '../../../store';
+ import {
+@@ -19,4 +21,5 @@ import {
+   setActivePack,
+   texturePacks,
++  type TexturePackInfo,
+ } from '../../../common/texturePacks';
+ import { Button, Icon, Progress, Select } from './controls';
+@@ -43,16 +46,21 @@ const mb = (bytes: number) =>
+     : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
++function packCost(p: TexturePackInfo | null) {
++  const size = p?.bytes ?? 0;
++  if (p && packsBase() === './packs/' && /^upscaled-(512|1024)$/.test(p.id) &&
++      globalThis.crypto?.subtle && p.muTransfer && Number.isSafeInteger(p.muTransfer) &&
++      p.muTransfer > 0 && p.muTransfer < size) return p.muTransfer;
++  return size;
++}
++
+ /** The pack's own files, which the assets index does not cover. */
+-async function packUrls(): Promise<string[]> {
++async function packUrls(signal: AbortSignal): Promise<string[]> {
+   const id = texturePacks.activeId;
+   if (!id) return [];
+-  try {
+-    const res = await fetch(`${packsBase()}${id}/pack.json`);
+-    if (!res.ok) return [];
+-    const manifest = (await res.json()) as { textures: Record<string, string> };
+-    return Object.values(manifest.textures ?? {}).map(f => `${packsBase()}${id}/${f}`);
+-  } catch {
+-    return [];
+-  }
++  const base = `${packsBase()}${id}/`;
++  const res = await fetch(base + 'pack.json', { signal, cache: 'no-cache' });
++  if (!res.ok) throw new Error(`pack.json · HTTP ${res.status}`);
++  const manifest = (await res.json()) as { textures: Record<string, string> };
++  return loadHDUrls(base, manifest, signal);
+ }
+
+@@ -72,5 +80,6 @@ export const DownloadView = observer(() => {
+
+   const groups = assetDownload.groups;
+-  const packBytes = texturePacks.active?.bytes ?? 0;
++  const labels = profileLabels(i18n.language);
++  const packBytes = packCost(texturePacks.active);
+   const total = assetDownload.selectedTransfer + packBytes;
+
+@@ -80,5 +89,5 @@ export const DownloadView = observer(() => {
+       value: p.id,
+       label: p.name,
+-      hint: p.bytes ? mb(p.bytes) : undefined,
++      hint: p.bytes ? mb(packCost(p)) : undefined,
+     })),
+   ];
+@@ -100,5 +109,5 @@ export const DownloadView = observer(() => {
+             const on = assetDownload.isChosen(group);
+             // The base game is always part of the download.
+-            const fixed = group.kind === 'core';
++            const fixed = assetDownload.required(group);
+             const stored = assetDownload.cached.has(group.id);
+
+@@ -108,10 +117,10 @@ export const DownloadView = observer(() => {
+                 key={group.id}
+                 className={`ws-row ws-check-row${on ? ' is-checked' : ''}`}
+-                disabled={fixed}
++                disabled={fixed || assetDownload.running}
+                 onClick={uiClick(() => assetDownload.toggle(group))}
+               >
+                 <span className="ws-check">{on && <Icon name="check" />}</span>
+                 <span className="ws-row-name">
+-                  {group.kind === 'map' ? group.name : t(GROUP_LABEL[group.kind])}
++                  {group.kind === 'map' || group.kind === 'language' ? group.name : t(GROUP_LABEL[group.kind])}
+                 </span>
+                 <span className={`ws-row-end ws-mono${stored ? ' is-gold' : ''}`}>
+@@ -126,9 +135,17 @@ export const DownloadView = observer(() => {
+       <div className="ws-split-form scrollable">
+         <div className="ws-form">
++          {assetDownload.supportsProfiles && (
++            <>
++              <Select label={labels.title} value={assetDownload.profile} options={labels.options}
++                onChange={id => assetDownload.setProfile(id)} />
++              {(assetDownload.profile === 'quick' || assetDownload.profile === 'standard') &&
++                <p className="ws-note">{labels.hint}</p>}
++            </>
++          )}
+           <Select
+             label={t('options.texturePack')}
+             value={texturePacks.activeId}
+             options={packOptions}
+-            onChange={id => void setActivePack(id)}
++            onChange={id => { if (!assetDownload.running) void setActivePack(id); }}
+           />
+           <p className="ws-note">{t('options.texturePackHint')}</p>
+@@ -143,4 +160,5 @@ export const DownloadView = observer(() => {
+         </div>
+         <Progress progress={assetDownload.progress} />
++        {assetDownload.error && <p className="ws-note is-bad" role="alert">{assetDownload.error}</p>}
+
+         <div className="ws-row-actions">
+@@ -153,5 +171,5 @@ export const DownloadView = observer(() => {
+               icon="download"
+               variant="primary"
+-              onClick={() => void packUrls().then(extra => startDownload(extra))}
++              onClick={() => void startDownload(packUrls, texturePacks.active?.bytes ?? 0)}
+             >
+               {assetDownload.done ? t('download.again') : t('download.start')}
+diff --git a/src/ui/pages/preloaderPage/index.tsx b/src/ui/pages/preloaderPage/index.tsx
+index 3434eb20..9c7f2983 100644
+--- a/src/ui/pages/preloaderPage/index.tsx
++++ b/src/ui/pages/preloaderPage/index.tsx
+@@ -103,12 +103,4 @@ const LanguagePicker = observer(() => (
+ const SHOW_ANYWAY_MS = 20000;
+
+-/** How long the hunter has to run off the full bar before the line draws in. */
+-const READY_DELAY_MS = 700;
+-
+-/**
+- * Loading: the bar runs across the middle. Ready: the load is done, the crack
+- * draws down from the logo and a Start button waits on it. Open: the worlds
+- * card, opened out of a line spread from where the button was.
+- */
+ type Phase = 'loading' | 'ready' | 'open';
+
+@@ -188,22 +180,14 @@ export const PreloaderPage = observer(() => {
+   const load = backgroundLoad(backdrop);
+
+-  // The worlds wait for the scenes behind them, so the page opens as a loading
+-  // screen, and the card arrives with everything it leads to already loaded.
+-  const [phase, setPhase] = useState<Phase>('loading');
+-  const loaded = phase !== 'loading';
+-  const open = phase === 'open';
+-  const ready = () => setPhase(p => (p === 'loading' ? 'ready' : p));
++  // The picker only needs its UI. Entering a scene still waits for the
++  // backdrop and the original safety timeout still handles a failed warmup.
++  const [open, setOpen] = useState(false);
++  const [timeout, setTimeoutReached] = useState(false);
++  const loaded = !!backdrop || timeout;
++  const phase: Phase = open ? 'open' : loaded ? 'ready' : 'loading';
++  const canLeave = !leaving && (timeout || (load.done && !Store.spritesLoading));
+
+   useEffect(() => {
+-    if (!load.done) return;
+-
+-    const timer = window.setTimeout(ready, READY_DELAY_MS);
+-
+-    return () => window.clearTimeout(timer);
+-  }, [load.done]);
+-
+-  useEffect(() => {
+-    const timer = window.setTimeout(ready, SHOW_ANYWAY_MS);
+-
++    const timer = window.setTimeout(() => setTimeoutReached(true), SHOW_ANYWAY_MS);
+     return () => window.clearTimeout(timer);
+   }, []);
+@@ -261,5 +245,5 @@ export const PreloaderPage = observer(() => {
+   const reach = ServerProbe.of(selected.id);
+   const current = SECTIONS.find(entry => entry.key === section) ?? SECTIONS[0];
+-  const canEnter = playable && !ServerConfig.isEmpty && !leaving;
++  const canEnter = playable && !ServerConfig.isEmpty && canLeave;
+
+   const leave = (then: () => void) => {
+@@ -275,5 +259,5 @@ export const PreloaderPage = observer(() => {
+    */
+   const enter = (id = selected.id) => {
+-    if (!open || ServerConfig.isEmpty || leaving) return;
++    if (!open || ServerConfig.isEmpty || !canLeave) return;
+
+     const world = ServerConfig.all.find(w => w.id === id);
+@@ -286,5 +270,5 @@ export const PreloaderPage = observer(() => {
+
+   const offline = () => {
+-    if (!leaving) leave(() => Store.playOffline());
++    if (canLeave) leave(() => Store.playOffline());
+   };
+
+@@ -305,5 +289,5 @@ export const PreloaderPage = observer(() => {
+       if (phase === 'ready' && (e.key === 'Enter' || e.key === ' ')) {
+         // Any Enter is Start while Start is all there is.
+-        setPhase('open');
++        setOpen(true);
+       } else if (e.key === 'Escape' && typing) {
+         target?.blur();
+@@ -333,5 +317,5 @@ export const PreloaderPage = observer(() => {
+   const status = [
+     versionTags().join(', '),
+-    t('worlds.sceneReady'),
++    loadText,
+     ServerList.state === 'loading'
+       ? t('servers.loading')
+@@ -389,5 +373,5 @@ export const PreloaderPage = observer(() => {
+               className="ws-start anim-host"
+               autoFocus
+-              onClick={uiClick(() => setPhase('open'))}
++              onClick={uiClick(() => setOpen(true))}
+             >
+               <Icon name="play" />
+@@ -450,5 +434,5 @@ export const PreloaderPage = observer(() => {
+                       {t('worlds.enter')}
+                     </Button>
+-                    <Button disabled={leaving} onClick={offline}>
++                    <Button disabled={!canLeave} onClick={offline}>
+                       {t('preloader.playOffline')}
+                     </Button>
+diff --git a/src/ui/pages/preloaderPage/style.less b/src/ui/pages/preloaderPage/style.less
+index ba8bbb83..3e210e3e 100644
+--- a/src/ui/pages/preloaderPage/style.less
++++ b/src/ui/pages/preloaderPage/style.less
+@@ -470,6 +470,6 @@
+   // In once the crack has reached it, then breathing with the logo.
+   animation:
+-    ws-start-in 700ms var(--ease) 1.7s forwards,
+-    ws-start-glow 3.4s ease-in-out 2.4s infinite;
++    ws-start-in 260ms var(--ease) forwards,
++    ws-start-glow 3.4s ease-in-out 260ms infinite;
+   box-shadow:
+     inset 0 0 0 1px rgba(226, 86, 74, 0.6),
+diff --git a/src/ui/pages/worldPage/components/masterSkills/index.tsx b/src/ui/pages/worldPage/components/masterSkills/index.tsx
+index a9cd5151..e9561351 100644
+--- a/src/ui/pages/worldPage/components/masterSkills/index.tsx
++++ b/src/ui/pages/worldPage/components/masterSkills/index.tsx
+@@ -8,5 +8,5 @@ import { useWindowStackEntry } from '../../../../components/muWindow/useWindowCh
+ import { playUiSound } from '../../../../../libs/sfx';
+ import { skillDefinition } from '../../../../../common/skillsDatabase';
+-import { t } from '../../../../../i18n';
++import { i18n, t } from '../../../../../i18n';
+ import { skills, type MasterTreeEntry } from '../../../../../skills';
+ import {
+@@ -318,4 +318,5 @@ const MASTER_SKILLS_ID = 'master-skills';
+ export const MasterSkillsWindow = observer(() => {
+   const open = MasterSkillsWindowState.open;
++  const language = i18n.language;
+   const scale = useUiStageScale();
+   const [hovered, setHovered] = useState<MasterTreeEntry | null>(null);
+@@ -344,5 +345,5 @@ export const MasterSkillsWindow = observer(() => {
+     }
+     skills.loadMasterTree().catch(err => console.warn('master tree data', err));
+-  }, [open]);
++  }, [open, language]);
+
+   if (!open) return null;
+diff --git a/src/ui/pages/worldPage/components/minimap/shared.tsx b/src/ui/pages/worldPage/components/minimap/shared.tsx
+index ac8e4a03..a7f051d8 100644
+--- a/src/ui/pages/worldPage/components/minimap/shared.tsx
++++ b/src/ui/pages/worldPage/components/minimap/shared.tsx
+@@ -1,4 +1,4 @@
+ import { useEffect, useRef, useState, type CSSProperties } from 'react';
+-import { t } from '../../../../../i18n';
++import { i18n, t } from '../../../../../i18n';
+ import { Store } from '../../../../../store';
+ import { Social } from '../../../../../social';
+@@ -55,4 +55,5 @@ export const MARKER_SPRITE: Record<number, string> = {
+  */
+ export function useWorldMinimap(map: number | undefined): WorldMinimap | null | undefined {
++  const language = i18n.language;
+   // Keyed by map, so a warp reads as "loading" until its own map arrives.
+   const [loaded, setLoaded] = useState<{
+@@ -79,5 +80,5 @@ export function useWorldMinimap(map: number | undefined): WorldMinimap | null |
+       cancelled = true;
+     };
+-  }, [map]);
++  }, [map, language]);
+
+   return loaded && loaded.map === map ? loaded.minimap : undefined;
+diff --git a/src/ui/pages/worldPage/components/mobileControls/index.tsx b/src/ui/pages/worldPage/components/mobileControls/index.tsx
+index 8a203cf9..995cba4a 100644
+--- a/src/ui/pages/worldPage/components/mobileControls/index.tsx
++++ b/src/ui/pages/worldPage/components/mobileControls/index.tsx
+@@ -20,5 +20,6 @@ export const MobileControls = observer(() => {
+   // would not re-render this when it arrives, so the observable state is what
+   // gates the pad.
+-  if (Store.uiState !== UIState.World) return null;
++  // The fixed touch layer would cover the quality controls on short screens.
++  if (Store.uiState !== UIState.World || Store.optionsEnabled) return null;
+
+   return (

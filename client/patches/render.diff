@@ -1,0 +1,2372 @@
+diff --git a/src/effects/cards.ts b/src/effects/cards.ts
+index 312835d3..19ca81f7 100644
+--- a/src/effects/cards.ts
++++ b/src/effects/cards.ts
+@@ -85,6 +85,6 @@ export interface CardOptions {
+
+ interface Live {
+-  card: Card;
+-  mats: StandardMaterial[];
++  card: Card | null;
++  mats: StandardMaterial[] | null;
+   matIndex: number;
+   colourTicks: number;
+@@ -121,5 +121,4 @@ interface Live {
+ const live: Live[] = [];
+ const free: Live[] = [];
+-let liveScene: Scene | null = null;
+
+ /** How many cards are up (debug). */
+@@ -128,11 +127,12 @@ export function cardCount(): number {
+ }
+
+-const ramps = new Map<string, StandardMaterial[]>();
++const ramps = new Map<Scene, Map<string, StandardMaterial[]>>();
+ const tmp = new Vector3();
+
+-function materialsFor(scene: Scene, texture: string, from: RGB, to: RGB | undefined): StandardMaterial[] {
+-  if (!to) return [additiveMaterial(scene, texture, from)];
++function materialsFor(scene: Scene, texture: string, from: RGB, to: RGB): StandardMaterial[] {
++  let cache = ramps.get(scene);
++  if (!cache) ramps.set(scene, cache = new Map());
+   const key = `${texture}|${from.join(',')}|${to.join(',')}|${lightCardGain(scene)}`;
+-  let mats = ramps.get(key);
++  let mats = cache.get(key);
+   if (!mats) {
+     mats = [];
+@@ -141,5 +141,5 @@ function materialsFor(scene: Scene, texture: string, from: RGB, to: RGB | undefi
+       mats.push(additiveMaterial(scene, texture, [lerp(from[0], to[0], k), lerp(from[1], to[1], k), lerp(from[2], to[2], k)]));
+     }
+-    ramps.set(key, mats);
++    cache.set(key, mats);
+   }
+   return mats;
+@@ -148,7 +148,6 @@ function materialsFor(scene: Scene, texture: string, from: RGB, to: RGB | undefi
+ function spawn(scene: Scene, at: Vector3, o: CardOptions): EffectHandle {
+   if (live.length >= MAX_CARDS) return DEAD_HANDLE;
+-  liveScene = scene;
+-  const mats = materialsFor(scene, o.texture, o.colour, o.colourEnd);
+-  const card = acquireCard(scene, mats[0], !o.flat);
++  const mats = o.colourEnd ? materialsFor(scene, o.texture, o.colour, o.colourEnd) : null;
++  const card = acquireCard(scene, mats ? mats[0] : additiveMaterial(scene, o.texture, o.colour), !o.flat);
+   if (o.flat) card.rotation.x = Math.PI / 2;
+   const off = o.offset;
+@@ -193,18 +192,18 @@ function spawn(scene: Scene, at: Vector3, o: CardOptions): EffectHandle {
+     s.z -= at.z;
+   }
+-  place(s, 0);
++  place(s, 0, true);
+   live.push(s);
+   return DEAD_HANDLE;
+ }
+
+-function place(s: Live, vis: number): void {
+-  const c = s.card;
++function place(s: Live, vis: number, initial = false): void {
++  const c = s.card!;
+   if (s.follow) {
+     s.follow(tmp);
+     c.position.set(tmp.x + s.x, tmp.y + s.y, tmp.z + s.z);
+-  } else {
++  } else if (initial || !c.position.equalsToFloats(s.x, s.y, s.z)) {
+     c.position.set(s.x, s.y, s.z);
+   }
+-  c.scaling.set(s.size, s.size * s.aspect, s.size);
++  if (initial || s.grow !== 0 || s.growMul !== 1) c.scaling.set(s.size, s.size * s.aspect, s.size);
+   if (s.flat) c.rotation.y = s.roll;
+   else c.rotation.z = s.roll;
+@@ -216,5 +215,9 @@ function kill(i: number): void {
+   live[i] = live[live.length - 1];
+   live.pop();
+-  if (liveScene) releaseCard(liveScene, s.card);
++  const card = s.card!;
++  releaseCard(card.getScene(), card);
++  // A free record can outlive a trimmed mesh or the whole map.
++  s.card = s.mats = null;
++  s.bounce = undefined;
+   s.follow = undefined;
+   s.until = undefined;
+@@ -235,10 +238,10 @@ function update(_map: number, dt: number): void {
+     s.y += s.vy * k;
+     s.z += s.vz * k;
+-    if (s.drag !== 1) {
+-      const d = s.drag ** k;
++    const d = s.drag !== 1 ? s.drag ** k : 1;
++    if (d !== 1) {
+       s.vx *= d;
+       s.vz *= d;
+     }
+-    if (s.dragY !== 1) s.vy *= s.dragY ** k;
++    if (s.dragY !== 1) s.vy *= s.dragY === s.drag ? d : s.dragY ** k;
+     s.vy -= s.gravity * k;
+     if (s.bounce && !s.follow) {
+@@ -256,8 +259,8 @@ function update(_map: number, dt: number): void {
+       continue;
+     }
+-    const tick = Math.floor(s.age);
+-    if (s.reroll && tick !== s.lastTick) s.roll = Math.random() * Math.PI * 2;
+-    else s.roll += s.spin * k;
+-    s.lastTick = tick;
++    if (s.reroll && Math.floor(s.age) !== s.lastTick) {
++      s.lastTick = Math.floor(s.age);
++      s.roll = Math.random() * Math.PI * 2;
++    } else s.roll += s.spin * k;
+     let b = s.light;
+     if (s.decay !== 1) b *= s.decay ** s.age;
+@@ -268,13 +271,14 @@ function update(_map: number, dt: number): void {
+       continue;
+     }
+-    if (s.mats.length > 1) {
++    const card = s.card!;
++    if (s.mats) {
+       const m = Math.min(s.mats.length - 1, Math.round(clamp01(s.age / s.colourTicks) * (s.mats.length - 1)));
+       if (m !== s.matIndex) {
+         s.matIndex = m;
+-        s.card.material = s.mats[m];
++        card.material = s.mats[m];
+       }
+     }
+     // Until the sheet is in, the card would be a solid square of the tint.
+-    const ready = (s.card.material as StandardMaterial).diffuseTexture ? 1 : 0;
++    const ready = (card.material as StandardMaterial).diffuseTexture ? 1 : 0;
+     place(s, ready * clamp01(b));
+   }
+diff --git a/src/effects/chrome.ts b/src/effects/chrome.ts
+index 9cc8f0a4..6e59110c 100644
+--- a/src/effects/chrome.ts
++++ b/src/effects/chrome.ts
+@@ -21,5 +21,5 @@ import {
+ } from '../libs/babylon/exports';
+ import { linearBufferActive } from '../common/lightModel';
+-import { effectTexture, fxNow, lightCardGain, type RGB } from './core';
++import { effectTexture, reportTextureError, fxNow, lightCardGain, type RGB } from './core';
+
+ const SHADER = 'fxChrome';
+@@ -56,5 +56,5 @@ export function chromeMaterial(scene: Scene, tint: RGB): ShaderMaterial {
+   void effectTexture(scene, CHROME_TEXTURE).then(tex => {
+     if (materials.get(scene)?.get(key) === mat) mat.setTexture('chromeSampler', tex);
+-  });
++  }).catch(reportTextureError);
+   mat.onBindObservable.add((mesh: AbstractMesh) => {
+     const effect = mat.getEffect();
+diff --git a/src/effects/clampAlpha.ts b/src/effects/clampAlpha.ts
+index 70e81ddc..6e23e132 100644
+--- a/src/effects/clampAlpha.ts
++++ b/src/effects/clampAlpha.ts
+@@ -13,4 +13,9 @@ class ClampAlphaPlugin extends MaterialPluginBase {
+   }
+
++  // The same scalar clamp is valid in both GLSL and WGSL.
++  override isCompatible(): boolean {
++    return true;
++  }
++
+   getClassName(): string {
+     return 'FxClampAlphaPlugin';
+diff --git a/src/effects/glow.ts b/src/effects/glow.ts
+index 4af2c5d4..352eb186 100644
+--- a/src/effects/glow.ts
++++ b/src/effects/glow.ts
+@@ -107,5 +107,6 @@ function driveHaloList(): void {
+
+   drivenTexture = texture;
+-  releaseHaloList = driveRenderList(layerScene, texture, isIncluded, 'active');
++  releaseHaloList?.();
++  releaseHaloList = driveRenderList(layerScene, texture, isIncluded, 'active', () => !!layer?.isEnabled);
+ }
+
+diff --git a/src/effects/greasedLineInPlace.ts b/src/effects/greasedLineInPlace.ts
+index 37c9ff57..5db0c23d 100644
+--- a/src/effects/greasedLineInPlace.ts
++++ b/src/effects/greasedLineInPlace.ts
+@@ -4,6 +4,6 @@
+  * vertex array object at the next draw. A line that moves every frame with a
+  * fixed point count only needs its positions and each point's previous / next
+- * neighbour rewritten, so this keeps one updatable buffer per attribute and
+- * writes into it.
++ * neighbour rewritten, so this keeps the original position buffer and
++ * interleaves the two neighbour attributes in one updatable buffer.
+  *
+  * Same layout `GreasedLineMesh._setPoints` builds (greasedLineMesh.js): two
+@@ -36,14 +36,13 @@ export function inPlaceLines(mesh: GreasedLineMesh, pointsPerLine: number, lineC
+   const points = new Float32Array(total * 3);
+   const pos = new Float32Array(total * 6);
+-  const prev = new Float32Array(total * 8);
+-  const next = new Float32Array(total * 8);
++  // Two vec4 attributes per vertex: [prev.xyz, side, next.xyz, counter].
++  const adjacent = new Float32Array(total * 16);
+   for (let v = 0; v < total * 2; v++) {
+-    prev[v * 4 + 3] = 1 - ((v & 1) << 1);
+-    next[v * 4 + 3] = ((v >> 1) % n) / (n - 1);
++    adjacent[v * 8 + 3] = 1 - ((v & 1) << 1);
++    adjacent[v * 8 + 7] = ((v >> 1) % n) / (n - 1);
+   }
+-  const prevBuf = new Buffer(engine, prev, true, 4);
+-  const nextBuf = new Buffer(engine, next, true, 4);
+-  mesh.setVerticesBuffer(prevBuf.createVertexBuffer('grl_previousAndSide', 0, 4));
+-  mesh.setVerticesBuffer(nextBuf.createVertexBuffer('grl_nextAndCounters', 0, 4));
++  const neighbours = new Buffer(engine, adjacent, true, 8);
++  mesh.setVerticesBuffer(neighbours.createVertexBuffer('grl_previousAndSide', 0, 4));
++  mesh.setVerticesBuffer(neighbours.createVertexBuffer('grl_nextAndCounters', 4, 4));
+
+   return {
+@@ -62,20 +61,18 @@ export function inPlaceLines(mesh: GreasedLineMesh, pointsPerLine: number, lineC
+           pos[v + 1] = pos[v + 4] = p[o + 1];
+           pos[v + 2] = pos[v + 5] = p[o + 2];
+-          const q = i * 8;
+-          prev[q] = prev[q + 4] = p[a];
+-          prev[q + 1] = prev[q + 5] = p[a + 1];
+-          prev[q + 2] = prev[q + 6] = p[a + 2];
+-          next[q] = next[q + 4] = p[b];
+-          next[q + 1] = next[q + 5] = p[b + 1];
+-          next[q + 2] = next[q + 6] = p[b + 2];
++          const q = i * 16;
++          adjacent[q] = adjacent[q + 8] = p[a];
++          adjacent[q + 1] = adjacent[q + 9] = p[a + 1];
++          adjacent[q + 2] = adjacent[q + 10] = p[a + 2];
++          adjacent[q + 4] = adjacent[q + 12] = p[b];
++          adjacent[q + 5] = adjacent[q + 13] = p[b + 1];
++          adjacent[q + 6] = adjacent[q + 14] = p[b + 2];
+         }
+       }
+       posVB.updateDirectly(pos, 0);
+-      prevBuf.updateDirectly(prev, 0);
+-      nextBuf.updateDirectly(next, 0);
++      neighbours.updateDirectly(adjacent, 0);
+     },
+     dispose() {
+-      prevBuf.dispose();
+-      nextBuf.dispose();
++      neighbours.dispose();
+     },
+   };
+diff --git a/src/effects/greasedLineRelease.test.ts b/src/effects/greasedLineRelease.test.ts
+index cca41a2b..2b3b1b6f 100644
+--- a/src/effects/greasedLineRelease.test.ts
++++ b/src/effects/greasedLineRelease.test.ts
+@@ -7,4 +7,5 @@ import { GreasedLineMaterialDefaults } from '@babylonjs/core/Materials/GreasedLi
+ import type { GreasedLineMesh } from '@babylonjs/core/Meshes/GreasedLine/greasedLineMesh';
+ import '@babylonjs/core/Materials/GreasedLine/greasedLineSimpleMaterial';
++import { inPlaceLines } from './greasedLineInPlace';
+ import { releaseGreasedLineMaterial } from './greasedLineRelease';
+
+@@ -40,4 +41,19 @@ describe('releaseGreasedLineMaterial', () => {
+   }
+
++  it('packs both neighbours, side signs and counters into one buffer', () => {
++    const mesh = line(GreasedLineMeshMaterialType.MATERIAL_TYPE_STANDARD);
++    const lines = inPlaceLines(mesh, 2)!;
++    lines.points.set([1, 2, 3, 4, 5, 6]);
++    lines.write();
++    const prev = 'grl_previousAndSide';
++    const next = 'grl_nextAndCounters';
++    expect(mesh.getVertexBuffer(prev)?.getBuffer()).toBe(mesh.getVertexBuffer(next)?.getBuffer());
++    expect(Array.from(mesh.getVerticesData(prev)!)).toEqual([1,2,3,1, 1,2,3,-1, 1,2,3,1, 1,2,3,-1]);
++    expect(Array.from(mesh.getVerticesData(next)!)).toEqual([4,5,6,0, 4,5,6,0, 4,5,6,1, 4,5,6,1]);
++    lines.dispose();
++    releaseGreasedLineMaterial(mesh);
++    mesh.dispose();
++  });
++
+   it('releases an untextured (simple material) line without throwing', () => {
+     const mesh = line(GreasedLineMeshMaterialType.MATERIAL_TYPE_SIMPLE);
+diff --git a/src/effects/softEdge.test.ts b/src/effects/softEdge.test.ts
+index cd6cf5a2..750575bc 100644
+--- a/src/effects/softEdge.test.ts
++++ b/src/effects/softEdge.test.ts
+@@ -55,2 +55,16 @@ describe('fadeSheetSides', () => {
+   });
+ });
++
++it('matches the per-texel profile for odd sizes, partial cells and nonuniform alpha', () => {
++  for (const [w, h, cw, ch] of [[37,23,7,11],[32,11,32,11],[3,3,1,1],[9,20,3.5,5]]) {
++    const px = Uint8ClampedArray.from({length: w*h*4}, (_, i) => i * 31 % 256);
++    const expected = px.slice();
++    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
++      const r = Math.hypot(((x % cw) + .5 - cw/2)/(cw/2), ((y % ch) + .5 - ch/2)/(ch/2));
++      const i = (y*w+x)*4+3;
++      expected[i] = Math.round(px[i] * (1 - Math.max(0, Math.min(1, (r-.4)/.6))));
++    }
++    fadeSheetEdges(px, w, h, cw, ch);
++    expect(px).toEqual(expected);
++  }
++});
+diff --git a/src/effects/softEdge.ts b/src/effects/softEdge.ts
+index 2aad9d87..cbdc9bfd 100644
+--- a/src/effects/softEdge.ts
++++ b/src/effects/softEdge.ts
+@@ -82,10 +82,30 @@ export function fadeSheetEdges(
+   cellH = height
+ ): void {
+-  for (let y = 0; y < height; y++) {
+-    for (let x = 0; x < width; x++) {
+-      const dx = ((x % cellW) + 0.5 - cellW / 2) / (cellW / 2);
+-      const dy = ((y % cellH) + 0.5 - cellH / 2) / (cellH / 2);
+-      const i = (y * width + x) * 4 + 3;
+-      rgba[i] = Math.round(rgba[i] * falloff(Math.hypot(dx, dy), 'card'));
++  // Every frame in the atlas uses the same radial profile. A single
++  // scratch row also handles partial cells on the right and bottom.
++  const halfW = cellW / 2;
++  const halfH = cellH / 2;
++  const stride = Number.isInteger(cellW) && cellW > 0 ? Math.min(width, cellW) : width;
++  const step = Number.isInteger(cellH) && cellH > 0 ? cellH : height;
++  const row = stride < width || step < height ? new Float64Array(stride) : null;
++  for (let y = 0; y < Math.min(step, height); y++) {
++    const dy = ((y % cellH) + 0.5 - halfH) / halfH;
++    for (let x = 0; x < stride; x++) {
++      const dx = ((x % cellW) + 0.5 - halfW) / halfW;
++      const alpha = falloff(Math.hypot(dx, dy), 'card');
++      if (row) row[x] = alpha;
++      else {
++        const i = (y * width + x) * 4 + 3;
++        rgba[i] = Math.round(rgba[i] * alpha);
++      }
++    }
++    if (!row) continue;
++    for (let j = y; j < height; j += step) {
++      for (let start = 0; start < width; start += stride) {
++        const end = Math.min(stride, width - start);
++        for (let x = 0, i = (j * width + start) * 4 + 3; x < end; x++, i += 4) {
++          rgba[i] = Math.round(rgba[i] * row[x]);
++        }
++      }
+     }
+   }
+@@ -102,6 +122,6 @@ export function fadeSheetSides(rgba: Uint8ClampedArray, width: number, height: n
+   for (let y = 0; y < height; y++) {
+     const edge = Math.min(y + 0.5, height - y - 0.5) / (height * SIDE_FADE);
+-    const k = Math.min(1, edge);
+-    const f = k * k * (3 - 2 * k);
++    if (edge >= 1) continue;
++    const f = edge * edge * (3 - 2 * edge);
+     for (let x = 0; x < width; x++) {
+       const i = (y * width + x) * 4 + 3;
+diff --git a/src/libs/babylon/spriteReplay.test.ts b/src/libs/babylon/spriteReplay.test.ts
+index 54380b08..7e8b0b96 100644
+--- a/src/libs/babylon/spriteReplay.test.ts
++++ b/src/libs/babylon/spriteReplay.test.ts
+@@ -30,4 +30,5 @@ type Rig = {
+   sprites: ThinSprite[];
+   log: string[];
++  sizes: number[];
+   appends: () => number;
+   setFrame: (frame: number) => void;
+@@ -52,7 +53,10 @@ function makeSprites(n: number): ThinSprite[] {
+ function makeRig(
+   mode: 'babylon' | 'replay',
+-  { instancing = true, shaderLanguage = 0, count = 5 } = {}
++  { instancing = true, isWebGPU = false, shaderLanguage = isWebGPU ? 1 : 0, count = 5 }: {
++    instancing?: boolean; isWebGPU?: boolean; shaderLanguage?: number; count?: number;
++  } = {}
+ ): Rig {
+   const log: string[] = [];
++  const sizes: number[] = [];
+   let frame = 1;
+   let gpu = new Float32Array(0);
+@@ -64,4 +68,5 @@ function makeRig(
+
+   const engine = {
++    isWebGPU,
+     depthCullingState: { cull: false, zOffset: 0, zOffsetUnits: 0, depthFunc: null },
+     useReverseDepthBuffer: false,
+@@ -79,4 +84,13 @@ function makeRig(
+     unbindInstanceAttributes: () => log.push('unbindInstances'),
+     bindArrayBuffer: (b: unknown) => log.push(`bindArrayBuffer:${b === glBuffer ? 'sprites' : b}`),
++    updateDynamicVertexBuffer(buffer: unknown, data: Float32Array, start: number, bytes: number) {
++      expect(buffer).toBe(glBuffer);
++      expect(start).toBe(0);
++      sizes.push(bytes);
++      if (!isWebGPU) engine.bindArrayBuffer(buffer);
++      gpu = data.slice(0, bytes / 4);
++      log.push(isWebGPU ? 'writeBuffer' : 'bufferSubData');
++      if (!isWebGPU) engine._resetVertexBufferBinding();
++    },
+     _resetVertexBufferBinding: () => log.push('resetVertexBinding'),
+   };
+@@ -120,13 +134,10 @@ function makeRig(
+     _epsilon: 0.01,
+     _useInstancing: instancing,
+-    _useVAO: true,
++    _useVAO: !isWebGPU,
+     _vertexBufferSize: size,
+     _vertexData: new Float32Array(capacity * size * (instancing ? 1 : 4)),
+     _buffer: {
+       update(data: Float32Array) {
+-        engine.bindArrayBuffer(glBuffer);
+-        gpu = data.slice();
+-        log.push('bufferSubData');
+-        engine._resetVertexBufferBinding();
++        engine.updateDynamicVertexBuffer(glBuffer, data, 0, data.byteLength);
+       },
+       getBuffer: () => glBuffer,
+@@ -150,4 +161,5 @@ function makeRig(
+     sprites,
+     log,
++    sizes,
+     appends: () => appended,
+     setFrame: next => {
+@@ -173,7 +185,33 @@ function drawBoth(a: Rig, b: Rig, custom: ((sprite: ThinSprite) => void) | null
+ }
+
+-const withoutUpload = (log: string[]) => log.filter(entry => entry !== 'bufferSubData');
++const withoutUpload = (log: string[]) => log.filter(entry => entry !== 'bufferSubData' && entry !== 'writeBuffer');
+
+ describe('renderWithReplay', () => {
++  it.each([
++    { isWebGPU: false, instancing: true },
++    { isWebGPU: false, instancing: false },
++    { isWebGPU: true, instancing: true },
++    { isWebGPU: true, instancing: false },
++  ])('uploads only the visible prefix once per frame (WebGPU $isWebGPU, instanced $instancing)', options => {
++    const a = makeRig('babylon', { ...options, count: 16 });
++    const b = makeRig('replay', { ...options, count: 16 });
++    const counts = [1, 16, 2, 0, 7];
++    counts.forEach((count, i) => {
++      for (const rig of [a, b]) {
++        rig.setFrame(i + 1);
++        rig.sprites.forEach((s, j) => { s.isVisible = j >= 16 - count; });
++      }
++      const first = drawBoth(a, b);
++      expect(first.replay).toEqual(first.babylon);
++      const builds = b.appends();
++      const second = drawBoth(a, b);
++      expect(second.replay).toEqual(withoutUpload(second.babylon));
++      expect(b.appends()).toBe(builds);
++    });
++    const stride = options.instancing ? 64 : 288;
++    expect(a.sizes).toEqual(Array(8).fill(16 * stride));
++    expect(b.sizes).toEqual([1, 16, 2, 7].map(n => n * stride));
++  });
++
+   it('matches Babylon on the first draw and drops only the upload on the second', () => {
+     const a = makeRig('babylon');
+@@ -217,7 +255,7 @@ describe('renderWithReplay', () => {
+   });
+
+-  it('rebuilds when a sprite is running an animation', () => {
+-    const a = makeRig('babylon');
+-    const b = makeRig('replay');
++  it.each([false, true])('rebuilds when a sprite is running an animation (WebGPU %s)', isWebGPU => {
++    const a = makeRig('babylon', { isWebGPU });
++    const b = makeRig('replay', { isWebGPU });
+     for (const rig of [a, b]) rig.sprites[2].playAnimation(0, 3, true, 10, null);
+
+@@ -226,5 +264,5 @@ describe('renderWithReplay', () => {
+
+     expect(second.replay).toEqual(second.babylon);
+-    expect(second.replay).toContain('bufferSubData');
++    expect(second.replay).toContain(isWebGPU ? 'writeBuffer' : 'bufferSubData');
+     expect(b.sprites[2].cellIndex).toBe(a.sprites[2].cellIndex);
+   });
+@@ -272,6 +310,10 @@ describe('renderWithReplay', () => {
+   });
+
+-  it('leaves WGSL renderers to Babylon', () => {
+-    const b = makeRig('replay', { shaderLanguage: 1 });
++  it.each([
++    { isWebGPU: false, shaderLanguage: 1 },
++    { isWebGPU: true, shaderLanguage: 0 },
++    { isWebGPU: true, shaderLanguage: 2 },
++  ])('leaves unsupported pairings to Babylon (WebGPU $isWebGPU, shader $shaderLanguage)', options => {
++    const b = makeRig('replay', options);
+     let calls = 0;
+     const original = function () {
+diff --git a/src/libs/babylon/spriteReplay.ts b/src/libs/babylon/spriteReplay.ts
+index 27341196..8f9ea8e8 100644
+--- a/src/libs/babylon/spriteReplay.ts
++++ b/src/libs/babylon/spriteReplay.ts
+@@ -38,4 +38,5 @@ type Wrapper = DrawWrapper & { effect: Effect };
+
+ type Engine = {
++  readonly isWebGPU: boolean;
+   depthCullingState: {
+     cull: boolean | null;
+@@ -64,4 +65,5 @@ type Engine = {
+   unbindInstanceAttributes(): void;
+   bindArrayBuffer(buffer: unknown): void;
++  updateDynamicVertexBuffer(buffer: unknown, data: Float32Array, start: number, bytes: number): void;
+   _resetVertexBufferBinding(): void;
+ };
+@@ -97,4 +99,5 @@ export type Renderer = {
+   _useInstancing: boolean;
+   _useVAO: boolean;
++  _vertexBufferSize: number;
+   _vertexData: Float32Array;
+   _buffer: { update(data: Float32Array): void; getBuffer(): unknown };
+@@ -148,5 +151,4 @@ function build(
+   const max = Math.min(r._capacity, sprites.length);
+   let offset = 0;
+-  let noSprite = true;
+   // A running animation steps again on every draw, so a second build differs.
+   let animating = false;
+@@ -157,5 +159,4 @@ function build(
+       continue;
+     }
+-    noSprite = false;
+     if (sprite.animationStarted) animating = true;
+     sprite._animate(deltaTime);
+@@ -181,10 +182,18 @@ function build(
+   });
+
+-  if (noSprite) {
++  if (!offset) {
+     upload.frame = -1;
+     return 0;
+   }
+
+-  r._buffer.update(r._vertexData);
++  // Keep Babylon's full backing array for context restore. Only send
++  // vertices consumed by this draw, including all four on the indexed path.
++  const buffer = r._buffer.getBuffer();
++  if (buffer) {
++    const bytes = offset * r._vertexBufferSize * Float32Array.BYTES_PER_ELEMENT;
++    r._engine.updateDynamicVertexBuffer(buffer, r._vertexData, 0, bytes);
++  } else {
++    r._buffer.update(r._vertexData);
++  }
+
+   upload.frame = animating || customSpriteUpdate ? -1 : frame;
+@@ -211,6 +220,8 @@ export function renderWithReplay(
+ ): void {
+   const scene = this._scene;
++  const engine = this._engine;
+
+-  if (this._shaderLanguage !== 0 || !scene) {
++  // Keep Babylon in charge of nonstandard pairings, including ForceGLSL on WebGPU.
++  if (!scene || this._shaderLanguage !== (engine.isWebGPU ? 1 : 0)) {
+     return original.call(this, sprites, deltaTime, viewMatrix, projectionMatrix, customSpriteUpdate);
+   }
+@@ -226,5 +237,4 @@ export function renderWithReplay(
+     return;
+   }
+-  const engine = this._engine;
+   const useRightHandedSystem = !!scene.useRightHandedSystem;
+   const frame = scene.getFrameId();
+@@ -235,7 +245,9 @@ export function renderWithReplay(
+   if (replayable(this, last, sprites, customSpriteUpdate, frame, useRightHandedSystem)) {
+     offset = last.count;
+-    // The upload's binds without its bufferSubData: the draw starts from the same engine state.
+-    engine.bindArrayBuffer(this._buffer.getBuffer());
+-    engine._resetVertexBufferBinding();
++    // Only WebGL changes vertex bindings on upload. WebGPU's queue.writeBuffer has no binding state.
++    if (!engine.isWebGPU) {
++      engine.bindArrayBuffer(this._buffer.getBuffer());
++      engine._resetVertexBufferBinding();
++    }
+   } else {
+     offset = build(this, sprites, deltaTime, useRightHandedSystem, customSpriteUpdate, frame);
+diff --git a/src/libs/babylon/utils.ts b/src/libs/babylon/utils.ts
+index 32cbe33f..8d323ffb 100644
+--- a/src/libs/babylon/utils.ts
++++ b/src/libs/babylon/utils.ts
+@@ -1,3 +1,6 @@
++import { compareRenderers } from './rendererBench';
++import { rendererMode, selectRenderer } from './renderer';
+ import {
++  type AbstractEngine,
+   Engine,
+   Scene,
+@@ -148,11 +151,29 @@ function shareGeometryPassAcrossBoneCounts(engine: Engine): void {
+ }
+
+-export function createEngine(
+-  baseCanvas?: HTMLCanvasElement,
+-  enableAntialiasing?: boolean
+-) {
+-  // create the canvas html element and attach it to the webpage
+-  const canvas = baseCanvas || createCanvas();
++export async function createEngine(canvas = createCanvas(), antialias = false, showProgress?: () => () => void) {
++  // A canvas is bound to its first context type. Keep the original available
++  // for WebGL even if WebGPU fails after acquiring its presentation context.
++  const engine = await selectRenderer<AbstractEngine>(
++    rendererMode(location.search),
++    async () => navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }),
++    async limit => {
++      const { startWebGPU } = await import('./webgpu');
++      const candidate = canvas.cloneNode(false) as HTMLCanvasElement;
++      return startWebGPU(candidate, antialias, limit);
++    },
++    () => createWebGL(canvas, antialias),
++    compareRenderers,
++    showProgress
++  );
++  if (Engine.audioEngine) Engine.audioEngine.useCustomUnlockedButton = true;
++  const active = engine.getRenderingCanvas()!;
++  if (active !== canvas) canvas.replaceWith(active);
++  engine.resize(true);
++  if (!engine.isWebGPU) void installBitmapDecode(engine as Engine);
++  active.dataset.renderer = engine.isWebGPU ? 'webgpu' : 'webgl';
++  return engine;
++}
+
++function createWebGL(canvas: HTMLCanvasElement, enableAntialiasing: boolean) {
+   // initialize babylon scene and engine
+   const shouldScale = true;
+@@ -173,4 +194,5 @@ export function createEngine(
+       alpha: false,
+       preserveDrawingBuffer: false,
++      loseContextOnDispose: true,
+       forceSRGBBufferSupportState: false,
+     },
+@@ -178,8 +200,4 @@ export function createEngine(
+   );
+
+-  if (Engine.audioEngine) {
+-    Engine.audioEngine.useCustomUnlockedButton = true;
+-  }
+-
+   shareGeometryPassAcrossBoneCounts(engine);
+
+@@ -193,7 +211,5 @@ export function createEngine(
+   deferDeletingCompilingPrograms(engine);
+
+-  void installBitmapDecode(engine);
+-
+-  return { engine, canvas };
++  return engine;
+ }
+
+diff --git a/src/lighting/clouds.ts b/src/lighting/clouds.ts
+index fb4a955d..285decf2 100644
+--- a/src/lighting/clouds.ts
++++ b/src/lighting/clouds.ts
+@@ -146,6 +146,5 @@ const EROSION_BITE = 0.35;
+ const wrapUv = (v: number): number => ((v % 1) + 1) % 1;
+
+-let noise: RawTexture | null = null;
+-let noiseScene: Scene | null = null;
++const noiseByScene = new Map<Scene, RawTexture>();
+
+ /** The same integer hash the ambient weather schedule rolls from. */
+@@ -189,10 +188,11 @@ function octave(data: Float32Array, cells: number, weight: number, seed: number)
+
+ /**
+- * The field texture: four octaves, RGBA, 1 MB. Built once and
+- * kept for the session; it is the same on every client because every value
++ * The field texture: four octaves, RGBA, 1 MB. Built once per scene
++ * and released with it; it is the same on every client because every value
+  * comes from the hash above and nothing from `Math.random`.
+  */
+ function cloudNoise(scene: Scene): RawTexture {
+-  if (noise && noiseScene === scene) return noise;
++  const cached = noiseByScene.get(scene);
++  if (cached) return cached;
+
+   const acc = new Float32Array(NOISE_SIZE * NOISE_SIZE);
+@@ -263,6 +263,6 @@ function cloudNoise(scene: Scene): RawTexture {
+   texture.name = 'cloudNoise';
+
+-  noise = texture;
+-  noiseScene = scene;
++  noiseByScene.set(scene, texture);
++  texture.onDisposeObservable.addOnce(() => noiseByScene.delete(scene));
+
+   return texture;
+@@ -270,7 +270,5 @@ function cloudNoise(scene: Scene): RawTexture {
+
+ export function disposeClouds(): void {
+-  noise?.dispose();
+-  noise = null;
+-  noiseScene = null;
++  for (const texture of noiseByScene.values()) texture.dispose();
+ }
+
+@@ -442,4 +440,13 @@ ${
+    * sample.
+    */
++  vec4 muNoise(vec2 uv) {
++#ifdef WEBGPU
++    // Cloud noise has no mips and the ray march may diverge per pixel.
++    return textureLod(${CLOUD_NOISE_SAMPLER}, uv, 0.0);
++#else
++    return texture2D(${CLOUD_NOISE_SAMPLER}, uv);
++#endif
++  }
++
+   vec2 muSmoothUV(vec2 uv) {
+     vec2 t = uv * ${NOISE_SIZE}.0 + 0.5;
+@@ -474,11 +481,11 @@ ${
+     vec2 w = vec2(0.0);
+     if (k > 1.001) {
+-      float wx = texture2D(${CLOUD_NOISE_SAMPLER}, muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.xy) * ${WARP_SCALE.toFixed(2)}))).r;
+-      float wy = texture2D(${CLOUD_NOISE_SAMPLER}, muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.yx + vec2(0.37, 0.11)) * ${WARP_SCALE.toFixed(2)}))).r;
++      float wx = muNoise(muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.xy) * ${WARP_SCALE.toFixed(2)}))).r;
++      float wy = muNoise(muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.yx + vec2(0.37, 0.11)) * ${WARP_SCALE.toFixed(2)}))).r;
+       w = (vec2(wx, wy) - 0.5) * ${WARP_AMOUNT.toFixed(3)};
+     }
+
+-    float a = texture2D(${CLOUD_NOISE_SAMPLER}, muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.xy) * k + w))).r;
+-    float b = texture2D(${CLOUD_NOISE_SAMPLER}, muSmoothUV(fract((p * ${OCTAVE_SCALE[1]} + muCloudC.xy) * k + w))).r;
++    float a = muNoise(muSmoothUV(fract((p * ${OCTAVE_SCALE[0]} + muCloudA.xy) * k + w))).r;
++    float b = muNoise(muSmoothUV(fract((p * ${OCTAVE_SCALE[1]} + muCloudC.xy) * k + w))).r;
+
+     return clamp(a + (b - 0.5) * ${CLOUD_DETAIL.toFixed(3)} * detail, 0.0, 1.0);
+@@ -530,5 +537,5 @@ ${
+     // Erosion rides its own scale and a vertical scroll, so the cloud boils
+     // as it drifts rather than sliding rigidly.
+-    float e = texture2D(${CLOUD_NOISE_SAMPLER}, muSmoothUV(fract(
++    float e = muNoise(muSmoothUV(fract(
+       (wp.xz * ${OCTAVE_SCALE[1]} + muCloudC.xy * ${EROSION_DRIFT.toFixed(2)}) * ${EROSION_SCALE.toFixed(2)}
+       + vec2(h * ${EROSION_RISE.toFixed(2)}, 0.0)))).r;
+diff --git a/src/lighting/horizon.ts b/src/lighting/horizon.ts
+index d9a086cf..ec26efeb 100644
+--- a/src/lighting/horizon.ts
++++ b/src/lighting/horizon.ts
+@@ -6,4 +6,5 @@ import {
+   Texture,
+   VertexData,
++  Vector3,
+   type Scene,
+ } from '../libs/babylon/exports';
+@@ -120,6 +121,6 @@ function syncBand(state: Readonly<LookState>): void {
+   const horizon: Rgb = linear ? toLinear(sky.horizon) : sky.horizon;
+
+-  band.material.setArray3('haze', [horizon[0], horizon[1], horizon[2]]);
+-  band.material.setArray3('params', [look.haze, look.fade, linear ? 1 : 0]);
++  band.material.setVector3('haze', Vector3.FromArray(horizon));
++  band.material.setVector3('params', new Vector3(look.haze, look.fade, linear ? 1 : 0));
+ }
+
+diff --git a/src/lighting/skyDome.ts b/src/lighting/skyDome.ts
+index 38a98cf0..944cb8e4 100644
+--- a/src/lighting/skyDome.ts
++++ b/src/lighting/skyDome.ts
+@@ -3,4 +3,7 @@ import {
+   ShaderMaterial,
+   ShaderStore,
++  Vector2,
++  Vector3,
++  Vector4,
+   type Scene,
+ } from '../libs/babylon/exports';
+@@ -267,24 +270,22 @@ function syncDomeMesh(state: Readonly<LookState>): void {
+   const disc = sky.sun === null ? null : decode(sky.sun ?? SKY_SUN_DEFAULT);
+
+-  dome.material.setArray3('zenith', [zenith[0], zenith[1], zenith[2]]);
+-  dome.material.setArray3('horizon', [horizon[0], horizon[1], horizon[2]]);
+-  dome.material.setArray3(
+-    'sunColor',
+-    disc ? [disc[0], disc[1], disc[2]] : [zenith[0], zenith[1], zenith[2]]
+-  );
++  // Each uniform is a single vector. WebGPU packs arrays with a different stride.
++  dome.material.setVector3('zenith', Vector3.FromArray(zenith));
++  dome.material.setVector3('horizon', Vector3.FromArray(horizon));
++  dome.material.setVector3('sunColor', Vector3.FromArray(disc ?? zenith));
+
+   const d = state.key.direction;
+   const norm = 1 / (Math.hypot(d[0], d[1], d[2]) || 1);
+-  dome.material.setArray3('sunDir', [d[0] * norm, d[1] * norm, d[2] * norm]);
++  dome.material.setVector3('sunDir', new Vector3(d[0] * norm, d[1] * norm, d[2] * norm));
+
+   const outer = Math.cos((DISC_RADIUS_DEG + DISC_EDGE_DEG) * DEG);
+   const inner = Math.cos(DISC_RADIUS_DEG * DEG);
+
+-  dome.material.setArray4('skyParams', [
++  dome.material.setVector4('skyParams', new Vector4(
+     sky.curve ?? SKY_CURVE_DEFAULT,
+     disc ? sky.halo ?? SKY_HALO_DEFAULT : 0,
+     disc ? outer : 2,
+     disc ? inner : 2,
+-  ]);
++  ));
+
+   domeSky = sky;
+@@ -327,7 +328,7 @@ function syncFloorMesh(
+   const c = linearBufferActive(scene) ? toLinear(under.color) : under.color;
+
+-  floor.material.setArray3('horizon', [horizon[0], horizon[1], horizon[2]]);
+-  floor.material.setArray3('deep', [c[0], c[1], c[2]]);
+-  floor.material.setArray2('floorBand', [FLOOR_NEAR, FLOOR_FAR]);
++  floor.material.setVector3('horizon', Vector3.FromArray(horizon));
++  floor.material.setVector3('deep', Vector3.FromArray(c));
++  floor.material.setVector2('floorBand', new Vector2(FLOOR_NEAR, FLOOR_FAR));
+ }
+
+diff --git a/src/scenes/csmCache.test.ts b/src/scenes/csmCache.test.ts
+index aab7ea79..3140ae4a 100644
+--- a/src/scenes/csmCache.test.ts
++++ b/src/scenes/csmCache.test.ts
+@@ -1,11 +1,16 @@
+-import { describe, expect, it } from 'vitest';
++import { describe, expect, it, vi } from 'vitest';
+ import {
+   CascadedShadowGenerator,
++  Matrix,
++  Observable,
+   ShadowGenerator,
+   type AbstractMesh,
++  type RenderTargetTexture,
++  type Scene,
+ } from '../libs/babylon/exports';
+ import {
+   CSM_PRIVATE_METHODS,
+   CSM_WINDOW_MARGIN,
++  CsmCache,
+   csmCacheMapSize,
+   isStaticCaster,
+@@ -13,4 +18,131 @@ import {
+ } from './csmCache';
+
++describe('static depth reuse', () => {
++  const mesh = (uniqueId: number, propBatch = true) =>
++    ({ uniqueId, metadata: { propBatch }, visibility: 1 }) as AbstractMesh;
++
++  function fixture() {
++    let frame = 0;
++    const getFrameId = vi.fn(() => frame);
++    const restored = new Observable<void>();
++    const engine = { onContextRestoredObservable: restored, setColorWrite() {} };
++    const scene = {
++      getFrameId, getEngine: () => engine, incrementRenderId() {},
++      getSceneUniformBuffer() {}, updateTransformMatrix() {}, resetCachedMaterial() {},
++    };
++    const map = {
++      onClearObservable: { clear() {}, add() {} }, getSize: () => ({ width: 64 }),
++      currentRefreshId: 1, resetRefreshCounter() { this.currentRefreshId = -1; },
++    };
++    const csm = {
++      _computeCascadeFrustum() {}, _computeMatrices() {}, _transformMatrices: [Matrix.Identity()],
++    };
++    const cache = new CsmCache(
++      csm as unknown as CascadedShadowGenerator, scene as unknown as Scene,
++      map as unknown as RenderTargetTexture, 1, 1
++    );
++    const render = vi.fn();
++    vi.spyOn(cache as unknown as { createCache(index: number): RenderTargetTexture }, 'createCache')
++      .mockReturnValue({ render } as unknown as RenderTargetTexture);
++    function draw(...casters: AbstractMesh[]) {
++      for (const caster of casters) cache.sink(caster, true);
++      cache.update();
++      cache.update(); // second camera in the same frame
++      frame++;
++      return cache.stats();
++    }
++    const ready = vi.fn(() => true);
++    vi.spyOn(cache as unknown as { blitEffect(): { isReady(): boolean } }, 'blitEffect')
++      .mockReturnValue({ isReady: ready });
++    return { cache, getFrameId, draw, ready, map, render, restored };
++  }
++
++  it('retries an incomplete static pass at a fixed camera', () => {
++    const { cache, draw, render, map } = fixture();
++    const prop = mesh(1);
++    // ShadowGenerator resets the live map when a caster is still compiling.
++    render.mockImplementationOnce(() => map.resetRefreshCounter());
++    expect(draw(prop).valid).toEqual([false]);
++    expect(cache.dynamicsFor(0)).toBeNull();
++    map.currentRefreshId = 1;
++    expect(draw(prop).valid).toEqual([true]);
++    expect(draw(prop).misses).toEqual([2]);
++    expect(render).toHaveBeenCalledTimes(2);
++  });
++
++  it('rebuilds lost depth once after context restore and releases the observer', () => {
++    const { cache, draw, restored } = fixture();
++    const prop = mesh(1);
++    expect(draw(prop).misses).toEqual([1]);
++    restored.notifyObservers();
++    expect(cache.dynamicsFor(0)).toBeNull();
++    expect(draw(prop).misses).toEqual([2]);
++    expect(draw(prop).misses).toEqual([2]);
++    cache.dispose();
++    const invalidate = vi.spyOn(cache, 'invalidate');
++    restored.notifyObservers();
++    expect(invalidate).not.toHaveBeenCalled();
++  });
++
++  it('keeps static casters in the live draw while the depth copy compiles', () => {
++    const { cache, draw, ready } = fixture();
++    const mover = mesh(2, false);
++    draw(mesh(1), mover);
++    ready.mockReturnValue(false);
++    expect(cache.dynamicsFor(0)).toBeNull();
++    ready.mockReturnValue(true);
++    expect(cache.dynamicsFor(0)).toEqual([mover]);
++    cache.dispose();
++    ready.mockClear();
++    expect(cache.dynamicsFor(0)).toBeNull();
++    expect(ready).not.toHaveBeenCalled();
++  });
++
++  it('releases the frustum hook when the same generator changes rooms', () => {
++    const scene = { getEngine: () => ({ onContextRestoredObservable: new Observable() }) } as unknown as Scene;
++    const map = { onClearObservable: { clear() {}, add() {} } } as unknown as RenderTargetTexture;
++    const original = vi.fn(function (this: unknown, _cascade: number) { expect(this).toBe(csm); });
++    const csm = { _computeCascadeFrustum: original };
++    const create = () => new CsmCache(csm as unknown as CascadedShadowGenerator, scene, map, 2, 1);
++    for (let i = 0; i < 16; i++) {
++      const current = create();
++      csm._computeCascadeFrustum(i % 2);
++      current.dispose();
++      expect(csm._computeCascadeFrustum).toBe(original);
++    }
++    expect(original).toHaveBeenCalledTimes(16);
++    const last = create();
++    const replacement = vi.fn();
++    csm._computeCascadeFrustum = replacement;
++    last.dispose();
++    expect(csm._computeCascadeFrustum).toBe(replacement);
++  });
++
++  it('drops old casters on empty and rejected frames, then recovers once per frame', () => {
++    const { cache, getFrameId, draw } = fixture();
++    const prop = mesh(1), mover = mesh(2, false);
++    expect(draw(prop, mover)).toMatchObject({ frames: 1, statics: 1, dynamics: 1, misses: [1] });
++    expect(cache.dynamicsFor(0)).toEqual([mover]);
++    expect(draw()).toMatchObject({ frames: 2, statics: 0, dynamics: 0, misses: [2] });
++    expect(cache.dynamicsFor(0)).toEqual([]);
++    expect(draw(prop, mover).misses).toEqual([3]);
++    getFrameId.mockClear();
++    expect(cache.sink(prop, false)).toBe(false);
++    expect(getFrameId).not.toHaveBeenCalled();
++    expect(draw()).toMatchObject({ frames: 4, statics: 0, dynamics: 0, misses: [4] });
++    expect(draw().misses).toEqual([4]);
++    expect(draw(prop)).toMatchObject({ frames: 6, statics: 1, dynamics: 0, misses: [5] });
++  });
++
++  it('detects equal-sum replacements and tail removals, ignoring moving casters', () => {
++    const { draw } = fixture();
++    const a = mesh(2), b = mesh(3);
++    expect(draw(mesh(1), mesh(4)).misses).toEqual([1]);
++    expect(draw(a, b).misses).toEqual([2]);
++    expect(draw(a, mesh(7, false), b).misses).toEqual([2]);
++    expect(draw(a).misses).toEqual([3]);
++  });
++});
++
+ /**
+  * The cache reaches into members Babylon marks private. They are checked
+diff --git a/src/scenes/csmCache.ts b/src/scenes/csmCache.ts
+index d676ed06..e87c558c 100644
+--- a/src/scenes/csmCache.ts
++++ b/src/scenes/csmCache.ts
+@@ -13,7 +13,9 @@ import {
+   type CascadedShadowGenerator,
+   type Matrix,
++  type Observer,
+   type Scene,
+   type UniformBuffer,
+ } from '../libs/babylon/exports';
++import { filterCascadeCasters } from '../common/sceneCandidates';
+ import { devQuery, devQueryNumber } from '../common/devSeams';
+
+@@ -182,4 +184,5 @@ export class CsmCache {
+   private readonly priv: CsmPrivate;
+   private readonly engine: AbstractEngine;
++  private readonly restored: Observer<AbstractEngine>;
+   private readonly held: Held[] = [];
+   private readonly caches: (RenderTargetTexture | null)[] = [];
+@@ -200,11 +203,12 @@ export class CsmCache {
+   private staticCount = 0;
+   private dynamicCount = 0;
+-  private signature = 0;
+-  private lastSignature = -1;
++  private staticsChanged = false;
+   private sweepFrame = -1;
+   private updateFrame = -1;
+
+   private readonly planes = [0, 1, 2, 3, 4, 5].map(() => new Plane(0, 0, 0, 0));
+-  private readonly sides: Plane[];
++  private readonly lateral = this.planes.slice(2);
++  private readonly sides = [PASS_PLANE, PASS_PLANE, ...this.lateral];
++  private readonly baseFrustum: CsmPrivate['_computeCascadeFrustum'];
+   private readonly culled: AbstractMesh[][] = [];
+
+@@ -224,13 +228,4 @@ export class CsmCache {
+     this.priv = csm as unknown as CsmPrivate;
+     this.engine = scene.getEngine();
+-    this.sides = [
+-      PASS_PLANE,
+-      PASS_PLANE,
+-      this.planes[2],
+-      this.planes[3],
+-      this.planes[4],
+-      this.planes[5],
+-    ];
+-
+     for (let i = 0; i < cascades; i++) {
+       this.caches.push(null);
+@@ -242,6 +237,8 @@ export class CsmCache {
+     }
+
+-    this.makeSticky();
++    this.baseFrustum = this.priv._computeCascadeFrustum;
++    this.priv._computeCascadeFrustum = this.sticky;
+     this.installClear();
++    this.restored = this.engine.onContextRestoredObservable.add(() => this.invalidate());
+   }
+
+@@ -259,54 +256,50 @@ export class CsmCache {
+    * that runs before its own fields exist.
+    */
+-  private makeSticky(): void {
++  private readonly sticky = (cascadeIndex: number) => {
+     const priv = this.priv;
+-    const base = priv._computeCascadeFrustum.bind(priv);
+-
+-    priv._computeCascadeFrustum = (cascadeIndex: number) => {
+-      base(cascadeIndex);
+-
+-      if (this.disposed || cascadeIndex >= this.cascades) return;
+-
+-      // `stabilizeCascades` is what makes the window a sphere. Without it
+-      // the extents are an AABB around the slice and holding x and y alone
+-      // would skew the fit.
+-      if (!this.csm.stabilizeCascades) return;
+-
+-      const fresh = priv._frustumCenter[cascadeIndex];
+-      const freshRadius = priv._cascadeMaxExtents[cascadeIndex].x;
+-      const h = (this.held[cascadeIndex] ??= {
+-        center: new Vector3(),
+-        radius: 0,
+-        valid: false,
+-      });
+-
+-      const covers = Vector3.Distance(fresh, h.center) + freshRadius <= h.radius;
+-      // A window held wider than the slice now needs is a coarser window.
+-      // Refitting once the slice has shrunk past the margin keeps texel
+-      // density from dropping below what the enlarged map was sized for.
+-      const dense = freshRadius * this.margin * this.margin >= h.radius;
+-
+-      if (!h.valid || !covers || !dense) {
+-        h.center.copyFrom(fresh);
+-        // Babylon rounds the radius to 1/16; so does the refit.
+-        h.radius = Math.ceil(freshRadius * this.margin * 16) / 16;
+-        h.valid = true;
+-      }
++    this.baseFrustum.call(priv, cascadeIndex);
+
+-      this.radius[cascadeIndex] = h.radius;
++    if (this.disposed || cascadeIndex >= this.cascades) return;
+
+-      priv._frustumCenter[cascadeIndex].copyFrom(h.center);
+-      priv._cascadeMaxExtents[cascadeIndex].copyFromFloats(
+-        h.radius,
+-        h.radius,
+-        h.radius
+-      );
+-      priv._cascadeMinExtents[cascadeIndex].copyFromFloats(
+-        -h.radius,
+-        -h.radius,
+-        -h.radius
+-      );
+-    };
+-  }
++    // `stabilizeCascades` is what makes the window a sphere. Without it
++    // the extents are an AABB around the slice and holding x and y alone
++    // would skew the fit.
++    if (!this.csm.stabilizeCascades) return;
++
++    const fresh = priv._frustumCenter[cascadeIndex];
++    const freshRadius = priv._cascadeMaxExtents[cascadeIndex].x;
++    const h = (this.held[cascadeIndex] ??= {
++      center: new Vector3(),
++      radius: 0,
++      valid: false,
++    });
++
++    const covers = Vector3.Distance(fresh, h.center) + freshRadius <= h.radius;
++    // A window held wider than the slice now needs is a coarser window.
++    // Refitting once the slice has shrunk past the margin keeps texel
++    // density from dropping below what the enlarged map was sized for.
++    const dense = freshRadius * this.margin * this.margin >= h.radius;
++
++    if (!h.valid || !covers || !dense) {
++      h.center.copyFrom(fresh);
++      // Babylon rounds the radius to 1/16; so does the refit.
++      h.radius = Math.ceil(freshRadius * this.margin * 16) / 16;
++      h.valid = true;
++    }
++
++    this.radius[cascadeIndex] = h.radius;
++
++    priv._frustumCenter[cascadeIndex].copyFrom(h.center);
++    priv._cascadeMaxExtents[cascadeIndex].copyFromFloats(
++      h.radius,
++      h.radius,
++      h.radius
++    );
++    priv._cascadeMinExtents[cascadeIndex].copyFromFloats(
++      -h.radius,
++      -h.radius,
++      -h.radius
++    );
++  };
+
+   // --- the caster split ----------------------------------------------------
+@@ -322,4 +315,6 @@ export class CsmCache {
+    */
+   sink(mesh: AbstractMesh, casts: boolean): boolean {
++    if (!casts) return false;
++
+     const frame = this.scene.getFrameId();
+
+@@ -328,14 +323,14 @@ export class CsmCache {
+       this.staticCount = 0;
+       this.dynamicCount = 0;
+-      this.signature = 0;
+     }
+
+-    if (!casts) return false;
+-
+     if (isStaticCaster(mesh)) {
+-      this.statics[this.staticCount++] = mesh;
+-      // Order-independent and cheap: catches a cell turning on or off, a
+-      // prop arriving late, a chunk going away with its map.
+-      this.signature = (this.signature + mesh.uniqueId) | 0;
++      // Compare before overwriting. Different caster sets can have the
++      // same sum of IDs. Reordering alone costs one conservative redraw.
++      const i = this.staticCount++;
++      if (this.statics[i] !== mesh) {
++        this.statics[i] = mesh;
++        this.staticsChanged = true;
++      }
+     } else {
+       this.dynamics[this.dynamicCount++] = mesh;
+@@ -367,4 +362,10 @@ export class CsmCache {
+     this.updateFrame = frame;
+     this.frames++;
++    // No accepted caster (including an empty scene) means no sweep reset.
++    if (this.sweepFrame !== frame) this.staticCount = this.dynamicCount = 0;
++    if (this.staticsChanged || this.statics.length !== this.staticCount) {
++      this.invalidate();
++      this.staticsChanged = false;
++    }
+     this.statics.length = this.staticCount;
+     this.dynamics.length = this.dynamicCount;
+@@ -373,7 +374,4 @@ export class CsmCache {
+     this.priv._computeMatrices();
+
+-    const setMoved = this.signature !== this.lastSignature;
+-    this.lastSignature = this.signature;
+-
+     let missed = false;
+
+@@ -383,5 +381,5 @@ export class CsmCache {
+       if (!live) continue;
+
+-      if (!setMoved && this.valid[i] && matches(live, this.cachedMatrix[i])) {
++      if (this.valid[i] && matches(live, this.cachedMatrix[i])) {
+         continue;
+       }
+@@ -404,4 +402,8 @@ export class CsmCache {
+    */
+   private renderCache(index: number): boolean {
++    // The live map starts at -1 and returns there when ShadowGenerator
++    // skips an unready caster. Let it draw the union until it can report
++    // a fresh reset, or a partial static pass could be cached indefinitely.
++    if (this.map.currentRefreshId === -1) return false;
+     const cache = this.caches[index] ?? this.createCache(index);
+
+@@ -426,5 +428,5 @@ export class CsmCache {
+     scene.resetCachedMaterial();
+
+-    return true;
++    return this.map.currentRefreshId !== -1;
+   }
+
+@@ -468,4 +470,7 @@ export class CsmCache {
+       this.cull(index, list, length);
+
++    // Use the same readiness check as the live shadow map. Otherwise the
++    // RTT can skip a mesh on its colour material before the generator runs.
++    cache.customIsReadyFunction = this.map.customIsReadyFunction;
+     cache.customRenderFunction = (opaque, alphaTest, transparent, depthOnly) =>
+       this.priv._renderForShadowMap(opaque, alphaTest, transparent, depthOnly);
+@@ -517,15 +522,7 @@ export class CsmCache {
+     Frustum.GetPlanesToRef(transform, this.planes);
+
+-    const out = this.culled[index];
+-    let n = 0;
+-
+-    for (let i = 0; i < length; i++) {
+-      const mesh = list[i];
+-      if (mesh.isInFrustum(this.sides)) out[n++] = mesh;
+-    }
+-
+-    out.length = n;
+-
+-    return out;
++    return filterCascadeCasters(
++      list, length, this.sides, this.csm.normalBias, this.culled[index], this.lateral
++    );
+   }
+
+@@ -536,5 +533,7 @@ export class CsmCache {
+    */
+   dynamicsFor(index: number): AbstractMesh[] | null {
+-    return this.valid[index] ? this.dynamics : null;
++    // Babylon selects the list before clearing the layer. Keep the full
++    // union until the clear can copy the static depth, even on a hit.
++    return this.valid[index] && this.blitEffect().isReady() ? this.dynamics : null;
+   }
+
+@@ -564,10 +563,6 @@ export class CsmCache {
+   }
+
+-  private drawCache(layer: number): boolean {
+-    const cache = this.caches[layer];
+-
+-    if (!cache) return false;
+-
+-    const blit = (this.blit ??= new EffectWrapper({
++  private blitEffect(): EffectWrapper {
++    return this.blit ??= new EffectWrapper({
+       engine: this.engine,
+       name: 'csmCacheBlit',
+@@ -577,6 +572,12 @@ export class CsmCache {
+       uniformNames: [],
+       samplerNames: ['cacheDepth'],
+-    }));
++    });
++  }
++
++  private drawCache(layer: number): boolean {
++    const cache = this.caches[layer];
++    if (!cache) return false;
+
++    const blit = this.blitEffect();
+     if (!blit.isReady()) return false;
+
+@@ -628,5 +629,13 @@ export class CsmCache {
+
+   dispose(): void {
++    if (this.disposed) return;
+     this.disposed = true;
++    this.restored.remove();
++    this.invalidate();
++    // Room changes replace the map but reuse its generator. Do not bind the
++    // next cache to this one, keeping its lists and every older map alive.
++    if (this.priv._computeCascadeFrustum === this.sticky) {
++      this.priv._computeCascadeFrustum = this.baseFrustum;
++    }
+
+     for (const cache of this.caches) cache?.dispose();
+diff --git a/src/scenes/effectMask.ts b/src/scenes/effectMask.ts
+index c37018f2..0aa401cf 100644
+--- a/src/scenes/effectMask.ts
++++ b/src/scenes/effectMask.ts
+@@ -150,5 +150,5 @@ function createMask(scene: Scene, camera: ArcRotateCamera): Runtime {
+   mask.wrapU = Texture.CLAMP_ADDRESSMODE;
+   mask.wrapV = Texture.CLAMP_ADDRESSMODE;
+-  driveRenderList(scene, mask, emits, 'active');
++  driveRenderList(scene, mask, emits, 'active', () => scene.activeCamera === camera);
+
+   // Colour only: the depth is the scene's.
+diff --git a/src/scenes/heightFog.ts b/src/scenes/heightFog.ts
+index ff5b3566..39104247 100644
+--- a/src/scenes/heightFog.ts
++++ b/src/scenes/heightFog.ts
+@@ -213,5 +213,9 @@ function registerFogShader(): void {
+     // it. The mask holds the additive pass drawn over that surface, at the
+     // same pixels, so the rest of the pixel is the surface itself.
++#ifdef WEBGPU
++    vec3 effect = min(textureLod(${EFFECT_MASK_SAMPLER}, vUV, 0.0).rgb,
++#else
+     vec3 effect = min(texture2D(${EFFECT_MASK_SAMPLER}, vUV).rgb,
++#endif
+       max(color.rgb, vec3(0.0)));
+     vec3 surface = color.rgb - effect;
+diff --git a/src/scenes/materialDebug.ts b/src/scenes/materialDebug.ts
+index 65ebb7ab..f2b6afd6 100644
+--- a/src/scenes/materialDebug.ts
++++ b/src/scenes/materialDebug.ts
+@@ -21,5 +21,6 @@ import { liveTileArrays } from '../libs/mu/tileTextureArray';
+  */
+ export function installMaterialDebug(scene: Scene): void {
+-  (globalThis as Record<string, unknown>).muMat = () => {
++  const host = globalThis as Record<string, unknown>;
++  const inspect = () => {
+     const tier = materialQuality();
+
+@@ -77,4 +78,8 @@ export function installMaterialDebug(scene: Scene): void {
+   };
+
++  host.muMat = inspect;
++  scene.onDisposeObservable.addOnce(() => {
++    if (host.muMat === inspect) delete host.muMat;
++  });
+   console.log('[mu] material debug ready - run muMat() in the console');
+ }
+diff --git a/src/scenes/renderList.ts b/src/scenes/renderList.ts
+index 7d3c9c9d..794dbfe9 100644
+--- a/src/scenes/renderList.ts
++++ b/src/scenes/renderList.ts
+@@ -36,4 +36,5 @@ type Driven = {
+   predicate: (mesh: AbstractMesh) => boolean;
+   readonly scope: RenderListScope;
++  enabled?: () => boolean;
+   readonly list: AbstractMesh[];
+   wasEmpty: boolean;
+@@ -64,5 +65,5 @@ function fill(
+   }
+
+-  list.length = n;
++  if (list.length !== n) list.length = n;
+
+   const empty = n === 0;
+@@ -112,5 +113,10 @@ function driversFor(scene: Scene): SceneDrivers {
+
+     for (const d of created.driven) {
+-      if (d.scope === 'active') fill(scene, d, active.data, active.length);
++      if (d.scope !== 'active') continue;
++      if (d.enabled && !d.enabled()) {
++        if (d.list.length) d.list.length = 0;
++        continue;
++      }
++      fill(scene, d, active.data, active.length);
+     }
+   });
+@@ -129,7 +135,8 @@ export function driveRenderList(
+   rt: RenderTargetTexture,
+   predicate: (mesh: AbstractMesh) => boolean,
+-  scope: RenderListScope = 'scene'
++  scope: RenderListScope = 'scene',
++  enabled?: () => boolean
+ ): () => void {
+-  const entry = driversFor(scene);
++  let entry = driversFor(scene);
+
+   // Typed non-nullable, checked for truthiness at runtime (objectRenderer.js).
+@@ -147,10 +154,14 @@ export function driveRenderList(
+   if (existing && existing.scope === scope) {
+     existing.predicate = predicate;
+-    rt.renderList = existing.list;
++    existing.enabled = enabled;
++    if (rt.renderList !== existing.list) rt.renderList = existing.list;
+
+     return existing.release;
+   }
+
+-  existing?.release();
++  if (existing) {
++    existing.release();
++    entry = driversFor(scene);
++  }
+
+   const d: Driven = {
+@@ -158,4 +169,5 @@ export function driveRenderList(
+     predicate,
+     scope,
++    enabled,
+     list: [],
+     wasEmpty: true,
+@@ -165,6 +177,14 @@ export function driveRenderList(
+   d.release = () => {
+     const index = entry.driven.indexOf(d);
+-    if (index >= 0) entry.driven.splice(index, 1);
++    if (index < 0) return;
++    entry.driven.splice(index, 1);
++    rt.onDisposeObservable.removeCallback?.(d.release);
+     if (rt.renderList === d.list) rt.renderList = null;
++    d.list.length = 0;
++    if (!entry.driven.length) {
++      scene.onBeforeRenderTargetsRenderObservable.remove(entry.beforeTargets);
++      scene.onAfterActiveMeshesEvaluationObservable.remove(entry.afterEvaluation);
++      drivers.delete(scene);
++    }
+   };
+
+diff --git a/src/scenes/roomMask.ts b/src/scenes/roomMask.ts
+index 75ff1442..5e005f88 100644
+--- a/src/scenes/roomMask.ts
++++ b/src/scenes/roomMask.ts
+@@ -170,5 +170,9 @@ function registerShader(): void {
+       // The effect mask is the one buffer that does hold them: an emitter
+       // pixel inside the room's screen footprint is the room's own and stays.
++#ifdef WEBGPU
++      vec3 emit = textureLod(${EFFECT_MASK_SAMPLER}, vUV, 0.0).rgb;
++#else
+       vec3 emit = texture2D(${EFFECT_MASK_SAMPLER}, vUV).rgb;
++#endif
+       float lit = max(emit.r, max(emit.g, emit.b));
+       bool framed = all(greaterThanEqual(vUV, roomBox.xy))
+diff --git a/src/scenes/sceneLook.ts b/src/scenes/sceneLook.ts
+index c11b70b9..8f6416a6 100644
+--- a/src/scenes/sceneLook.ts
++++ b/src/scenes/sceneLook.ts
+@@ -7,4 +7,5 @@ import {
+   type Texture,
+ } from '../libs/babylon/exports';
++import { devQuery } from '../common/devSeams';
+ import { driveRenderList } from './renderList';
+ import { GameOptions, onGameOptionsChanged } from '../common/gameOptions';
+@@ -20,5 +21,5 @@ import {
+   meshTakesPbrMaps,
+   pbrDetailStrength,
+-  pbrMaterialsOn,
++  materialQuality,
+ } from '../common/materialQuality';
+ import { pbrMapsIfReady } from '../common/pbrMaps';
+@@ -44,4 +45,8 @@ const GLOW_MAX_INTENSITY = 0.45;
+ export type SceneLook = {
+   glow: GlowLayer;
++  target?: RenderTargetTexture;
++  probeTimer: number;
++  probeVersion: number;
++  hasSources: boolean;
+ };
+
+@@ -52,8 +57,8 @@ const TRIM_GLOW = 0.6;
+
+ /** The PBR material's emissive map for a mesh, when it takes one and it exists. */
+-function trimEmissive(mesh: AbstractMesh) {
++function trimEmissive(mesh: AbstractMesh, quality = trimQuality()) {
+   // At Detail 0 the surface adds no emissive of its own, so the halo goes
+   // with it.
+-  if (!meshTakesPbrMaps(mesh) || pbrDetailStrength() <= 0) return null;
++  if (!meshTakesPbrMaps(mesh, quality)) return null;
+
+   return pbrMapsIfReady(mesh.metadata?.diffuseTexture)?.emissive ?? null;
+@@ -64,7 +69,10 @@ export function applySceneLook(
+   _camera: ArcRotateCamera
+ ): SceneLook {
++  // Only the soft emissive halo is downsampled. Babylon rounds its two
++  // half-kernels to 9 vs 17 taps, preserving radius (4/128 = 8/256).
++  const haloSize = devQuery('fullGlow') === '1' ? 256 : 128;
+   const glow = new GlowLayer('glow', scene, {
+-    mainTextureFixedSize: 256,
+-    blurKernelSize: 32,
++    mainTextureFixedSize: haloSize,
++    blurKernelSize: haloSize / 8,
+   });
+   glow.intensity = 0;
+@@ -113,12 +121,12 @@ export function applySceneLook(
+   };
+
+-  const look = { glow };
++  const look: SceneLook = { glow, probeTimer: 0, probeVersion: 0, hasSources: false };
+
+-  driveGlowList(scene, glow);
++  driveGlowList(scene, look);
+   syncGlowIntensity(look);
+   syncPbrDetail();
+   installMaterialDebug(scene);
+
+-  onGameOptionsChanged(() => {
++  const stopOptions = onGameOptionsChanged(() => {
+     syncMaterialQuality(scene);
+     syncPbrDetail();
+@@ -128,5 +136,9 @@ export function applySceneLook(
+   // A pack change repoints the textures that are already parsed, so what is
+   // on screen - the hero and the monsters included - changes where it stands.
+-  onTexturePackChanged(() => syncTexturePack());
++  const stopPacks = onTexturePackChanged(() => syncTexturePack(scene));
++  scene.onDisposeObservable.addOnce(() => {
++    stopOptions();
++    stopPacks();
++  });
+
+   return look;
+@@ -161,10 +173,9 @@ export function setAreaMood(name: AreaMoodName | null, rect?: AreaRect): void {
+ const GLOW_PROBE_INTERVAL = 0.25;
+
+-let glowProbeTimer = 0;
+-let glowSourcesPresent = false;
++let glowProbeVersion = 0;
+
+ /** Re-checks on the next frame instead of waiting out the interval. */
+ export function requestGlowProbe(): void {
+-  glowProbeTimer = 0;
++  glowProbeVersion++;
+ }
+
+@@ -172,5 +183,9 @@ export function requestGlowProbe(): void {
+ // test runs per mesh per frame for the render list.
+ let glowImproved = false;
+-let glowPbr = false;
++let glowPbr = 0;
++
++function trimQuality(): number {
++  return pbrDetailStrength() <= 0 ? 0 : materialQuality();
++}
+
+ function syncGlowSourceOptions(): void {
+@@ -179,5 +194,5 @@ function syncGlowSourceOptions(): void {
+   // enough of the texture, and most of the world's art clears that bar
+   // nowhere, so the test asks the meshes instead of assuming.
+-  glowPbr = pbrMaterialsOn();
++  glowPbr = trimQuality();
+ }
+
+@@ -196,5 +211,5 @@ function isGlowSource(mesh: AbstractMesh): boolean {
+   if (meta.glowOwnMaterial) return true;
+
+-  if (glowPbr && trimEmissive(mesh)) return true;
++  if (glowPbr && trimEmissive(mesh, glowPbr)) return true;
+
+   const tier = meta.itemTier as ItemVisualTier | null | undefined;
+@@ -221,14 +236,12 @@ function anyGlowSource(scene: Scene): boolean {
+  * so the per-frame update re-drives it whenever it is a new one.
+  */
+-let drivenGlowTexture: RenderTargetTexture | null = null;
+-
+-function driveGlowList(scene: Scene, glow: GlowLayer): void {
+-  const texture = (glow as unknown as { _mainTexture?: RenderTargetTexture })
++function driveGlowList(scene: Scene, look: SceneLook): void {
++  const texture = (look.glow as unknown as { _mainTexture?: RenderTargetTexture })
+     ._mainTexture;
+
+-  if (!texture || texture === drivenGlowTexture) return;
++  if (!texture || texture === look.target) return;
+
+-  drivenGlowTexture = texture;
+-  driveRenderList(scene, texture, isGlowSource, 'active');
++  look.target = texture;
++  driveRenderList(scene, texture, isGlowSource, 'active', () => look.glow.isEnabled);
+ }
+
+@@ -240,17 +253,22 @@ export function updateSceneLook(
+   if (!look) return;
+
+-  glowProbeTimer -= scene.getEngine().getDeltaTime() / 1000;
++  if (!(look.glow.intensity > 0)) {
++    look.probeTimer = 0; // Recheck sources immediately on re-enable.
++    if (look.glow.isEnabled) look.glow.isEnabled = false;
++    return;
++  }
++
++  look.probeTimer -= scene.getEngine().getDeltaTime() / 1000;
+
+-  if (glowProbeTimer <= 0) {
+-    glowProbeTimer = GLOW_PROBE_INTERVAL;
+-    glowSourcesPresent = anyGlowSource(scene);
++  if (look.probeTimer <= 0 || look.probeVersion !== glowProbeVersion) {
++    look.probeVersion = glowProbeVersion;
++    look.probeTimer = GLOW_PROBE_INTERVAL;
++    look.hasSources = anyGlowSource(scene);
+   } else {
+     syncGlowSourceOptions();
+   }
+
+-  driveGlowList(scene, look.glow);
+-
+-  const enabled = glowSourcesPresent && look.glow.intensity > 0;
++  driveGlowList(scene, look);
+
+-  if (look.glow.isEnabled !== enabled) look.glow.isEnabled = enabled;
++  if (look.glow.isEnabled !== look.hasSources) look.glow.isEnabled = look.hasSources;
+ }
+diff --git a/src/scenes/shadows.ts b/src/scenes/shadows.ts
+index 1755a921..b617b0c3 100644
+--- a/src/scenes/shadows.ts
++++ b/src/scenes/shadows.ts
+@@ -13,9 +13,11 @@ import {
+ } from '../libs/babylon/exports';
+ import { GameOptions } from '../common/gameOptions';
++import { filterCascadeCasters } from '../common/sceneCandidates';
+ import { devQueryNumber } from '../common/devSeams';
+-import { toonTerrainDefines } from '../common/renderingStyle';
++import { toonFlatActive, toonGrassActive, toonTerrainDefines } from '../common/renderingStyle';
+ import { sunLightOf } from '../lighting/keyRig';
+ import {
+   blobShadowRefresh,
++  lightingTier,
+   csmState,
+   type LightingTier,
+@@ -148,4 +150,6 @@ const terrainMaterials = new Set<ShaderMaterial>();
+ export function terrainCsmDefines(): string[] {
+   const defines = [`#define CSM_MAX_CASCADES ${CSM_MAX_CASCADES}`];
++  // syncTerrainDefines also sees tier changes while shadows are disabled.
++  if (!lightingTier()) defines.push('#define MU_CLASSIC_GROUND');
+
+   const csm = runtime?.csm;
+@@ -167,15 +171,18 @@ export function registerTerrainMaterial(material: ShaderMaterial): void {
+ }
+
+-/** What the ground and the grass compile: the cascades' defines and the style's (`terrainLightDefines`). */
+-function terrainDefines(): string[] {
+-  return [...terrainCsmDefines(), ...toonTerrainDefines()];
++// Match the inputs to terrainCsmDefines and toonTerrainDefines. In the
++// steady state, avoid allocating both arrays and a joined string per tick.
++function terrainVariant(): number {
++  const csm = runtime?.csm;
++  const mode = !csm ? 0 : csm.filter === ShadowGenerator.FILTER_NONE ? 1 : 2;
++  return mode | (lightingTier() ? 0 : 4) |
++    (toonFlatActive() ? 8 : 0) | (toonGrassActive() ? 16 : 0);
+ }
+
+-let compiledTerrainDefines = '';
+-
+-function recompileTerrainMaterials(): void {
+-  const defines = terrainDefines();
++let compiledVariant = -1;
+
+-  compiledTerrainDefines = defines.join();
++function recompileTerrainMaterials(variant = terrainVariant()): void {
++  compiledVariant = variant;
++  const defines = [...terrainCsmDefines(), ...toonTerrainDefines()];
+
+   for (const material of terrainMaterials) {
+@@ -190,7 +197,6 @@ function recompileTerrainMaterials(): void {
+  */
+ export function syncTerrainDefines(): void {
+-  if (terrainDefines().join() !== compiledTerrainDefines) {
+-    recompileTerrainMaterials();
+-  }
++  const variant = terrainVariant();
++  if (variant !== compiledVariant) recompileTerrainMaterials(variant);
+ }
+
+@@ -223,10 +229,22 @@ export function terrainCsmGlsl(): string {
+       if (csmFrustumZ[i] - viewZ >= 0.0) { cascade = i; break; }
+     }
++#ifdef WEBGPU
++    // Every lane must reach the comparison samples, even outside the map.
++    bool inCascade = cascade >= 0;
++    cascade = max(0, cascade);
++#else
+     if (cascade < 0) return 1.0;
++#endif
+
+     vec4 fromLight = csmLightMatrices[cascade] * vec4(worldPos, 1.0);
+     vec3 clipSpace = fromLight.xyz / fromLight.w;
+     vec3 uvDepth = vec3(0.5 * clipSpace + vec3(0.5));
+-    if (uvDepth.x < 0.0 || uvDepth.x > 1.0 || uvDepth.y < 0.0 || uvDepth.y > 1.0) return 1.0;
++#ifdef IS_NDC_HALF_ZRANGE
++    uvDepth.z = clipSpace.z;
++#endif
++    bool outside = uvDepth.x < 0.0 || uvDepth.x > 1.0 || uvDepth.y < 0.0 || uvDepth.y > 1.0;
++#ifndef WEBGPU
++    if (outside) return 1.0;
++#endif
+     uvDepth.z = clamp(uvDepth.z, 0.0, 0.99999994);
+
+@@ -258,4 +276,7 @@ export function terrainCsmGlsl(): string {
+ #endif
+
++#ifdef WEBGPU
++    if (!inCascade || outside) return 1.0;
++#endif
+     // Soft edge at the last cascade's far end instead of a hard cut.
+     float edge = smoothstep(0.8, 1.0, clamp(dot(clipSpace.xy, clipSpace.xy), 0.0, 1.0));
+@@ -343,21 +364,4 @@ const CSM_CASTER_RANGE_SQ = CSM_CASTER_REACH ** 2;
+ const CLUTTER_HEIGHT = 1;
+
+-function isGroundClutter(mesh: AbstractMesh): boolean {
+-  // A prop batch's box is the union of every placement in its chunk; the
+-  // type's own height rides in its metadata (common/propBatches.ts).
+-  const own = mesh.metadata?.casterHeight;
+-
+-  let height: number;
+-
+-  if (typeof own === 'number') {
+-    height = own;
+-  } else {
+-    const box = mesh.getBoundingInfo().boundingBox;
+-    height = box.maximumWorld.y - box.minimumWorld.y;
+-  }
+-
+-  return height < (minCasterDev ?? CLUTTER_HEIGHT);
+-}
+-
+ function castsSunShadow(mesh: AbstractMesh): boolean {
+   const meta = mesh.metadata;
+@@ -373,11 +377,17 @@ function castsSunShadow(mesh: AbstractMesh): boolean {
+   if (meta.brightMesh && !blendCaster) return false;
+
+-  if (!drawsSolidGeometry(mesh, blendCaster)) return false;
++  if (casters !== 'dynamic' || meta.mapObject !== true) {
++    return drawsSolidGeometry(mesh, blendCaster);
++  }
+
+-  return !(
+-    casters === 'dynamic' &&
+-    meta.mapObject === true &&
+-    isGroundClutter(mesh)
+-  );
++  // A batch already stores its own height. Reject small plants without
++  // fetching the camera or the sphere spanning their entire chunk.
++  const threshold = minCasterDev ?? CLUTTER_HEIGHT;
++  if (typeof meta.casterHeight === 'number') {
++    return !(meta.casterHeight < threshold) && drawsSolidGeometry(mesh, blendCaster);
++  }
++  if (!drawsSolidGeometry(mesh, blendCaster)) return false;
++  const box = mesh.getBoundingInfo().boundingBox;
++  return !(box.maximumWorld.y - box.minimumWorld.y < threshold);
+ }
+
+@@ -517,5 +527,6 @@ function cullPerCascade(
+ ): void {
+   const planes = [0, 1, 2, 3, 4, 5].map(() => new Plane(0, 0, 0, 0));
+-  const sides = [PASS_PLANE, PASS_PLANE, planes[2], planes[3], planes[4], planes[5]];
++  const lateral = planes.slice(2);
++  const sides = [PASS_PLANE, PASS_PLANE, ...lateral];
+   const lists: AbstractMesh[][] = [];
+
+@@ -533,15 +544,7 @@ function cullPerCascade(
+     Frustum.GetPlanesToRef(transform, planes);
+
+-    const out = (lists[cascade] ??= []);
+-    let n = 0;
+-
+-    for (let i = 0; i < count; i++) {
+-      const mesh = source[i];
+-      if (mesh.isInFrustum(sides)) out[n++] = mesh;
+-    }
+-
+-    out.length = n;
+-
+-    return out;
++    return filterCascadeCasters(
++      source, count, sides, csm.normalBias, (lists[cascade] ??= []), lateral
++    );
+   };
+ }
+@@ -673,15 +676,4 @@ export function syncShadows(
+   casters = policy.casters;
+
+-  if (runtime?.csm) {
+-    runtime.csm.shadowMaxZ = reachFor(casters);
+-    // A cascade count change recreates the map; once per room entered.
+-    const cascades = cascadesFor(casters, runtime.tier);
+-
+-    if (runtime.csm.numCascades !== cascades) {
+-      runtime.csm.numCascades = cascades;
+-      hookShadowMap(runtime.csm, scene, runtime.tier);
+-    }
+-  }
+-
+   if (!tier) {
+     disposeShadows();
+@@ -699,4 +691,15 @@ export function syncShadows(
+   const want = GameOptions.shadows;
+
++  // Only resize the map if the same generator will actually be used.
++  if (want && runtime.csm) {
++    const reach = reachFor(casters);
++    if (runtime.csm.shadowMaxZ !== reach) runtime.csm.shadowMaxZ = reach;
++    const cascades = cascadesFor(casters, tier);
++    if (runtime.csm.numCascades !== cascades) {
++      runtime.csm.numCascades = cascades;
++      hookShadowMap(runtime.csm, scene, tier);
++    }
++  }
++
+   if (want === runtime.shadows) return;
+
+diff --git a/src/scenes/sunShafts.test.ts b/src/scenes/sunShafts.test.ts
+index 91cafcb5..aef65bb2 100644
+--- a/src/scenes/sunShafts.test.ts
++++ b/src/scenes/sunShafts.test.ts
+@@ -23,5 +23,5 @@ let loaded: Shafts | null = null;
+  * one ShaderStore: the seam is read once at load.
+  */
+-async function load(query = '') {
++async function load(query = '', split = false) {
+   vi.resetModules();
+   vi.stubGlobal('location', { search: query });
+@@ -36,4 +36,9 @@ async function load(query = '') {
+
+   const scene = new bjs.Scene(new NullEngine());
++  if (split) {
++    const caps = scene.getEngine().getCaps();
++    caps.textureHalfFloatRender = true;
++    caps.textureHalfFloatLinearFiltering = true;
++  }
+   const camera = new bjs.ArcRotateCamera('cam', 0, 0, 10, bjs.Vector3.Zero(), scene);
+
+@@ -60,5 +65,5 @@ async function load(query = '') {
+     );
+
+-  return { shafts, camera, chain, inChain, tick };
++  return { shafts, camera, chain, inChain, tick, Post: bjs.PostProcess };
+ }
+
+@@ -66,4 +71,5 @@ afterEach(() => {
+   loaded?.disposeSunShafts();
+   loaded = null;
++  vi.restoreAllMocks();
+   vi.unstubAllGlobals();
+ });
+@@ -177,3 +183,88 @@ describe('sun shafts idle detach', { timeout: 30_000 }, () => {
+     expect(tick(BEHIND, { sky: false })).toBe(true);
+   });
++
++  it('waits for both shaders, then reuses both adjacent slots without moving tone mapping', async () => {
++    const { camera, chain, tick, Post, shafts } = await load('', true);
++    const ready = vi.spyOn(Post.prototype, 'isReady').mockImplementation(function (this: PostProcess) {
++      return this.name === 'sunShafts';
++    });
++    expect(tick(FACING)).toBe(false);
++    expect(chain).toHaveLength(0);
++    ready.mockReturnValue(true);
++    expect(tick(FACING)).toBe(true);
++    const [rays, add] = chain;
++    expect(chain.map(p => p?.name)).toEqual(['sunShafts', 'sunShaftComposite']);
++    expect(add?.samples).toBe(1);
++    const tone = stubPass();
++    camera.attachPostProcess(tone);
++    for (let i = 0; i < IDLE_TICKS; i++) tick(BEHIND);
++    expect(chain).toEqual([null, null, tone]);
++    expect(tick(FACING)).toBe(false);
++    expect(chain).toEqual([rays, add, tone]);
++    const dispose = vi.spyOn(Post.prototype, 'dispose');
++    shafts.disposeSunShafts();
++    expect(dispose).toHaveBeenCalledTimes(2);
++    expect(chain).toEqual([null, null, tone]);
++  });
++
++  it('falls back after a terminal shader failure without retrying every frame', async () => {
++    const { camera, chain, tick, Post, shafts } = await load('', true);
++    const ready = vi.spyOn(Post.prototype, 'isReady').mockReturnValue(true);
++    expect(tick(FACING)).toBe(true);
++    const [rays, add] = chain;
++    const dispose = vi.spyOn(Post.prototype, 'dispose');
++    ready.mockReturnValue(false);
++    let terminal = false;
++    const effect = {
++      getCompilationError: () => 'compile failed',
++      allFallbacksProcessed: () => terminal,
++    };
++    vi.spyOn(add!, 'getEffect').mockReturnValue(effect as ReturnType<PostProcess['getEffect']>);
++    expect(tick(FACING)).toBe(false);
++    expect(chain.filter(Boolean)).toHaveLength(0);
++    expect(dispose).not.toHaveBeenCalled();
++    terminal = true;
++    tick(FACING);
++    expect(dispose).toHaveBeenCalledTimes(2);
++    expect(shafts.sunShaftsLive()).toBe(false);
++    tick(FACING);
++    expect(chain.filter(Boolean)).toHaveLength(0);
++    ready.mockReturnValue(true);
++    expect(tick(FACING)).toBe(true);
++    const live = chain.filter(Boolean);
++    expect(live.map(p => p?.name)).toEqual(['sunShafts']);
++    expect(live[0]).not.toBe(rays);
++    expect(tick(FACING)).toBe(false);
++    expect(camera._postProcesses.filter(Boolean)).toEqual(live);
++    expect(dispose).toHaveBeenCalledTimes(2);
++  });
++
++  it('never inserts a pair across a slot claimed by another effect', async () => {
++    const { camera, chain, tick, Post } = await load('', true);
++    vi.spyOn(Post.prototype, 'isReady').mockReturnValue(true);
++    tick(FACING);
++    const [rays, add] = chain;
++    for (let i = 0; i < IDLE_TICKS; i++) tick(BEHIND);
++    const fog = stubPass();
++    camera.attachPostProcess(fog, 1);
++    expect(tick(FACING)).toBe(true);
++    expect(chain).toEqual([null, fog, rays, add]);
++    expect(tick(FACING, { upstream: true })).toBe(true);
++    expect(chain.filter(Boolean)).toEqual([fog, rays, add]);
++  });
++
++  it('uses the original path on a tiny target and rebuilds after a change of capability', async () => {
++    const { camera, chain, tick, Post } = await load('', true);
++    vi.spyOn(Post.prototype, 'isReady').mockReturnValue(true);
++    const engine = camera.getScene().getEngine();
++    const width = vi.spyOn(engine, 'getRenderWidth').mockReturnValue(1);
++    tick(FACING);
++    expect(chain.filter(Boolean)).toHaveLength(1);
++    width.mockReturnValue(1279);
++    expect(tick(FACING)).toBe(true);
++    expect(chain.filter(Boolean)).toHaveLength(2);
++    engine.getCaps().textureHalfFloatLinearFiltering = false;
++    expect(tick(FACING)).toBe(true);
++    expect(chain.filter(Boolean)).toHaveLength(1);
++  });
+ });
+diff --git a/src/scenes/sunShafts.ts b/src/scenes/sunShafts.ts
+index 9ecf6558..c0f70b68 100644
+--- a/src/scenes/sunShafts.ts
++++ b/src/scenes/sunShafts.ts
+@@ -6,4 +6,5 @@ import {
+   Texture,
+   Vector3,
++  type AbstractEngine,
+   type ArcRotateCamera,
+   type Scene,
+@@ -18,4 +19,5 @@ import type { Rgb } from '../lighting/profiles';
+  * post-process, between the haze and the post chain.
+  *
++ * Only the light field is filtered at half width and height when supported.
+  * The occluder mask is free. The G-buffer holds no blend mesh and no sky
+  * dome, so `depth == 0` is exactly "sky", which is the same fact the haze
+@@ -64,5 +66,5 @@ type Runtime = {
+   camera: ArcRotateCamera;
+   taps: number;
+-  pass: PostProcess;
++  passes: PostProcess[];
+   attached: boolean;
+   /** Consecutive ticks at weight 0, capped at IDLE_TICKS. */
+@@ -74,4 +76,5 @@ type Runtime = {
+
+ let runtime: Runtime | null = null;
++const failedSplit = new WeakSet<AbstractEngine>();
+
+ const shown = {
+@@ -83,7 +86,5 @@ const shown = {
+ };
+
+-function registerShader(taps: number): void {
+-  const name = `${SHADER}${taps}`;
+-
++function registerShader(name: string, taps: number, split: boolean): void {
+   if (ShaderStore.ShadersStore[`${name}FragmentShader`]) return;
+
+@@ -101,5 +102,5 @@ function registerShader(taps: number): void {
+
+   void main(void) {
+-    vec4 color = texture2D(textureSampler, vUV);
++    vec4 color = ${split ? 'vec4(0.0)' : 'texture2D(textureSampler, vUV)'};
+
+     if (sunScreen.z <= 0.0) {
+@@ -138,10 +139,11 @@ function registerShader(taps: number): void {
+ }
+
+-function createPass(scene: Scene, taps: number): PostProcess {
+-  registerShader(taps);
++function createPasses(scene: Scene, taps: number, split: boolean): PostProcess[] {
++  const name = `${SHADER}${taps}${split ? 'Rays' : ''}`;
++  registerShader(name, taps, split);
+
+   const pass = new PostProcess(
+     'sunShafts',
+-    `${SHADER}${taps}`,
++    name,
+     ['sunScreen', 'sunColor'],
+     ['depthSampler'],
+@@ -168,5 +170,24 @@ function createPass(scene: Scene, taps: number): PostProcess {
+   };
+
+-  return pass;
++  if (!split) return [pass];
++
++  // Babylon sizes each pass's input. Keep the original HDR scene and depth
++  // at their native resolution. Only the additive light uses a smaller target.
++  ShaderStore.ShadersStore.muShaftCompositeFragmentShader ??= `
++  precision highp float;
++  varying vec2 vUV;
++  uniform sampler2D textureSampler;
++  uniform sampler2D sceneSampler;
++  void main(void) {
++    vec4 sceneColor = texture2D(sceneSampler, vUV);
++    gl_FragColor = vec4(sceneColor.rgb + texture2D(textureSampler, vUV).rgb, sceneColor.a);
++  }
++  `;
++  const composite = new PostProcess(
++    'sunShaftComposite', 'muShaftComposite', [], ['sceneSampler'], 0.5, null,
++    Texture.BILINEAR_SAMPLINGMODE, scene.getEngine(), false, null, Constants.TEXTURETYPE_HALF_FLOAT
++  );
++  composite.onApply = effect => effect.setTextureFromPostProcess('sceneSampler', pass);
++  return [pass, composite];
+ }
+
+@@ -178,7 +199,8 @@ function attachPass(rt: Runtime): boolean {
+   const chain = rt.camera._postProcesses;
+   const inPlace =
+-    rt.slot >= 0 && chain.length === rt.slotLength && chain[rt.slot] === null;
++    rt.slot >= 0 && chain.length === rt.slotLength &&
++    rt.passes.every((_, i) => chain[rt.slot + i] === null);
+
+-  rt.camera.attachPostProcess(rt.pass, inPlace ? rt.slot : null);
++  rt.passes.forEach((pass, i) => rt.camera.attachPostProcess(pass, inPlace ? rt.slot + i : null));
+   rt.attached = true;
+   rt.slot = -1;
+@@ -188,10 +210,10 @@ function attachPass(rt: Runtime): boolean {
+
+ /**
+- * Leaves a null slot behind, so nothing behind it moves. A pass ahead that
++ * Leaves null slots behind, so nothing behind it moves. A pass ahead that
+  * re-attached this tick now sits behind that slot, so it is not kept.
+  */
+ function detachPass(rt: Runtime, upstreamChanged: boolean): void {
+-  rt.slot = upstreamChanged ? -1 : rt.camera._postProcesses.indexOf(rt.pass);
+-  rt.camera.detachPostProcess(rt.pass);
++  rt.slot = upstreamChanged ? -1 : rt.camera._postProcesses.indexOf(rt.passes[0]);
++  for (const pass of rt.passes) rt.camera.detachPostProcess(pass);
+   rt.slotLength = rt.camera._postProcesses.length;
+   rt.attached = false;
+@@ -201,6 +223,5 @@ export function disposeSunShafts(): void {
+   if (!runtime) return;
+
+-  if (runtime.attached) runtime.camera.detachPostProcess(runtime.pass);
+-  runtime.pass.dispose(runtime.camera);
++  for (const pass of runtime.passes) pass.dispose(runtime.camera);
+   runtime = null;
+ }
+@@ -298,5 +319,14 @@ export function syncSunShafts(
+   let changed = false;
+
+-  if (runtime && (!wanted || runtime.scene !== scene || runtime.taps !== taps)) {
++  const engine = scene.getEngine();
++  const caps = engine.getCaps();
++  const target = camera.outputRenderTarget;
++  const fallback = failedSplit.has(engine);
++  const split = wanted && !fallback && !!caps.textureHalfFloatRender && !!caps.textureHalfFloatLinearFiltering &&
++    (target ? target.getRenderWidth() : engine.getRenderWidth(true)) >= 2 &&
++    (target ? target.getRenderHeight() : engine.getRenderHeight(true)) >= 2;
++
++  if (runtime && (!wanted || runtime.camera !== camera || runtime.scene !== scene ||
++      runtime.taps !== taps || (runtime.passes.length === 2) !== split)) {
+     changed = runtime.attached;
+     disposeSunShafts();
+@@ -309,5 +339,5 @@ export function syncSunShafts(
+     camera,
+     taps,
+-    pass: createPass(scene, taps),
++    passes: createPasses(scene, taps, split),
+     attached: false,
+     // Built out of the chain unless there is something to draw this tick.
+@@ -319,5 +349,21 @@ export function syncSunShafts(
+   runtime.idle = shown.weight > 0 ? 0 : Math.min(IDLE_TICKS, runtime.idle + 1);
+
+-  const attach = !IDLE_DETACH || runtime.idle < IDLE_TICKS;
++  // Never present the additive layer alone while the composite is compiling.
++  let attach = !IDLE_DETACH || runtime.idle < IDLE_TICKS;
++  if (attach && (split || fallback) && !runtime.passes.every(pass => pass.isReady())) {
++    // A pending effect can be null. Only a terminal error warrants dropping
++    // both passes and building the original single pass on the next tick.
++    if (split && runtime.passes.some(pass => {
++      const effect = pass.getEffect();
++      return effect?.allFallbacksProcessed() && effect.getCompilationError();
++    })) {
++      failedSplit.add(engine);
++      changed ||= runtime.attached;
++      disposeSunShafts();
++      return changed;
++    }
++    attach = false;
++  }
++  if (upstreamChanged) runtime.slot = -1;
+
+   if (attach !== runtime.attached) {
+@@ -329,7 +375,6 @@ export function syncSunShafts(
+
+   if (runtime.attached && upstreamChanged) {
+-    runtime.camera.detachPostProcess(runtime.pass);
+-    runtime.camera.attachPostProcess(runtime.pass);
+-    return true;
++    detachPass(runtime, true);
++    return attachPass(runtime);
+   }
+
+diff --git a/src/scenes/testScene.ts b/src/scenes/testScene.ts
+index 40f90403..892a619a 100644
+--- a/src/scenes/testScene.ts
++++ b/src/scenes/testScene.ts
+@@ -3,5 +3,5 @@ import {
+   Color3,
+   Color4,
+-  Engine,
++  type AbstractEngine,
+   Scene,
+   Vector3,
+@@ -27,5 +27,5 @@ export class TestScene extends Scene {
+   readonly director: LookDirector;
+
+-  constructor(engine: Engine) {
++  constructor(engine: AbstractEngine) {
+     super(engine);
+
+diff --git a/src/weather/footprints.test.ts b/src/weather/footprints.test.ts
+index b4ebf857..3ec61e19 100644
+--- a/src/weather/footprints.test.ts
++++ b/src/weather/footprints.test.ts
+@@ -2,4 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
+
+ const seam = vi.hoisted(() => ({ printFast: null as string | null }));
++const planes = vi.hoisted(() => [] as {
++  enabled: boolean;
++  data: Record<string, Float32Array>;
++  writes: number[];
++}[]);
+
+ type Source = { vertexSource: string; fragmentSource: string };
+@@ -70,13 +75,29 @@ vi.mock('../libs/babylon/exports', async () => {
+       }),
+     },
+-    CreatePlane: (_name: string, _options: unknown, scene: unknown) => ({
+-      rotation: { x: 0 },
+-      bakeCurrentTransformIntoVertices: () => undefined,
+-      thinInstanceSetBuffer: () => undefined,
+-      setEnabled: () => undefined,
+-      isDisposed: () => false,
+-      getScene: () => scene,
+-      dispose: () => undefined,
+-    }),
++    CreatePlane: (_name: string, _options: unknown, scene: unknown) => {
++      const source: Record<string, Float32Array> = {};
++      const data: Record<string, Float32Array> = {};
++      const writes: number[] = [];
++      const plane = { enabled: false, data, writes };
++      planes.push(plane);
++      const update = (kind: string, values = source[kind], offset = 0) => {
++        data[kind].set(values, offset);
++        writes.push(values.byteLength);
++      };
++      return {
++        rotation: { x: 0 },
++        bakeCurrentTransformIntoVertices: () => undefined,
++        thinInstanceSetBuffer(kind: string, values: Float32Array) {
++          source[kind] = values;
++          data[kind] = values.slice();
++        },
++        thinInstanceBufferUpdated: update,
++        thinInstancePartialBufferUpdate: update,
++        setEnabled: (on: boolean) => { plane.enabled = on; },
++        isDisposed: () => false,
++        getScene: () => scene,
++        dispose: () => undefined,
++      };
++    },
+     ShaderMaterial,
+   };
+@@ -87,4 +108,5 @@ async function build(printFast: string | null, stencil = { on: false }) {
+   seam.printFast = printFast;
+   made.length = 0;
++  planes.length = 0;
+   vi.resetModules();
+
+@@ -98,4 +120,57 @@ async function build(printFast: string | null, stencil = { on: false }) {
+ }
+
++async function trail() {
++  vi.resetModules();
++  planes.length = 0;
++  const fx = await import('./footprints');
++  const scene = { getEngine: () => ({ getStencilBuffer: () => false }) } as never;
++  const step = (x: number) => fx.addFootprint(scene, {
++    x, y: 0, z: 0, angle: 0, kind: 'snow', shape: 'boot', strength: .4, lane: 'hero',
++  });
++  step(0);
++  const plane = planes[0];
++  const tick = (dt: number) => {
++    fx.updateFootprints(dt);
++    return plane.writes.splice(0);
++  };
++  return { fx, plane, step, tick };
++}
++
++it('uploads a footprint transform only on placement and colour only when changed', async () => {
++  const { plane, tick, step } = await trail();
++  expect(tick(0)).toEqual([4096, 1024]);
++  const original = plane.data.matrix.slice();
++  expect(tick(1)).toEqual([]);
++  step(.1);
++  expect(tick(0)).toEqual([1024]);
++  expect(plane.data.color[3]).toBe(Math.fround(.6));
++  expect(tick(30)).toEqual([1024]);
++  expect(plane.data.color[3]).toBeLessThan(.6);
++  expect(tick(0)).toEqual([]);
++  expect(tick(25)).toEqual([1024]);
++  expect(plane.data.matrix).toEqual(original);
++  expect(plane.data.color[3]).toBe(0);
++  expect(plane.enabled).toBe(false);
++  expect(tick(1)).toEqual([]);
++});
++
++it('preserves ring order on wrap and reactivates cleanly after a reset', async () => {
++  const { fx, plane, tick, step } = await trail();
++  for (let i = 1; i <= 64; i++) step(i);
++  expect(tick(.1)).toEqual([4096, 1024]);
++  expect(fx.footprintCount()).toBe(64);
++  expect(plane.data.matrix[12]).toBe(64);
++  expect(plane.data.matrix[28]).toBe(1);
++  fx.resetFootprints();
++  expect(plane.enabled).toBe(false);
++  expect(plane.data.color.every(x => x === 0)).toBe(true);
++  expect(tick(1)).toEqual([1024]);
++  step(9);
++  expect(tick(.1)).toEqual([4096, 1024]);
++  expect(plane.enabled).toBe(true);
++  expect(plane.data.matrix[12]).toBe(9);
++  expect(fx.footprintCount()).toBe(1);
++});
++
+ /**
+  * Babylon's ShaderCodeCursor keeps a whole-line comment intact but splits a
+diff --git a/src/weather/footprints.ts b/src/weather/footprints.ts
+index 610b3973..728213ce 100644
+--- a/src/weather/footprints.ts
++++ b/src/weather/footprints.ts
+@@ -4,5 +4,4 @@ import {
+   Constants,
+   CreatePlane,
+-  Matrix,
+   RawTexture,
+   ShaderMaterial,
+@@ -394,5 +393,6 @@ type Print = {
+   /** Which silhouette it was pressed with; re-treading only merges its own. */
+   shape: TrackShape;
+-  matrix: Matrix;
++  matrix: Float32Array;
++  placed: boolean;
+   /** Which cell of the sole atlas this print draws from. */
+   atlasU: number;
+@@ -465,5 +465,8 @@ type Pool = {
+   size: number;
+   next: number;
+-  dirty: boolean;
++  /** Exclusive upper bound of slots to age. Never trim the stencil draw. */
++  limit: number;
++  matrixDirty: boolean;
++  colourDirty: boolean;
+ };
+
+@@ -1484,5 +1487,15 @@ function atlasFor(scene: Scene, kind: PrintKind): SoleAtlas {
+     `_footprints_${kind}`,
+     scene,
+-    { vertexSource: VERTEX, fragmentSource: FRAGMENT },
++    {
++      vertexSource: VERTEX,
++      // The atlas has a single mip. Avoid implicit derivatives inside the
++      // relief loop, whose iteration count differs between fragments.
++      fragmentSource: scene.getEngine().isWebGPU
++        ? FRAGMENT.replace('uniform sampler2D soleSampler;', `
++uniform sampler2D soleSampler;
++vec4 soleTexel(vec2 coord) { return textureLod(soleSampler, coord, 0.0); }
++`).replaceAll('texture2D(soleSampler, ', 'soleTexel(')
++        : FRAGMENT,
++    },
+     {
+       // Just the mesh's own. Babylon appends world0..3 and instanceColor
+@@ -1620,5 +1633,6 @@ function ensurePool(scene: Scene, kind: PrintKind, lane: PrintLane): Pool {
+       kind,
+       shape: 'boot',
+-      matrix: Matrix.Identity(),
++      matrix: new Float32Array(16),
++      placed: false,
+       atlasU: 0,
+       atlasV: 0,
+@@ -1643,5 +1657,7 @@ function ensurePool(scene: Scene, kind: PrintKind, lane: PrintLane): Pool {
+     size,
+     next: 0,
+-    dirty: true,
++    limit: 0,
++    matrixDirty: false,
++    colourDirty: false,
+   };
+
+@@ -1689,5 +1705,5 @@ function deepenExisting(
+   strength: number
+ ): boolean {
+-  for (let i = 0; i < pool.size; i++) {
++  for (let i = 0; i < pool.limit; i++) {
+     const print = pool.prints[i];
+     // Only a print of the same silhouette. A hound crossing the hero's trail
+@@ -1696,5 +1712,5 @@ function deepenExisting(
+     if (print.age < 0 || print.kind !== kind || print.shape !== shape) continue;
+
+-    const m = print.matrix.m;
++    const m = print.matrix;
+     const dx = m[12] - x;
+     const dz = m[14] - z;
+@@ -1706,6 +1722,4 @@ function deepenExisting(
+     // first did, because the snow it would have displaced is already gone.
+     print.strength = Math.min(1, print.strength + strength * 0.5);
+-    pool.dirty = true;
+-
+     return true;
+   }
+@@ -1730,4 +1744,5 @@ function place(
+
+   const print = pool.prints[pool.next];
++  pool.limit = Math.max(pool.limit, pool.next + 1);
+   pool.next = (pool.next + 1) % pool.size;
+
+@@ -1782,5 +1797,5 @@ function place(
+   const rz = ux * fy - uy * fx;
+
+-  const m = print.matrix.m as unknown as Float32Array;
++  const m = print.matrix;
+   m[0] = rx * width;
+   m[1] = ry * width;
+@@ -1801,7 +1816,5 @@ function place(
+   m[14] = z + uz * Z_LIFT;
+   m[15] = 1;
+-  print.matrix.markAsUpdated();
+-
+-  pool.dirty = true;
++  print.placed = true;
+ }
+
+@@ -1934,14 +1947,12 @@ export function updateFootprints(dt: number): void {
+   for (const pool of pools.values()) {
+     const { prints, matrixData, colourData } = pool;
+-    let live = 0;
++    if (!pool.limit) continue;
++    let limit = 0;
+
+-    for (let i = 0; i < pool.size; i++) {
++    for (let i = 0; i < pool.limit; i++) {
+       const print = prints[i];
+       const o = i * 4;
+
+-      if (print.age < 0) {
+-        colourData[o + 3] = 0;
+-        continue;
+-      }
++      if (print.age < 0) continue;
+
+       print.age += dt;
+@@ -1950,9 +1961,9 @@ export function updateFootprints(dt: number): void {
+         print.age = -1;
+         colourData[o + 3] = 0;
+-        pool.dirty = true;
++        pool.colourDirty = true;
+         continue;
+       }
+
+-      live++;
++      limit = i + 1;
+
+       const t = print.age / print.life;
+@@ -1962,22 +1973,27 @@ export function updateFootprints(dt: number): void {
+         t <= 1 - FADE_TAIL ? 1 : Math.max(0, (1 - t) / FADE_TAIL);
+
+-      matrixData.set(print.matrix.asArray(), i * 16);
+-      // (atlas u, atlas v, brightness, alpha). The tint that used to live in
+-      // rgb was identical for every instance of a kind and is a uniform now.
+-      colourData[o] = print.atlasU;
+-      colourData[o + 1] = print.atlasV;
+-      colourData[o + 2] = print.shade;
+-      colourData[o + 3] = PEAK[print.kind] * print.strength * remaining;
+-
+-      pool.dirty = true;
++      // A re-tread can change strength, but never moves the existing print.
++      if (print.placed) {
++        matrixData.set(print.matrix, i * 16);
++        colourData[o] = print.atlasU;
++        colourData[o + 1] = print.atlasV;
++        colourData[o + 2] = print.shade;
++        print.placed = false;
++        pool.matrixDirty = pool.colourDirty = true;
++      }
++      const alpha = Math.fround(PEAK[print.kind] * print.strength * remaining);
++      if (alpha !== colourData[o + 3]) {
++        colourData[o + 3] = alpha;
++        pool.colourDirty = true;
++      }
+     }
+
+-    pool.mesh.setEnabled(live > 0);
+-
+-    if (!pool.dirty) continue;
+-    pool.dirty = false;
+-
+-    pool.mesh.thinInstanceBufferUpdated('matrix');
+-    pool.mesh.thinInstanceBufferUpdated('color');
++    pool.mesh.setEnabled(limit > 0);
++    // Write from offset zero without a vertex-count argument so Babylon
++    // retains the CPU copy to rebuild the buffer after a context loss.
++    if (pool.matrixDirty) pool.mesh.thinInstancePartialBufferUpdate('matrix', matrixData, 0);
++    if (pool.colourDirty) pool.mesh.thinInstanceBufferUpdated('color');
++    pool.matrixDirty = pool.colourDirty = false;
++    pool.limit = limit;
+   }
+ }
+@@ -1987,9 +2003,9 @@ export function resetFootprints(): void {
+   for (const pool of pools.values()) {
+     for (const print of pool.prints) print.age = -1;
+-    pool.next = 0;
++    pool.next = pool.limit = 0;
+     pool.colourData.fill(0);
+     pool.mesh.setEnabled(false);
+     pool.mesh.thinInstanceBufferUpdated('color');
+-    pool.dirty = false;
++    pool.matrixDirty = pool.colourDirty = false;
+   }
+ }

@@ -1,0 +1,2 @@
+# Keep the context lines and line endings of the pinned upstream sources.
+client/patches/*.diff -text -whitespace
