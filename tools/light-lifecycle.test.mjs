@@ -162,3 +162,35 @@ test('body exposure reuses the baked sample location and honours the pool share 
   assert.equal(out.x, -.25);
   assert.equal(field.requestBodyTerrainLight(255, 254, out), false);
 });
+
+test('priority excludes lower-ranked candidates before reading positions and slots survive fades and restarts', async t => {
+  const { lights, scene, options } = await simulation(t, 2);
+  lights.initPointLightPool(scene());
+  const position = { x: 0, y: 0, z: 0 };
+  const lamp = { position, color: () => ({ r: 1, g: 1, b: 1 }), range: 1 };
+  const terrain = [lamp, { ...lamp }, { ...lamp }, { ...lamp }];
+  const add = (i, priority, instant = true) =>
+    lights.registerPointLightEmitter({ ...lamp, priority, instant, terrain: terrain[i] });
+  const step = t => {
+    lights.updatePointLightPool(t, { target: position });
+    return [...lights.pointLightPoolHeldTerrain().keys()].map(v => terrain.indexOf(v));
+  };
+  const drop = add(0, 3);
+  add(1, 2);
+  let reads = 0;
+  lights.registerPointLightEmitter({ ...lamp, get position() { reads++; return position; }, terrain: terrain[2] });
+  assert.deepEqual(step(16), [0, 1]);
+  assert.equal(reads, 0);
+  drop();
+  assert.deepEqual(step(32), [0, 1]);
+  assert.ok(reads > 0);
+  assert.deepEqual(step(300), [0, 1]);
+  assert.deepEqual(step(450), [2, 1]);
+  add(3, 4);
+  assert.deepEqual(step(466), [3, 1]);
+  options.dynamicLights = false;
+  assert.deepEqual(step(500), []);
+  assert.deepEqual(step(1000), []);
+  options.dynamicLights = true;
+  assert.deepEqual(step(1016), [3, 1]);
+});
