@@ -77,6 +77,16 @@ class RegionTests(unittest.TestCase):
             regions.unpack(self.packs, self.root / 'missing')
         self.assertFalse((self.root / 'missing').exists())
 
+    def test_shared_parent_moves_each_private_subtree_once(self):
+        regions.pack(self.source, self.packs)
+        with patch.object(Path, 'rename', autospec=True, side_effect=Path.rename) as rename:
+            regions.unpack(self.packs, self.target, ['World1'])
+        moved = {call.args[1].relative_to(self.target).as_posix() for call in rename.call_args_list}
+        self.assertIn('game-assets/Object1', moved)
+        self.assertNotIn('game-assets/Object1/model.glb', moved)
+        self.assertTrue((self.target / 'game-assets/WorldX/extra').is_file())
+        self.assertTrue((self.target / 'game-assets/Object1/model.glb').is_file())
+
     def test_private_model_terrain_and_map_cache_follow_their_world(self):
         a, b, c, d, shared = [x * 32 for x in 'abcde']
         for group, body, tile in [('1', a, c), ('11', b, d)]:

@@ -1,19 +1,19 @@
 """Ship a static build as verified core, world and optional shared cache archives."""
 import argparse
 import base64
-from contextlib import contextmanager
+from collections import defaultdict
 import gzip
 from io import BytesIO
+from itertools import chain
 import json
 from pathlib import Path
 import re
-import shutil
 import tempfile
 import zipfile
 import zlib
 
 import release
-from release import check, location
+from release import check, destination, location
 
 FORMAT = 'munew-regions-1'
 SHARED_FORMAT = 'munew-regions-2'
@@ -42,10 +42,7 @@ def catalog(path):
 def cache_owners(root, files):
     # A map needs every chunk referenced by its catalog. Keep the whole
     # family in core if we cannot establish all the references.
-    owners, unknown = {}, set()
-
-    def claim(name, group):
-        owners.setdefault(name, set()).add(group)
+    owners, unknown = defaultdict(set), set()
 
     for name in files:
         match = INDEX.fullmatch(name)
@@ -60,28 +57,45 @@ def cache_owners(root, files):
                 for path, image in data.items():
                     check(re.fullmatch(r'[a-f0-9]{24}\.(png|webp)', image), 'Unknown sprite key')
                     tile = re.fullmatch(r'world([0-9]{1,10})/mini_map\.ozt', path.lower())
-                    claim(prefix + image, 'World' + tile[1] if tile else 'core')
+                    owners[prefix + image].add('World' + tile[1] if tile else 'core')
                 continue
             group = 'World' + match[2] if match[2] else 'core'
-            claim(name, group)
+            owners[name].add(group)
             if prefix == 'munew-terrain/':
                 for key, *_ in data['files'].values():
-                    claim(prefix + key + '.bin', group)
+                    owners[prefix + key + '.bin'].add(group)
             else:
                 for entry in data.values():
                     check(isinstance(entry, list) and len(entry) in (4, 5), 'Unknown model recipe')
                     _, body, _, parts = entry[:4]
                     key = body[0] if isinstance(body, list) else body
-                    claim(prefix + key + '.bin', group)
+                    owners[prefix + key + '.bin'].add(group)
                     for part in parts:
                         check(isinstance(part, list) and len(part) in (3, 5), 'Unknown image reference')
                         image = part[2]
                         if isinstance(image, str):
-                            claim(prefix + image + '.img', group)
+                            owners[prefix + image + '.img'].add(group)
         except (AttributeError, EOFError, KeyError, IndexError, OSError, RecursionError,
                 TypeError, ValueError, zlib.error):
             unknown.add(prefix)
-    return {name: group for name, group in owners.items() if not name.startswith(tuple(unknown))}
+    if not unknown:
+        return owners
+    prefixes = tuple(unknown)
+    return {name: group for name, group in owners.items() if not name.startswith(prefixes)}
+
+
+def add_member(group, name, files):
+    # Each archive can be restored by release.py alone, even if it only
+    # contains an empty directory whose ancestors belong to another group.
+    members, folders = group
+    if name in files:
+        members[name] = files[name]
+    else:
+        folders.add(name)
+    parent = name.rpartition('/')[0]
+    while parent and parent not in folders:
+        folders.add(parent)
+        parent = parent.rpartition('/')[0]
 
 
 def partition(root, *, shared=None):
@@ -89,7 +103,7 @@ def partition(root, *, shared=None):
     owners = cache_owners(root, files)
     groups = {'core': ({}, set())}
 
-    def group_for(name):
+    for name in chain(dirs, files):
         native = NATIVE.match(name)
         users = owners.get(name.removesuffix('.gz'))
         key = 'core'
@@ -102,38 +116,15 @@ def partition(root, *, shared=None):
                 # One archive per exact set of consumers. Never duplicate a
                 # file, even when several selected worlds need the same chunk.
                 key = shared.setdefault(tuple(sorted(users)), f'Shared{len(shared) + 1}')
-        return groups.setdefault(key, ({}, set()))
-
-    for name in dirs:
-        group_for(name)[1].add(name)
-    for name, item in files.items():
-        group_for(name)[0][name] = item
+        if key not in groups:
+            groups[key] = {}, set()
+        add_member(groups[key], name, files)
     # A reduced build can contain only shared minimaps for some worlds.
     for users in shared or ():
         for world in users:
             groups.setdefault(world, ({}, set()))
     for key, (members, folders) in groups.items():
-        # Each archive must also work with release.py on its own. Include
-        # shared ancestor directories even if this world has no files.
-        for name in (*folders, *members):
-            parent = name.rpartition('/')[0]
-            while parent and parent not in folders:
-                folders.add(parent)
-                parent = parent.rpartition('/')[0]
         yield key, members, sorted(folders)
-
-
-@contextmanager
-def destination(source, output):
-    root, target = location(source), location(output)
-    check(root.is_dir(), 'Expected an input directory')
-    check(root.resolve() not in target.resolve().parents, 'Place output outside the input tree')
-    target.mkdir(mode=0o700)
-    try:
-        yield root, target
-    except BaseException:
-        shutil.rmtree(target)
-        raise
 
 
 def checksum(path, size):
@@ -142,15 +133,18 @@ def checksum(path, size):
         return release.stream(src, size)
 
 
+def pack_groups(root, target, groups, model_replay):
+    for key, files, dirs in groups:
+        path = target / (key + '.mu')
+        size, total = release.pack(root, path, selection=(files, dirs), model_replay=model_replay)
+        yield key, dict(bytes=size, sha256=checksum(path, size), unpacked=total)
+
+
 def pack(source, output, *, split_shared=False, model_replay=False):
     with destination(source, output) as (root, target):
-        entries, shared = [], {}
-        for key, members, folders in partition(root, shared=shared if split_shared else None):
-            path = target / (key + '.mu')
-            release.pack(root, path, selection=(members, folders), model_replay=model_replay)
-            size = path.stat().st_size
-            entries.append({'id': key, 'bytes': size, 'sha256': checksum(path, size),
-                            'unpacked': sum(n for n, _ in members.values())})
+        shared = {}
+        groups = partition(root, shared=shared if split_shared else None)
+        entries = [dict(id=key, **entry) for key, entry in pack_groups(root, target, groups, model_replay)]
         data = {'format': FORMAT, 'packs': entries}
         if shared:
             data.update(format=SHARED_FORMAT, shared={key: users for users, key in shared.items()})
@@ -158,6 +152,18 @@ def pack(source, output, *, split_shared=False, model_replay=False):
         check(len(index) <= release.MAX_INDEX, 'Too many regions')
         with (target / 'regions.json').open('xb') as dst:
             dst.write(index)
+
+
+def archive_fields(entry):
+    return entry.get('bytes'), entry.get('sha256'), entry.get('unpacked')
+
+
+def archive_record(entry, total):
+    check(isinstance(entry, dict), 'Invalid archive record')
+    size, sha, length = archive_fields(entry)
+    check(type(size) is int and size > 0 and type(length) is int and 0 <= length <= release.MAX_TREE - total
+          and isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha), 'Invalid archive record')
+    return size, sha, length
 
 
 def read_index(root):
@@ -169,15 +175,13 @@ def read_index(root):
     split = data['format'] == SHARED_FORMAT
     groups, total = {}, 0
     for entry in data['packs']:
-        check(isinstance(entry, dict), 'Invalid group')
-        key, size, sha, length = (entry.get(k) for k in ('id', 'bytes', 'sha256', 'unpacked'))
+        record = archive_record(entry, total)
+        key = entry.get('id')
         check(isinstance(key, str) and key not in groups and
               (key == 'core' or WORLD.fullmatch(key) or (split and SHARED.fullmatch(key))),
               'Invalid or duplicate group')
-        check(type(size) is int and size > 0 and type(length) is int and 0 <= length <= release.MAX_TREE - total
-              and isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha), 'Invalid archive record')
-        groups[key] = size, sha, length
-        total += length
+        groups[key] = record
+        total += entry['unpacked']
     check('core' in groups, 'Missing core group')
     shared = data.get('shared', {})
     check(isinstance(shared, dict) and shared.keys() == {k for k in groups if SHARED.fullmatch(k)},
@@ -200,33 +204,33 @@ def selection(root, worlds=(), *, core_only=False):
 
 
 def merge(source, target):
-    # release.unpack has verified each file. Rename on the same filesystem
-    # rather than copying a whole map or linking it back into the originals.
-    total = 0
+    # Move a whole subtree whenever possible. Only shared directories need
+    # a second walk to rule out overlapping files from independent archives.
     for child in source.iterdir():
         path = target / child.name
-        if child.is_dir():
-            path.mkdir(exist_ok=True)
-            total += merge(child, path)
+        if path.exists():
+            check(path.is_dir() and child.is_dir(), f'File belongs to multiple groups: {path}')
+            merge(child, path)
         else:
-            check(not path.exists(), f'File belongs to multiple groups: {path}')
-            total += child.stat().st_size
             child.rename(path)
     source.rmdir()
-    return total
+
+
+def restore_groups(root, target, groups):
+    # Unselected archives need not be present on this machine.
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        part = Path(tmp) / 'part'
+        for key, (size, sha, length) in groups:
+            archive = root / (key + '.mu')
+            check(checksum(archive, size) == sha, f'Damaged archive: {key}')
+            check(release.unpack(archive, part) == length, f'Invalid restored size: {key}')
+            merge(part, target)
 
 
 def unpack(source, output, worlds=(), *, core_only=False):
     with destination(source, output) as (root, target):
         groups = selection(root, worlds, core_only=core_only)
-        # Unselected files need not be present on this machine.
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-            part = Path(tmp) / 'part'
-            for key, (size, sha, length) in groups.items():
-                archive = root / (key + '.mu')
-                check(checksum(archive, size) == sha, f'Damaged archive: {key}')
-                release.unpack(archive, part)
-                check(merge(part, target) == length, f'Invalid restored size: {key}')
+        restore_groups(root, target, groups.items())
 
 
 if __name__ == '__main__':

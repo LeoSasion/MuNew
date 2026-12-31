@@ -1,17 +1,15 @@
 """Optional compact deployment of a built MuNew client, with reversible file aliases."""
 import argparse
 import base64
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gzip
 import io
 import json
 from pathlib import Path
-import shutil
 import zlib
 
-from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, inventory, location, recipes,
-                     replay_api, replay_summary, safe, share_model_ranges, stream)
+from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, destination, inventory, location,
+                     recipes, replay_api, replay_summary, safe, share_model_ranges, stream)
 
 FORMAT = 'munew-compact-1'
 ATLAS_FORMAT = 'munew-compact-2'
@@ -22,19 +20,6 @@ INDEX = 'catalog.json.gz'
 # Avoid inflating a large GLB to reach a tiny embedded image on a cold read.
 MAX_IMAGE_END = 512 * 1024
 MAX_ATLAS = 256 * 1024
-
-
-@contextmanager
-def destination(source, target):
-    root, out = location(source), location(target)
-    check(root.is_dir(), 'Expected a source directory')
-    check(root.resolve() not in out.resolve().parents, 'Place output outside the source tree')
-    out.mkdir(mode=0o700)
-    try:
-        yield root, out
-    except BaseException:
-        shutil.rmtree(out)
-        raise
 
 
 @dataclass(frozen=True)

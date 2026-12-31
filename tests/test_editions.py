@@ -283,6 +283,33 @@ class Editions(unittest.TestCase):
             editions.unpack(self.packs, self.target)
         self.assertFalse(self.target.exists())
 
+    def test_validate_skipped_records_and_roll_back_wrong_restored_size(self):
+        editions.pack(self.source, self.packs)
+        path = self.packs / 'editions.json'
+        saved = path.read_bytes()
+        for field, value in [('bytes', True), ('sha256', 'A' * 64), ('unpacked', False),
+                             ('unpacked', release.MAX_TREE)]:
+            with self.subTest(field=field, value=value):
+                index = json.loads(saved)
+                index['packs']['s6-Fre'][field] = value
+                path.write_bytes(encode(index))
+                with self.assertRaises(ValueError):
+                    editions.unpack(self.packs, self.target, edition='v097d')
+                self.assertFalse(self.target.exists())
+        index = json.loads(saved)
+        index['packs']['s6-Fre']['unpacked'] += 1
+        path.write_bytes(encode(index))
+        with self.assertRaisesRegex(ValueError, 'restored size'):
+            editions.unpack(self.packs, self.target)
+        self.assertEqual(set(self.root.iterdir()), {self.source, self.packs})
+
+    def test_stale_sidecar_cancels_filtered_restore(self):
+        self.write('index.html.gz', gzip.compress(b'not this page', mtime=0))
+        editions.pack(self.source, self.packs)
+        with self.assertRaisesRegex(ValueError, 'Stale sidecar'):
+            editions.unpack(self.packs, self.target, edition='v097d')
+        self.assertFalse(self.target.exists())
+
     def test_symlinks_and_in_tree_destinations_are_rejected(self):
         with self.assertRaises(ValueError):
             editions.pack(self.source, self.source / 'dest')

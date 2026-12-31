@@ -3,16 +3,15 @@ import argparse
 from collections import defaultdict
 import gzip
 import hashlib
+from itertools import chain
 import json
-from pathlib import Path
 import re
-import tempfile
 import zipfile
 import zlib
 
 import regions
 import release
-from release import check, location
+from release import check, destination, location
 
 FORMAT = 'munew-editions-1'
 INDEX = 'editions.json'
@@ -113,7 +112,8 @@ def owner(path, packs):
         if parts[0] == 'game-assets' + suffix:
             return key
         # Avoid invalidating the entire edition when one locale's update hash changes.
-        if path in (catalog_name(key), catalog_name(key) + '.gz', catalog_name(key) + '.br'):
+        catalog = catalog_name(key)
+        if path in (catalog, catalog + '.gz', catalog + '.br'):
             return key + '-index'
     return 'common'
 
@@ -205,32 +205,18 @@ def partition(root):
         for lang in sorted(languages(catalog)):
             groups[key + '-' + lang] = ({}, set())
     shared = dependencies(root, files, catalogs, groups)
-    for name in (*dirs, *files):
+    for name in chain(dirs, files):
         base = name.removesuffix('.gz').removesuffix('.br')
         key = shared.get(base) or owner(name, groups)
         check(key in groups, f'Missing matching assets index for {name}')
-        members, folders = groups[key]
-        if name in files:
-            members[name] = files[name]
-        else:
-            folders.add(name)
-        parent = name.rpartition('/')[0]
-        while parent and parent not in folders:
-            folders.add(parent)
-            parent = parent.rpartition('/')[0]
+        regions.add_member(groups[key], name, files)
     for key, (members, folders) in groups.items():
         yield key, members, sorted(folders)
 
 
 def pack(source, output, *, model_replay=False):
-    with regions.destination(source, output) as (root, target):
-        packs = {}
-        for key, files, dirs in partition(root):
-            path = target / (key + '.mu')
-            release.pack(root, path, selection=(files, dirs), model_replay=model_replay)
-            size = path.stat().st_size
-            packs[key] = dict(bytes=size, sha256=regions.checksum(path, size),
-                              unpacked=sum(n for n, _ in files.values()))
+    with destination(source, output) as (root, target):
+        packs = dict(regions.pack_groups(root, target, partition(root), model_replay))
         (target / INDEX).write_bytes(encode(dict(format=FORMAT, packs=packs)))
 
 
@@ -249,11 +235,8 @@ def read_index(root):
               (version in SUFFIX and version in packs and
                (lang == 'index' or LANG.fullmatch(lang) and lang != 'Eng')),
               f'Invalid package: {key}')
-        check(isinstance(entry, dict), 'Invalid package record')
-        size, sha, length = (entry.get(k) for k in ('bytes', 'sha256', 'unpacked'))
-        check(type(size) is int and size > 0 and isinstance(sha, str) and re.fullmatch('[0-9a-f]{64}', sha)
-              and type(length) is int and 0 <= length <= release.MAX_TREE - total, 'Invalid package record')
-        total += length
+        regions.archive_record(entry, total)
+        total += entry['unpacked']
     return packs
 
 
@@ -277,13 +260,14 @@ def selection(packs, edition=None, languages=None, hd=None):
 def rewrite(path, data):
     # Only replace files in a fresh restore. Never leave a stale precompressed
     # response at a URL whose contents have changed.
-    if path.read_bytes() == data:
+    original = path.read_bytes()
+    if original == data:
         return
     gz = path.with_name(path.name + '.gz')
     check(not path.with_name(path.name + '.br').exists(), f'Rebuild without Brotli sidecar for {path.name}')
     if gz.exists():
         with gzip.open(gz, 'rb') as src:
-            check(src.read(path.stat().st_size + 1) == path.read_bytes(), f'Stale sidecar: {gz.name}')
+            check(src.read(len(original) + 1) == original, f'Stale sidecar: {gz.name}')
         gz.write_bytes(gzip.compress(data, mtime=0))
     path.write_bytes(data)
 
@@ -326,17 +310,11 @@ def project(target, packs, selected, *, restricted=False):
 
 
 def unpack(source, output, *, edition=None, languages=None, hd=None):
-    with regions.destination(source, output) as (root, target):
+    with destination(source, output) as (root, target):
         packs = read_index(root)
         selected = selection(packs, edition, languages, hd)
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-            part = Path(tmp) / 'part'
-            for key in selected:
-                entry = packs[key]
-                archive = root / (key + '.mu')
-                check(regions.checksum(archive, entry['bytes']) == entry['sha256'], f'Damaged archive: {key}')
-                release.unpack(archive, part)
-                check(regions.merge(part, target) == entry['unpacked'], f'Wrong restored size: {key}')
+        groups = ((key, regions.archive_fields(packs[key])) for key in selected)
+        regions.restore_groups(root, target, groups)
         project(target, packs, selected, restricted=edition is not None or languages is not None)
 
 

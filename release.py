@@ -1,7 +1,9 @@
 """Losslessly ship a built client. Restore its complete static tree before serving."""
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path, PureWindowsPath
 import shutil
@@ -34,6 +36,20 @@ def location(path):
     path = Path(path)
     check(not any(parent.is_symlink() for parent in (path, *path.parents)), 'No symbolic links in paths')
     return path
+
+
+@contextmanager
+def destination(source, target):
+    """Create a separate output tree, removing only our own partial work on failure."""
+    root, out = location(source), location(target)
+    check(root.is_dir(), 'Expected an input directory')
+    check(root.resolve() not in out.resolve().parents, 'Place output outside the input tree')
+    out.mkdir(mode=0o700)
+    try:
+        yield root, out
+    except BaseException:
+        shutil.rmtree(out)
+        raise
 
 
 def safe(name):
@@ -317,6 +333,7 @@ def replay_summary(rows):
 
 
 def pack(root, archive, base=None, *, selection=None, model_replay=False):
+    """Write one archive and return its stored and original byte counts."""
     root, archive = location(root), location(archive)
     check(root.is_dir(), 'Expected a directory')
     check(root.resolve() not in archive.resolve().parents, 'Place archive outside the source tree')
@@ -325,7 +342,7 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
     if selection is not None:
         check(base is None, 'A partial selection cannot be a delta')
         files, dirs = selection
-        for name in (*dirs, *files):
+        for name in chain(dirs, files):
             location(root / safe(name))
     else:
         files, dirs = inventory(root)
@@ -364,7 +381,9 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
     total = sum(size for size, _ in files.values())
     reused = len(files) - len(rows) + sum(len(row) == 5 for row in rows)
     info = ', ' + replay_summary(rows) if model_replay else ''
-    print(f'Packed {len(files)} files ({reused} reused), {total} -> {archive.stat().st_size} bytes{info}')
+    size = archive.stat().st_size
+    print(f'Packed {len(files)} files ({reused} reused), {total} -> {size} bytes{info}')
+    return size, total
 
 
 def restore_blocks(payload, dst, size, keys, blocks):
@@ -429,6 +448,7 @@ def replay_body(row, restored, target):
 
 
 def unpack(archive, target, base=None):
+    """Restore a new tree and return the total size of its verified files."""
     archive, target = location(archive), location(target)
     check(archive.is_file(), 'Expected a regular archive')
     with zipfile.ZipFile(archive) as bundle:
@@ -492,12 +512,13 @@ def unpack(archive, target, base=None):
             shutil.rmtree(target)
             raise
     print(f'Restored {len(restored)} verified files, {total} bytes')
+    return total
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(required=True)
-    for function, source, destination in [(pack, 'dist', 'archive'), (unpack, 'archive', 'new-dir')]:
+    for function, source, output in [(pack, 'dist', 'archive'), (unpack, 'archive', 'new-dir')]:
         command = modes.add_parser(function.__name__)
         command.set_defaults(run=function)
         command.add_argument('--base', metavar='old-dir', help='create or apply a block delta using this tree')
@@ -505,7 +526,7 @@ if __name__ == '__main__':
             command.add_argument('--model-replay', action='store_true',
                                  help='rebuild verified shared model bodies from the original GLBs on unpack')
         command.add_argument('source', metavar=source)
-        command.add_argument('target', metavar=destination)
+        command.add_argument('target', metavar=output)
     args = parser.parse_args()
     try:
         if args.run is pack:
