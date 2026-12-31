@@ -14,6 +14,7 @@
  *
  * Driven by: `effects.spawn('homing', ...)` from `common/skillVisuals.ts`. Read by: nobody.
  */
+import { ScenePools } from './scenePools';
 import {
   Constants,
   Mesh,
@@ -96,7 +97,7 @@ interface Batch {
 }
 
 const live = new LiveList();
-const materials = new Map<string, StandardMaterial>();
+const byScene = new ScenePools(() => new Map<string, StandardMaterial>());
 
 /** How many homing showers are running (debug). */
 export function homingCount(): number {
@@ -117,6 +118,7 @@ const toCam = new Vector3();
 function materialFor(scene: Scene, texture: string, dark: boolean): StandardMaterial {
   const gain = dark ? 1 : lightCardGain(scene);
   const key = `${texture}|${dark ? 'd' : 'a'}|${gain.toFixed(3)}`;
+  const materials = byScene.acquire(scene);
   const known = materials.get(key);
   if (known) return known;
 
@@ -348,6 +350,5 @@ function spawn(scene: Scene, _at: Vector3, opts: HomingOptions): EffectHandle {
 }
 
 export const homingLayer = live.layer('homing', spawn, () => {
-  for (const m of materials.values()) m.dispose(false, false);
-  materials.clear();
+  byScene.clear(materials => { for (const m of materials.values()) m.dispose(false, false); });
 });

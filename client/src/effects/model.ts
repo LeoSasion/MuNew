@@ -28,6 +28,7 @@ import {
   type Texture,
 } from '../libs/babylon/exports';
 import { chromeMaterial, disposeChromeMaterials } from './chrome';
+import { ownEffectModel } from './scenePools';
 import { getMaterial, loadGLTF } from '../common/modelLoader';
 import { BlendState } from '../common/objects/enum';
 import { Store } from '../store';
@@ -434,7 +435,6 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
   let lastStep = -1;
   let solidFaded = false;
   let scaleOverride = 0;
-  let clip: AnimationGroup | null = null;
   let scrolledV: Texture | null = null;
   let disposed = false;
   let t = 0;
@@ -455,13 +455,10 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
     }
   };
 
-  if (world) {
+  if (world?.scene === scene && !scene.isDisposed) {
     void loadGLTF(opts.model, world)
       .then(gltf => {
-        if (disposed) {
-          gltf.mesh.dispose(false, false);
-          return;
-        }
+        if (!ownEffectModel(node, gltf)) return;
         gltf.mesh.setParent(node);
         gltf.mesh.position.setAll(0);
         gltf.mesh.scaling.set(1, -1, 1);
@@ -491,7 +488,6 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
               mesh.material = getMaterial(scene, false, Material.MATERIAL_ALPHABLEND, BlendState.ALPHA_COMBINE, false, false, mesh.metadata.characterAsset === true);
             }
           });
-          clip = gltf.animationGroups[0] ?? null;
           meshes.push(gltf.mesh);
           return;
         }
@@ -605,9 +601,9 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
             meshes.push(shine);
           }
         }
-        clip = gltf.animationGroups[0] ?? null;
+        const clip = gltf.animationGroups[0];
         if (clip && (opts.keysPerTick !== undefined || opts.playTo !== undefined)) {
-          playKeys(clip, opts.keysPerTick ?? 0.3, opts.playTo, () => !disposed);
+          playKeys(clip, opts.keysPerTick ?? 0.3, opts.playTo, () => !disposed && !node.isDisposed());
         } else if (clip) {
           clip.speedRatio = ANIMATION_SPEED;
           if (opts.holdFrame !== undefined) clip.start(true, ANIMATION_SPEED, opts.holdFrame, opts.holdFrame + 0.05);
@@ -707,7 +703,6 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
     },
     release() {
       disposed = true;
-      clip?.stop();
       // The last scrolling spawn hands the shared sheet back unscrolled to the rows that draw it still.
       for (const tex of scrolled) {
         const n = (scrollUsers.get(tex) ?? 1) - 1;
@@ -725,7 +720,7 @@ export function spawnModel(scene: Scene, at: Vector3, opts: ModelOptions): Model
       for (const m of fadeMats) m.dispose(false, false);
       for (const m of meshes) releaseEffectGlow(m);
       for (const cp of copyNodes) cp.node.dispose(false, false);
-      node.dispose(false, false);
+      if (!node.isDisposed()) node.dispose(false, false);
     },
   });
 

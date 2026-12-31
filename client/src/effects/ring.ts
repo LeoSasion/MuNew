@@ -11,7 +11,7 @@
  * Driven by: `effects.spawn('ring', …)`. Read by: nobody.
  */
 import { Vector3, type Scene } from '../libs/babylon/exports';
-import { TerrainDecal } from '../common/moveTargetEffect';
+import { DecalPool } from './decalPool';
 import { Store } from '../store';
 import { LiveList, TICK, darkCardGain, fadeOut, lerp, luma, type PointSource, type RGB } from './core';
 import { RGBS, TEX } from './recipes';
@@ -86,28 +86,11 @@ export interface RingOptions {
 
 const live = new LiveList();
 const followTmp = new Vector3();
-const pools = new Map<string, TerrainDecal[]>();
-let seq = 0;
+const decals = new DecalPool('fxRing');
 
 /** How many rings are drawn (debug). */
 export function ringCount(): number {
   return live.size;
-}
-
-function acquire(texture: string, blend: 'additive' | 'alpha' | 'subtract', maxScale = MAX_SCALE): TerrainDecal | null {
-  const world = Store.world;
-  if (!world) return null;
-  const key = poolKey(texture, blend, maxScale);
-  let pool = pools.get(key);
-  if (!pool) {
-    pool = [];
-    pools.set(key, pool);
-  }
-  return pool.pop() ?? new TerrainDecal(world, `fxRing${seq++}`, texture, maxScale, blend);
-}
-
-function poolKey(texture: string, blend: string, maxScale: number): string {
-  return maxScale === MAX_SCALE ? `${texture}|${blend}` : `${texture}|${blend}|${maxScale}`;
 }
 
 /** Spawn helper other entries call directly (the level-up circle in bursts.ts). */
@@ -115,9 +98,9 @@ export function spawnRing(_scene: Scene, at: Vector3, opts: RingOptions): Effect
   const texture = opts.texture ?? TEX.magicCircle;
   const blend = opts.blend ?? 'additive';
   const maxScale = opts.maxScale ?? ((opts.scale ?? DEFAULT_SCALE) > MAX_SCALE ? BIG_SCALE : MAX_SCALE);
-  const decal = acquire(texture, blend, maxScale);
   const world = Store.world;
-  if (!decal || !world) return DEAD_HANDLE;
+  if (!world || world.scene !== _scene || _scene.isDisposed) return DEAD_HANDLE;
+  const { decal, release } = decals.take(world, texture, maxScale, blend);
 
   const colour = opts.colour ?? RGBS.holy;
   const seconds = opts.seconds ?? DEFAULT_SECONDS;
@@ -182,15 +165,8 @@ export function spawnRing(_scene: Scene, at: Vector3, opts: RingOptions): Effect
       );
       return true;
     },
-    release() {
-      decal.hide();
-      pools.get(poolKey(texture, blend, maxScale))?.push(decal);
-    },
+    release,
   });
 }
 
-export const ringLayer = live.layer('ring', spawnRing, () => {
-  // The decal meshes belong to the map that is going away.
-  for (const pool of pools.values()) for (const d of pool) d.hide();
-  pools.clear();
-});
+export const ringLayer = live.layer('ring', spawnRing, () => decals.clear());

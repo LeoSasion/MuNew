@@ -19,6 +19,7 @@
 import { Quaternion, TransformNode, VertexBuffer, type AbstractMesh, type AnimationGroup, type Mesh, type Scene, type Texture, type Vector3 } from '../libs/babylon/exports';
 import type { Entity } from '../ecs/world';
 import { loadGLTF } from '../common/modelLoader';
+import { ownEffectModel } from './scenePools';
 import { PLAY_SPEED_TO_RATIO } from '../common/playSpeed';
 import { Store } from '../store';
 import type { TestScene } from '../scenes/testScene';
@@ -74,7 +75,7 @@ const UPRIGHT = Quaternion.FromEulerAngles(-Math.PI / 2, 0, 0);
 export function spawnLinkedModel(scene: Scene, _at: Vector3, opts: LinkedModelOptions): LinkedModelHandle {
   const world = Store.world;
   const boneNode = opts.entity.modelObject?.gltf?.skeleton?.bones[opts.bone + 1]?.getTransformNode();
-  if (!world || !boneNode) return { ...DEAD_HANDLE, setAlpha() {}, lock() {}, bonePos: () => false };
+  if (!world || world.scene !== scene || scene.isDisposed || !boneNode) return { ...DEAD_HANDLE, setAlpha() {}, lock() {}, bonePos: () => false };
 
   const node = new TransformNode('fxLinkedModel', scene);
   node.parent = boneNode;
@@ -86,7 +87,6 @@ export function spawnLinkedModel(scene: Scene, _at: Vector3, opts: LinkedModelOp
   let bones: (TransformNode | null)[] = [];
   let clip: AnimationGroup | null = null;
   let keyFrames = 1;
-  let disposed = false;
   let alpha = 0;
   let frame = 0;
   let speed = 0;
@@ -125,10 +125,7 @@ export function spawnLinkedModel(scene: Scene, _at: Vector3, opts: LinkedModelOp
 
   void loadGLTF(opts.model, world)
     .then(gltf => {
-      if (disposed) {
-        gltf.mesh.dispose(false, false);
-        return;
-      }
+      if (!ownEffectModel(node, gltf)) return;
       gltf.mesh.setParent(null);
       gltf.mesh.parent = node;
       gltf.mesh.position.setAll(0);
@@ -189,11 +186,12 @@ export function spawnLinkedModel(scene: Scene, _at: Vector3, opts: LinkedModelOp
       return true;
     },
     release() {
-      disposed = true;
-      clip?.stop();
+      clip = null;
+      bones.length = 0;
       for (const m of meshes) releaseEffectGlow(m);
+      meshes.length = 0;
       // Never the materials (core.ts's cache) or the textures (the GLB cache's).
-      node.dispose(false, false);
+      if (!node.isDisposed()) node.dispose(false, false);
     },
   });
 
@@ -213,7 +211,7 @@ export function spawnLinkedModel(scene: Scene, _at: Vector3, opts: LinkedModelOp
     },
     bonePos(index: number, out: Vector3): boolean {
       const b = bones[index + 1];
-      if (!b || disposed) return false;
+      if (!b) return false;
       out.copyFrom(b.getAbsolutePosition());
       return true;
     },

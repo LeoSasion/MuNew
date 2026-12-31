@@ -1,3 +1,4 @@
+import { ScenePools } from './scenePools';
 import {
   Color4,
   Constants,
@@ -271,12 +272,16 @@ export function reportTextureError(error: unknown): void {
   console.warn('[effects] texture unavailable', error);
 }
 
-// Derived sheets, like their source textures, own scene-specific GPU handles.
-const sheetTextures = new Map<Scene, Map<string, Promise<Texture>>>();
+const pools = new ScenePools(() => ({
+  cards: [] as Card[],
+  sheets: new Map<string, Promise<Texture>>(),
+  materials: new Map<string, StandardMaterial>(),
+  systems: new Map<string, ParticleSystem>(),
+  byRecipe: new WeakMap<ParticleRecipe, { ps: ParticleSystem; gain: number }>(),
+}));
 
 function cachedSheet(scene: Scene, key: string, create: () => Promise<Texture>): Promise<Texture> {
-  let cache = sheetTextures.get(scene);
-  if (!cache) sheetTextures.set(scene, cache = new Map());
+  const cache = pools.acquire(scene).sheets;
   const existing = cache.get(key);
   if (existing) return existing;
   const pending = create();
@@ -284,7 +289,6 @@ function cachedSheet(scene: Scene, key: string, create: () => Promise<Texture>):
   const evict = () => {
     if (cache.get(key) !== pending) return;
     cache.delete(key);
-    if (!cache.size && sheetTextures.get(scene) === cache) sheetTextures.delete(scene);
   };
   void pending.then(tex => tex.onDisposeObservable.addOnce(evict), evict);
   return pending;
@@ -316,8 +320,6 @@ export function darkRibbonSheet(scene: Scene, file: string): Promise<Texture> {
 }
 
 /* -------------------------------------------------------------- materials */
-
-const materials = new Map<Scene, Map<string, StandardMaterial>>();
 
 function colourKey(c: RGB, gain: number): string {
   return `${(c[0] * gain * 255) | 0},${(c[1] * gain * 255) | 0},${(c[2] * gain * 255) | 0}`;
@@ -357,22 +359,9 @@ export function luma(c: RGB): number {
 }
 
 /**
- * The multiplier an emissive card's tint takes so it lands at `keyGain` x its
- * authored value in the buffer: effect art is light and follows the map's
- * level like the torches (ARCHITECTURE F12). The material's colour is decoded
- * once downstream when the buffer is linear, so the gain enters pre-decoded
- * there. 1 on Classic.
- *
- * This used to be the fire family's alone, on the reading that a flame is
- * light and a flare is "authored art at its authored value". The art is
- * authored *display-referred* though - these are the original client's
- * sheets, drawn into a frame whose lit ground sat near 1 - and on the graded
- * tiers the buffer is scene-referred, so that same ground sits at `keyGain`
- * and a card at its authored value lands a stop or two *under* what it is
- * drawn over. A lightning bolt went from a blown white core to a pale line
- * the moment post processing came on, and so did every other skill
- * (2026-09-07). Alpha art - blood, smoke, a scorch - is matter, not light,
- * and keeps its authored value on every tier.
+ * Emissive cards follow the map's key (ARCHITECTURE F12). In the linear
+ * buffer, precompensate for the downstream tint decode so the final gain
+ * still matches the ground. Alpha art keeps its authored value.
  */
 export function lightCardGain(scene: Scene): number {
   const gain = mapKey();
@@ -380,23 +369,11 @@ export function lightCardGain(scene: Scene): number {
 }
 
 /**
- * The same rule for `RENDER_DARK`. A subtraction removes a *fraction of the
- * frame*, and the original applied it to a display buffer; on a scene-referred
- * one that fraction is worth far less by the time the tone curve has
- * compressed what is left, so the coverage takes the map's level too.
- *
- * Unlike the light gain this one is **not** gated on the buffer. It was, and
- * that made a dark effect a different effect either side of the post
- * processing switch - the point of the switch is the grade, not the art
- * (2026-09-07). Coverage is alpha and alpha is never decoded, so no 1/2.2
- * here either; the two tiers differ only in the frame the same silhouette
- * lands on, and on a graded frame that reads blacker because the surround is
- * not clipped to white.
+ * RENDER_DARK removes a fraction of the frame. Its coverage follows
+ * the map's key on both tiers. Alpha receives no colour-space decode
+ * and never falls below the sheet's authored coverage.
  */
 export function darkCardGain(_scene: Scene): number {
-  // Never under 1: the sheet's own levels are what the art was drawn at, and
-  // Classic composites in the buffer it was drawn for. The map's level only
-  // ever lifts a dark card above that, never below.
   return Math.max(1, mapKey() * (devQueryNumber('darkgain') ?? DARK_COVERAGE));
 }
 
@@ -485,11 +462,7 @@ export function additiveMaterial(
   blend: EffectBlend = 'add',
   soft?: SheetCells | true | 'card'
 ): StandardMaterial {
-  let byKey = materials.get(scene);
-  if (!byKey) {
-    byKey = new Map();
-    materials.set(scene, byKey);
-  }
+  const byKey = pools.acquire(scene).materials;
   const gain = blend === 'add' ? lightCardGain(scene) : 1;
   const texKey = typeof texture === 'string' ? texture : `#${texture.uniqueId}`;
   const softKey = soft === 'card' ? '|softCard' : soft === true ? '|soft' : soft ? `|soft${soft.w}x${soft.h}` : '';
@@ -504,7 +477,7 @@ export function additiveMaterial(
 
   if (typeof texture === 'string') {
     void effectTexture(scene, texture).then(tex => {
-      if (materials.get(scene)?.get(key) !== mat) return; // pools were reset meanwhile
+      if (pools.get(scene)?.materials.get(key) !== mat) return; // pools were reset meanwhile
       if (typeof soft === 'object') {
         // Before the diffuse: the sprite shows a card once its diffuse is in.
         const size = tex.getBaseSize();
@@ -547,8 +520,6 @@ export interface SheetCells {
 const CELL_INSET = 0.005;
 const WHOLE_SHEET_UVS = [0, 0, 1, 0, 1, 1, 0, 1];
 
-const cardPool = new Map<Scene, Card[]>();
-
 let cardSeq = 0;
 
 // Keep the hot end of each LIFO pool. Retire cold cards gradually so a
@@ -557,12 +528,15 @@ const CARD_RESERVE = 128;
 let nextTrim = 0;
 function trimCards(): void {
   nextTrim = clock + 0.25;
-  for (const pool of cardPool.values()) {
+  for (const { cards: pool } of pools.values()) {
     let n = 0;
-    while (n < 8 && pool.length - n > CARD_RESERVE && pool[n].metadata.idleSince <= clock - 3) {
-      const card = pool[n++];
+    while (n < 8 && pool.length - n > CARD_RESERVE) {
+      const card = pool[n];
+      const disposed = card.isDisposed();
+      if (!disposed && card.metadata.idleSince > clock - 3) break;
+      n++;
       releaseEffectGlow(card);
-      card.dispose(false, false);
+      if (!disposed) card.dispose(false, false);
     }
     if (n) pool.splice(0, n);
   }
@@ -581,12 +555,12 @@ export function acquireCard(
   billboard = true,
   group = EFFECT_RENDERING_GROUP
 ): Card {
-  let pool = cardPool.get(scene);
-  if (!pool) {
-    pool = [];
-    cardPool.set(scene, pool);
-  }
+  const pool = pools.acquire(scene).cards;
   let card = pool.pop();
+  while (card?.isDisposed()) {
+    releaseEffectGlow(card);
+    card = pool.pop();
+  }
   if (!card) {
     card = CreatePlane(`fxCard${cardSeq++}`, { size: 1, updatable: true }, scene);
     card.isPickable = false;
@@ -628,7 +602,8 @@ export function acquireCard(
 }
 
 export function releaseCard(scene: Scene, card: Card): void {
-  if (card.metadata.idleSince >= 0 || card.isDisposed()) return;
+  if (card.isDisposed()) return releaseEffectGlow(card);
+  if (card.metadata.idleSince >= 0) return;
   card.metadata.idleSince = clock;
   card.setEnabled(false);
   card.parent = null;
@@ -637,7 +612,7 @@ export function releaseCard(scene: Scene, card: Card): void {
     card.updateVerticesData(VertexBuffer.UVKind, WHOLE_SHEET_UVS);
     card.metadata.cellUvs = false;
   }
-  const pool = cardPool.get(scene);
+  const pool = pools.get(scene)?.cards;
   if (pool) pool.push(card);
   else {
     releaseEffectGlow(card);
@@ -747,10 +722,6 @@ export interface ParticleRecipe {
   realSeconds?: boolean;
 }
 
-const systems = new Map<Scene, Map<string, ParticleSystem>>();
-/** Recipe identity → system, so a table row's burst never re-stringifies its recipe; a flame's system is keyed with its gain. */
-const systemsByRecipe = new Map<Scene, WeakMap<ParticleRecipe, { ps: ParticleSystem; gain: number }>>();
-
 /**
  * Where the next manually emitted particles start. `emitBurst` / `Emitter`
  * used to write `ps.emitter` and bump `manualEmitCount`: two spawns of one
@@ -858,20 +829,11 @@ function nextStartDirection(ps: ParticleSystem, e: PendingEmit | null, out: Vect
 }
 
 export function particleSystemFor(scene: Scene, r: ParticleRecipe): ParticleSystem {
-  let byRecipe = systemsByRecipe.get(scene);
-  if (!byRecipe) {
-    byRecipe = new WeakMap();
-    systemsByRecipe.set(scene, byRecipe);
-  }
+  const { byRecipe, systems: map } = pools.acquire(scene);
   const gain = r.blend === 'alpha' ? 1 : r.blend === 'dark' ? darkCardGain(scene) : lightCardGain(scene);
   const known = byRecipe.get(r);
   if (known && known.gain === gain) return known.ps;
 
-  let map = systems.get(scene);
-  if (!map) {
-    map = new Map();
-    systems.set(scene, map);
-  }
   // An inline `{ ...recipe }` spread is a new identity with an old shape.
   const k = gain === 1 ? JSON.stringify(r) : `${JSON.stringify(r)}|g${gain.toFixed(3)}`;
   let ps = map.get(k);
@@ -993,13 +955,13 @@ export function particleSystemFor(scene: Scene, r: ParticleRecipe): ParticleSyst
     ps.minAngularSpeed = ps.maxAngularSpeed = 0;
   }
   void effectTexture(scene, r.texture).then(tex => {
-    if (systems.get(scene)?.get(k) !== created) return;
+    if (pools.get(scene)?.systems.get(k) !== created) return;
     if (r.blend !== 'dark' && !r.softEdge) {
       created.particleTexture = tex;
       return;
     }
     return particleSheet(scene, tex, r).then(own => {
-      if (systems.get(scene)?.get(k) === created) created.particleTexture = own;
+      if (pools.get(scene)?.systems.get(k) === created) created.particleTexture = own;
     });
   }).catch(reportTextureError);
 
@@ -1117,21 +1079,14 @@ export function clearTimers(): void {
 export function disposePools(): void {
   // The halo draws the pooled meshes, so it goes with them.
   disposeEffectGlow();
-  // Not the textures - a card's comes from loadEffectTexture's cache, a
-  // skill mesh's from the GLB cache; both are shared with the map.
-  for (const byKey of materials.values()) for (const m of byKey.values()) m.dispose(false, false);
-  materials.clear();
+  pools.clear(({ materials, cards, systems, sheets }) => {
+    // Shared source textures stay in the GLB and effect caches.
+    for (const m of materials.values()) m.dispose(false, false);
+    for (const c of cards) if (!c.isDisposed()) c.dispose(false, false);
+    for (const ps of systems.values()) ps.dispose(false);
+    for (const pending of sheets.values()) void pending.then(tex => tex.dispose(), () => {});
+  });
   disposeSoftEdgeMasks();
-  for (const pool of cardPool.values()) for (const c of pool) c.dispose(false, false);
-  cardPool.clear();
-  for (const map of systems.values()) for (const ps of map.values()) ps.dispose(false);
-  systems.clear();
-  for (const cache of sheetTextures.values()) {
-    // Failed loads have no texture to dispose. The consumer reports the error.
-    for (const t of cache.values()) void t.then(tex => tex.dispose(), () => {});
-  }
-  sheetTextures.clear();
-  systemsByRecipe.clear();
 }
 
 /* ------------------------------------------------------------------ misc */

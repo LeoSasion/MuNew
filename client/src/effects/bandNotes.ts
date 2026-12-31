@@ -21,6 +21,7 @@
  *
  * Driven by: `BandSystem`, one spawn per hit it lets through. Read by: nobody.
  */
+import { ScenePools } from './scenePools';
 import {
   Constants,
   DynamicTexture,
@@ -129,12 +130,10 @@ export interface BandNoteOptions {
 
 const live = new LiveList();
 
-/** The glyph sheet of the current scene; a map change disposes it with the pools. */
-let sheetScene: Scene | null = null;
-let sheet: DynamicTexture | null = null;
-
-/** One opaque material per tint, this entry's own: the shared cache holds additive ones. */
-const materials = new Map<string, StandardMaterial>();
+const byScene = new ScenePools(scene => ({
+  sheet: makeSheet(scene),
+  materials: new Map<string, StandardMaterial>(),
+}));
 
 let seed = 0;
 
@@ -218,17 +217,14 @@ function drawSheet(tex: DynamicTexture): void {
   tex.update();
 }
 
-function sheetFor(scene: Scene): DynamicTexture {
-  if (sheet && sheetScene === scene) return sheet;
-  sheet?.dispose();
+function makeSheet(scene: Scene): DynamicTexture {
   // No mipmaps: a mip of a glyph on a clear sheet averages its alpha down
   // toward nothing, and an alpha-tested note would thin and fade with
   // distance instead of staying a solid symbol.
-  sheet = new DynamicTexture('fx:bandNotes', { width: CELL * 2, height: CELL }, scene, false, Texture.BILINEAR_SAMPLINGMODE);
+  const sheet = new DynamicTexture('fx:bandNotes', { width: CELL * 2, height: CELL }, scene, false, Texture.BILINEAR_SAMPLINGMODE);
   sheet.hasAlpha = true;
   sheet.wrapU = Texture.CLAMP_ADDRESSMODE;
   sheet.wrapV = Texture.CLAMP_ADDRESSMODE;
-  sheetScene = scene;
   drawSheet(sheet);
   return sheet;
 }
@@ -242,15 +238,16 @@ function sheetFor(scene: Scene): DynamicTexture {
  */
 function noteMaterial(scene: Scene, colour: RGB): StandardMaterial {
   const key = `${(colour[0] * 255) | 0},${(colour[1] * 255) | 0},${(colour[2] * 255) | 0}`;
+  const { sheet, materials } = byScene.acquire(scene);
   const known = materials.get(key);
-  if (known && known.getScene() === scene) return known;
+  if (known) return known;
   const mat = new StandardMaterial(`fx:note:${key}`, scene);
   mat.diffuseColor.set(0, 0, 0);
   mat.specularColor.set(0, 0, 0);
   mat.ambientColor.set(0, 0, 0);
   mat.emissiveColor.set(colour[0], colour[1], colour[2]);
   mat.disableLighting = true;
-  mat.diffuseTexture = sheetFor(scene);
+  mat.diffuseTexture = sheet;
   // The alpha test reads the *material's* alpha, which only picks up the
   // texture's with this on (Babylon's ALPHATEST_AFTERALLALPHACOMPUTATIONS):
   // without it the sheet's clear half draws as a black square around the note.
@@ -375,9 +372,8 @@ function spawn(scene: Scene, at: Vector3, opts: BandNoteOptions): EffectHandle {
 }
 
 export const bandNotesLayer = live.layer('bandNotes', spawn, () => {
-  for (const mat of materials.values()) mat.dispose();
-  materials.clear();
-  sheet?.dispose();
-  sheet = null;
-  sheetScene = null;
+  byScene.clear(({ materials, sheet }) => {
+    for (const mat of materials.values()) mat.dispose();
+    sheet.dispose();
+  });
 });

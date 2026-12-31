@@ -385,11 +385,16 @@ function buildRig(scene: Scene, at: Vector3, opts: SpiritSwarmOptions, count: nu
     if (!world) return;
     void loadGLTF(sk.model, world)
       .then(gltf => {
-        if (rig.disposed) {
+        if (gltf.mesh.isDisposed()) return;
+        for (const g of gltf.animationGroups) g.dispose();
+        const skeleton = gltf.skeleton;
+        if (rig.disposed || rig.body.mesh.isDisposed()) {
           gltf.mesh.dispose(false, false);
+          skeleton?.dispose();
           return;
         }
-        for (const g of gltf.animationGroups) g.dispose();
+        // Reparented skull meshes can use this rig until the wave pool retires.
+        if (skeleton) rig.body.mesh.onDisposeObservable.addOnce(() => skeleton.dispose());
         const seat = new TransformNode('fxSpiritSeat', scene);
         gltf.mesh.setParent(seat);
         gltf.mesh.position.setAll(0);

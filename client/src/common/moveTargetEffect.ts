@@ -131,6 +131,7 @@ export class TerrainDecal {
     this.#mesh = mesh;
 
     void loadEffectTexture(world.scene, textureFile).then(texture => {
+      if (mesh.isDisposed()) return;
       if (this.#dark) {
         // A clone, so the shared sheet's other users keep their own alpha.
         const own = texture.clone();
@@ -145,6 +146,8 @@ export class TerrainDecal {
       texture.hasAlpha = this.#material.alphaMode === Constants.ALPHA_COMBINE;
       this.#material.diffuseTexture = texture;
       this.#textured = true;
+    }).catch(error => {
+      if (!mesh.isDisposed()) console.warn('[effects] decal texture unavailable', textureFile, error);
     });
   }
 

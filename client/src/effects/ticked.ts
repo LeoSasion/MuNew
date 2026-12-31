@@ -25,7 +25,8 @@
 import { uploadPrefix } from './strip';
 import { Mesh, Texture, VertexBuffer, VertexData, type Scene, type StandardMaterial, type Vector3 } from '../libs/babylon/exports';
 import type { TestScene } from '../scenes/testScene';
-import { TerrainDecal } from '../common/moveTargetEffect';
+import { DecalPool, type PooledDecal } from './decalPool';
+import { ScenePools } from './scenePools';
 import { Store } from '../store';
 import {
   EFFECT_RENDERING_GROUP,
@@ -289,6 +290,7 @@ class QuadMesh {
 
   dispose(): void {
     releaseEffectGlow(this.mesh);
+    if (this.mesh.isDisposed()) return;
     (this.mesh.getScene() as TestScene).look?.glow.removeExcludedMesh(this.mesh);
     this.mesh.dispose(false, false);
   }
@@ -438,7 +440,7 @@ class RibbonMesh extends QuadMesh implements Ribbon {
 
 /** Keep incompatible mesh layouts in separate pools, scoped to their scene. */
 class MeshPool<T extends QuadMesh> {
-  readonly #scenes = new Map<Scene, Map<string, T[]>>();
+  readonly #scenes = new ScenePools(() => new Map<string, T[]>());
 
   take(scene: Scene, key: string): T | undefined {
     const pool = this.#scenes.get(scene)?.get(key);
@@ -458,18 +460,16 @@ class MeshPool<T extends QuadMesh> {
     if (item.mesh.isDisposed()) return releaseEffectGlow(item.mesh);
     dropEffectGlow(item.mesh);
     item.mesh.setEnabled(false);
-    let byKey = this.#scenes.get(scene);
-    if (!byKey) this.#scenes.set(scene, byKey = new Map());
+    const byKey = this.#scenes.acquire(scene);
     let pool = byKey.get(item.key);
     if (!pool) byKey.set(item.key, pool = []);
     pool.push(item);
   }
 
   clear(): void {
-    for (const byKey of this.#scenes.values()) {
+    this.#scenes.clear(byKey => {
       for (const pool of byKey.values()) for (const item of pool) item.dispose();
-    }
-    this.#scenes.clear();
+    });
   }
 }
 
@@ -483,36 +483,15 @@ function releaseBatch(scene: Scene, batch: Batch): void {
 
 /** Largest ticked decal (tiles): MAGIC+1 sub11 grows to 3. */
 const DECAL_MAX_SCALE = 4;
-/** Ground decals waiting for reuse, by texture. They belong to the map: `reset` drops them. */
-const decalPools = new Map<string, TerrainDecal[]>();
-let decalSeq = 0;
-
-function acquireDecal(texture: string): TerrainDecal | null {
-  const world = Store.world;
-  if (!world) return null;
-  return decalPools.get(texture)?.pop() ?? new TerrainDecal(world, `fxTickedDecal${decalSeq++}`, texture, DECAL_MAX_SCALE);
-}
-
-function releaseDecal(texture: string, d: TerrainDecal): void {
-  d.hide();
-  let pool = decalPools.get(texture);
-  if (!pool) {
-    pool = [];
-    decalPools.set(texture, pool);
-  }
-  pool.push(d);
-}
-
+const decalPool = new DecalPool('fxTickedDecal');
 const decalLight: [number, number, number] = [0, 0, 0];
 
 class Fx implements TickedFx {
   readonly scene: Scene;
   readonly batches: Batch[] = [];
   readonly cards: Card[] = [];
-  readonly cardMats: StandardMaterial[] = [];
   readonly ribbons: RibbonMesh[] = [];
-  readonly decals: TerrainDecal[] = [];
-  readonly decalTex: string[] = [];
+  readonly decals: PooledDecal[] = [];
   used = 0;
   decalsUsed = 0;
 
@@ -536,11 +515,10 @@ class Fx implements TickedFx {
     const mat = additiveMaterial(this.scene, texture, colour);
     const i = this.used++;
     let card = this.cards[i];
-    if (!card || this.cardMats[i] !== mat) {
+    if (card?.material !== mat || card.isDisposed()) {
       if (card) releaseCard(this.scene, card);
       card = acquireCard(this.scene, mat);
       this.cards[i] = card;
-      this.cardMats[i] = mat;
     }
     card.position.set(x, y, z);
     card.scaling.set(w, h, 1);
@@ -572,24 +550,17 @@ class Fx implements TickedFx {
 
   decal(texture: string, colour: RGB, x: number, z: number, size: number, rotationDeg: number, lum = 1): void {
     const world = Store.world;
-    if (!world || size <= 0) return;
-    const i = this.decalsUsed;
-    let d: TerrainDecal | undefined = this.decals[i];
-    if (d && this.decalTex[i] !== texture) {
-      releaseDecal(this.decalTex[i], d);
-      d = undefined;
+    if (!world || world.scene !== this.scene || this.scene.isDisposed || size <= 0) return;
+    const i = this.decalsUsed++;
+    let slot = this.decals[i];
+    if (slot?.texture !== texture) {
+      slot?.release();
+      slot = this.decals[i] = decalPool.take(world, texture, DECAL_MAX_SCALE);
     }
-    if (!d) {
-      const fresh = acquireDecal(texture);
-      if (!fresh) return;
-      d = this.decals[i] = fresh;
-      this.decalTex[i] = texture;
-    }
-    this.decalsUsed++;
     decalLight[0] = colour[0] * lum;
     decalLight[1] = colour[1] * lum;
     decalLight[2] = colour[2] * lum;
-    d.draw(world, x, z, Math.min(size, DECAL_MAX_SCALE), rotationDeg, decalLight);
+    slot.decal.draw(world, x, z, Math.min(size, DECAL_MAX_SCALE), rotationDeg, decalLight);
   }
 
   drop(strip: TailStrip): void {
@@ -607,11 +578,8 @@ class Fx implements TickedFx {
 
   /** Drop the sprites and decals this tick did not ask for again. */
   trimSprites(): void {
-    while (this.cards.length > this.used) {
-      releaseCard(this.scene, this.cards.pop()!);
-      this.cardMats.pop();
-    }
-    while (this.decals.length > this.decalsUsed) releaseDecal(this.decalTex.pop()!, this.decals.pop()!);
+    while (this.cards.length > this.used) releaseCard(this.scene, this.cards.pop()!);
+    while (this.decals.length > this.decalsUsed) this.decals.pop()!.release();
   }
 
   commit(): void {
@@ -664,7 +632,5 @@ function spawn(scene: Scene, _at: Vector3, opts: TickedOptions): EffectHandle {
 export const tickedLayer = live.layer('ticked', spawn, () => {
   batchPool.clear();
   ribbonPool.clear();
-  // The decal meshes belong to the map that is going away.
-  for (const pool of decalPools.values()) for (const d of pool) d.dispose();
-  decalPools.clear();
+  decalPool.clear();
 });
