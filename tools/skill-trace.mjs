@@ -55,7 +55,7 @@ export function skillHarness(tier, options = {}) {
     inHellas:()=>false, ENUM_WORLD:label, Vector3: V, TEX: label, MODEL: options.models ?? label, PlayerAction: label, TWFlags: {}, SKILL_SOUNDS: {},
     Matrix:{RotationX:()=>matrix, RotationY:()=>matrix, RotationZ:()=>matrix},
     Quaternion:{FromRotationMatrix:()=>({toEulerAngles:V.Zero})},
-    RGBS: new Proxy({white:[1,1,1],steel:[0.8,0.8,0.8],ice:[0.55,0.75,1],arc:[0.75,0.85,1],
+    RGBS: new Proxy({white:[1,1,1],steel:[0.85,0.85,0.95],ice:[0.55,0.75,1],arc:[0.75,0.85,1],
       holy:[1,0.95,0.7],venom:[0.35,0.9,0.3],energy:[0.8,0.85,1]}, {
       get: (colors, k) => colors[k] ?? [0.4,0.6,0.9],
     }),
