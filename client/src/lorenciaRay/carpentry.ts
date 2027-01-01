@@ -1,3 +1,4 @@
+import { gardenPlots } from './gardens';
 import { wildflowers } from '../worldRay/border';
 import type { Shot } from './capture';
 import { wall, matchWalls, type Wall } from '../worldRay/facade';
@@ -109,7 +110,8 @@ export function refit(b: Joinery, draws: Shot['draws']) {
     1.83,
     1.91
   );
-  if (corners.every(Boolean)) {
+  // Keep the small original border only for a cropped, incomplete bed.
+  if (corners.every(Boolean) && !gardenPlots(draws).some((bed) => bed.name === 'south')) {
     for (const [i, [x, z, size, count]] of [
       [-0.39, -0.84, 0.8, 2],
       [0.01, -0.911, 1.06, 4],

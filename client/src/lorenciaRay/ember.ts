@@ -1,3 +1,4 @@
+import { dressGardens } from './gardens';
 import { dressFrontages } from './frontage';
 import { releaseReplaced } from '../worldRay/source';
 import { bindPbr } from '../worldRay/image';
@@ -199,6 +200,7 @@ export async function ember(
   const current = await moat(r, shot);
   await dressRoads(r, shot);
   const fixtures = await dressFrontages(r, shot);
+  await dressGardens(stage, shot);
   const replaced = await wilds(r, shot, stage.models, plan, stage.lobes);
   const reveal = await citadel(r, shot);
   const coals = fireside(r, rig);

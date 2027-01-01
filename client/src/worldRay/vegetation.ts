@@ -192,7 +192,9 @@ export async function spawnVegetation(
   scatter = false
 ) {
   const { plants, hidden } = plan;
-  if (!plants.length) return new Set<number>();
+  // A verified batch can be fully covered by another planting pass. In
+  // comparison mode the source models still need to be hidden in this case.
+  if (!plants.length && !hidden.size) return new Set<number>();
   // Select originals by their actual model handles. No reliance on renderer
   // spawn ordering and no changes to Babylon geometry, collisions or picking.
   const originals = new Set([...hidden].map((i) => models[i]));

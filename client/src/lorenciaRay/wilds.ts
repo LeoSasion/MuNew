@@ -1,3 +1,4 @@
+import { gardenPlots, inGarden } from './gardens';
 import type { Model, Renderer } from 'raysynapse';
 import type { Shot } from './capture';
 import { understory } from '../worldRay/grove';
@@ -81,6 +82,13 @@ export function woodland(draws: Draw[]) {
   if (!terrain) return { plants: [] as Plant[], hidden: new Set<number>() };
   const ground = forestFloor(terrain.positions);
   const plan = planVegetation(draws, ground, vegetation);
+  const beds = gardenPlots(draws);
+  if (beds.length) {
+    plan.plants = plan.plants.filter(({ species, transform: { position } }) => {
+      if ((species !== 'fern' && species !== 'thorn') || !Array.isArray(position)) return true;
+      return !inGarden(beds, position[0], position[1], position[2]);
+    });
+  }
   const map = terrain.paving?.moor;
   if (map?.length === side * side * STRIDE) {
     const obstacles = draws.filter(
