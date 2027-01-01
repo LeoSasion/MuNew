@@ -10,7 +10,7 @@ export type Footing = {
   // Horizontal outward unit normal. Absent for narrow vertical walls.
   outside?: readonly [number, number];
 };
-type Mesh = {
+export type SproutMesh = {
   positions: number[];
   normals: number[];
   colours: number[];
@@ -63,7 +63,7 @@ export function footings(p: Float32Array, indices: Uint32Array, ground: Ground) 
 function nearest(x: number, z: number, edges: readonly Footing[]) {
   let best = 1.85;
   let picked:
-    | { x: number; z: number; angle: number; distance: number; outside: Footing['outside'] }
+    | { x: number; z: number; angle: number; along: number; outside: Footing['outside'] }
     | undefined;
   for (const e of edges) {
     const t = clamp(((x - e.x) * e.dx + (z - e.z) * e.dz) / (e.dx * e.dx + e.dz * e.dz));
@@ -80,7 +80,12 @@ function nearest(x: number, z: number, edges: readonly Footing[]) {
       x: u,
       z: v,
       angle: Math.atan2(dz + turn * (out?.[1] ?? 0), dx + turn * (out?.[0] ?? 0)),
-      distance: d,
+
+      // Signed distance to the midpoint along the tangent, independent of edge winding.
+      along: out
+        ? ((-out[1] * e.dx + out[0] * e.dz > 0 ? 1 - t : t) - 0.5) * Math.hypot(e.dx, e.dz)
+        : 0,
+
       outside: out,
     };
     best = d;
@@ -95,7 +100,7 @@ export function rootSites(patch: Point[][], group: number, edges: readonly Footi
     x: number;
     z: number;
     angle: number;
-    span: number;
+    along: number;
     seed: number;
     outside: Footing['outside'];
   }[] = [];
@@ -117,7 +122,7 @@ export function rootSites(patch: Point[][], group: number, edges: readonly Footi
       x,
       z,
       angle: edge?.angle ?? Math.atan2(cz - z, cx - x),
-      span: edge ? Math.min(1.57, 0.77 + edge.distance * 0.62) : 0.91 + 0.39 * hash(seed, 51),
+      along: edge?.along ?? 0,
       seed,
       outside: edge?.outside,
     });
@@ -125,93 +130,108 @@ export function rootSites(patch: Point[][], group: number, edges: readonly Footi
   return sites;
 }
 
-// All coordinates are in metres. The central ribbon is continuous and
-// each blade has its own azimuth, inclination and petiole at a stem node.
-export function trail(mesh: Mesh, ground: Ground, root: ReturnType<typeof rootSites>[number]) {
+// One low, three-leaf sprig. The two upper atlas charts are reserved for walls.
+export function trail(
+  mesh: SproutMesh,
+  fans: SproutMesh,
+  ground: Ground,
+  root: ReturnType<typeof rootSites>[number]
+) {
   const { positions, normals, indices, uvs, colours } = mesh;
-  const { x, z, seed, angle, span } = root;
-  const turn = hash(seed, 67) < 0.5 ? -1 : 1;
-  for (let arm = 0; arm < 2; arm++) {
-    const count = arm ? 4 : 6;
-    const reach = arm ? span * 0.69 : span;
-    const bearing = angle + (arm ? turn * (0.59 + hash(seed, 77) * 0.57) : -0.19 * turn);
-    const phase = hash(seed, 70 + arm) * 6.28;
-    let px = x,
-      pz = z,
-      previous = -1;
-    for (let k = 0; k <= count; k++) {
-      const t = k / count,
-        id = k + arm * 27;
-      let a = bearing + 0.49 * Math.sin(t * 6.72 + phase) + 0.27 * (hash(seed, id) - 0.5);
-      // Keep a forking shoot on the exposed side. At an oblique
-      // footing the side branch may otherwise turn into the masonry.
-      if (k && root.outside) {
-        const [u, v] = root.outside;
-        const offset = (px - x) * u + (pz - z) * v;
-        const step = Math.cos(a) * u + Math.sin(a) * v;
-        if (offset + (step * reach) / count < 0.012) {
-          const turn = Math.cos(a) * v - Math.sin(a) * u;
-          a = Math.atan2(v, u) + (turn > 0 ? -1 : 1) * 1.38;
-        }
-      }
-      const dx = Math.cos(a),
-        dz = Math.sin(a);
-      if (k) {
-        px += (dx * reach) / count;
-        pz += (dz * reach) / count;
-      }
-      const h = ground(px, pz);
-      if (h === undefined || !Number.isFinite(h)) return false;
-      const py = h + (k ? 0.024 + 0.048 * hash(id, seed) * (1 - t * 0.6) : 0.009);
-      const at = positions.length / 3;
-      const radius = 0.011 - 0.006 * t;
-      for (const side of [-1, 1]) {
-        positions.push(px - side * dz * radius, py, pz + side * dx * radius);
-        normals.push(-0.6 * side * dz, 0.8, 0.6 * side * dx);
-        colours.push(0.86, 0.65, 0.32, 1);
-        uvs.push(0.25 + side * 0.012, 0.75 + 0.014 * (k % 2));
-      }
-      if (previous >= 0) indices.push(previous, previous + 1, at + 1, previous, at + 1, at);
-      previous = at;
-      const sign = k % 2 ? 1 : -1;
-      const blades = (k === 1 || k === 3) && !arm ? 2 : 1;
-      for (let b = 0; b < blades; b++) {
-        const key = id + 100 * b;
-        const theta =
-          a + (k === count ? 0.13 : sign * (b ? -1 : 1) * (0.65 + 0.87 * hash(seed, key + 90)));
-        const u = Math.cos(theta),
-          v = Math.sin(theta);
-        const size = (0.174 + 0.084 * hash(key + 30, seed)) * (1 - 0.41 * t * t) * (arm ? 0.87 : 1);
-        const lift = size * (0.21 + 0.49 * hash(seed, key + 163));
-        const tilt = 0.42 * (hash(key + 54, seed) - 0.5);
-        const width = size * (0.38 + 0.117 * hash(key + 85, seed));
-        const chart = hash(seed, key + 92) < 0.5 ? 0 : 1;
-        const start = positions.length / 3;
-        const pale = hash(seed, key + 71) * 0.24 + 0.13 * t;
-        for (const j of [0, 1, 2, 3]) {
-          const tip = j >= 2 ? 1 : 0,
-            side = j === 1 || j === 2 ? 1 : -1;
-          const qx = px + tip * u * size - side * width * v,
-            qz = pz + tip * v * size + side * width * u;
-          const base = ground(qx, qz);
-          if (base === undefined || !Number.isFinite(base)) return false;
-          const y = Math.max(
-            base + 0.008,
-            py + tip * lift + side * tilt * width * (tip ? 1 : 0.27)
-          );
-          positions.push(qx, y, qz);
-          const slope = tip ? 0.14 : -lift / size;
-          const nx = slope * u + (tilt - side * 0.29) * v,
-            nz = slope * v - (tilt - side * 0.29) * u;
-          const length = Math.hypot(nx, 1, nz);
-          normals.push(nx / length, 1 / length, nz / length);
-          const light = 0.73 + 0.2 * tip + pale * 0.3;
-          colours.push(clamp(light * (0.71 + pale)), clamp(light), light * (0.8 + 0.12 * t), 1);
-          uvs.push((chart + (side > 0 ? 0.99 : 0.01)) * 0.5, tip ? 0.51 : 0.985);
-        }
-        indices.push(start, start + 1, start + 2, start, start + 2, start + 3);
-      }
+  const { x, z, seed, angle, outside } = root;
+  const dir = outside ? Math.atan2(outside[1], outside[0]) : angle;
+  const side = hash(seed, 38) < 0.5 ? -1 : 1;
+  const span = 0.27 + 0.16 * hash(seed, 22);
+  const a = dir + side * (0.62 + 0.4 * hash(seed, 24));
+  const u = Math.cos(a),
+    v = Math.sin(a);
+  const lift = 0.031 + 0.021 * hash(seed, 12);
+  const base = ground(x, z);
+  if (base === undefined || !Number.isFinite(base)) return false;
+  const start = positions.length / 3;
+  for (let j = 0; j < 4; j++) {
+    const edge = j === 1 || j === 2 ? 1 : -1,
+      tip = j >= 2 ? 1 : 0;
+    const px = x + tip * span * u - edge * 0.38 * span * v,
+      pz = z + tip * span * v + edge * 0.38 * span * u;
+    const h = ground(px, pz);
+    if (h === undefined || !Number.isFinite(h)) return false;
+    positions.push(px, h + 0.009 + lift * tip, pz);
+    const nx = -u * 0.12 - edge * v * 0.28,
+      nz = -v * 0.12 + edge * u * 0.28;
+    const m = Math.hypot(nx, 1, nz);
+    normals.push(nx / m, 1 / m, nz / m);
+    const light = (0.86 + 0.14 * tip) * (0.91 + 0.09 * hash(seed, 56));
+    colours.push(0.83 * light, light, 0.94 * light, 1);
+    uvs.push(edge * side > 0 ? 0.495 : 0.005, tip ? 0.505 : 0.995);
+  }
+  indices.push(start, start + 1, start + 2, start, start + 2, start + 3);
+
+  // Two loose groups run along the footing. Offset each fan separately,
+  // keeping the crown above the ground even on a rising verge.
+  const tangent = outside ? (root.along < -0.126 ? -1 : 1) : side;
+  const dx = Math.cos(dir),
+    dz = Math.sin(dir);
+  const spacing = 0.154 + 0.107 * hash(seed, 61);
+  for (let k = 0; k < 6; k++) {
+    const second = k % 2;
+    const at = Math.floor(k / 2);
+    const shift = at === 0 ? 0 : at === 1 ? -0.048 : 0.089;
+    const drift =
+      tangent * ((second ? spacing : -0.022) + shift + 0.063 * (hash(seed, k + 201) - 0.5));
+    const out = 0.023 + 0.054 * hash(seed, k + 83) + (at === 2 ? 0.079 : 0);
+    const px = x + dx * out - dz * drift,
+      pz = z + dz * out + dx * drift;
+    const y = ground(px, pz);
+    if (y === undefined || !Number.isFinite(y)) return false;
+    const bearing =
+      dir + side * ((second ? 0.65 : -0.56) + at * 1.32 + hash(seed, 125 + k) * 0.84 - 0.42);
+    const scale = (0.87 + 0.37 * hash(seed, 31 + k)) * (at === 0 ? 1 : at === 1 ? 0.77 : 0.57);
+    if (!tuft(fans, ground, px, y, pz, bearing, scale, hash(seed, 141 + k))) return false;
+  }
+  return true;
+}
+
+// A fan fits inside a triangle. Cull back faces and use a second winding
+// with a sky-facing normal so shallow views never invert the sky lighting.
+function tuft(
+  mesh: SproutMesh,
+  ground: Ground,
+  x: number,
+  y: number,
+  z: number,
+  a: number,
+  scale: number,
+  tone: number
+) {
+  const { positions, indices, normals, colours, uvs } = mesh;
+  const u = Math.cos(a),
+    v = Math.sin(a),
+    lean = (0.023 + 0.11 * tone) * scale,
+    reach = (0.22 + 0.068 * tone) * scale;
+  const start = positions.length / 3;
+  for (const edge of [0, 1, -1]) {
+    const tip = Math.abs(edge);
+    const px = x + tip * lean * u - edge * reach * v,
+      pz = z + tip * lean * v + edge * reach * u;
+    const h = ground(px, pz);
+    if (h === undefined || !Number.isFinite(h)) return false;
+    // Sink the transparent atlas gutter. Leave visible blades touching the
+    // terrain even if a mip loses the bottom few texels of the stem.
+    const py = tip
+      ? Math.max(y + (0.239 + 0.038 * edge * (tone - 0.5)) * scale, h + 0.012)
+      : y - 0.012 * scale;
+    const light = (0.58 + 0.38 * tip) * (0.84 + 0.16 * tone);
+    for (const face of [1, -1]) {
+      const nx = -face * u * 0.34 - edge * v * 0.42,
+        nz = -face * v * 0.34 + edge * u * 0.42;
+      const d = Math.hypot(nx, 1, nz);
+      normals.push(nx / d, 1 / d, nz / d);
+      positions.push(px, py, pz);
+      colours.push(light * (0.76 + 0.22 * tone), light, light * (0.98 - 0.27 * tone), 1);
+      uvs.push(0.5 + (tone > 0.5 ? -1 : 1) * edge * 0.492, tip ? 0.008 : 0.992);
     }
   }
+  indices.push(start, start + 2, start + 4, start + 1, start + 5, start + 3);
   return true;
 }

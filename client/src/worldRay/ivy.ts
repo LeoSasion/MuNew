@@ -1,6 +1,6 @@
-import { rootSites, trail, type Footing } from './runners';
+import { rootSites, trail, type Footing, type SproutMesh } from './runners';
 import type { Renderer } from 'raysynapse';
-import { bindPbr } from './image';
+import { bindPbr, type PbrMaps } from './image';
 import { ivyAtlas } from './ivyAtlas';
 import { hash } from './material';
 import type { Ground } from './vegetation';
@@ -130,7 +130,8 @@ export function growIvy(
     indices: number[] = [],
     uvs: number[] = [],
     colours: number[] = [];
-  const mesh = { positions, normals, indices, uvs, colours };
+  const grass: SproutMesh = { positions: [], normals: [], indices: [], uvs: [], colours: [] };
+  const mesh = { positions, normals, indices, uvs, colours, grass };
   const stats = { ground: 0, wall: 0, buried: 0 };
   for (let start = 0; start < strips.length; start += perPatch) {
     const patch = strips.slice(start, start + perPatch),
@@ -138,7 +139,8 @@ export function growIvy(
     stats[kind]++;
     if (kind === 'buried') continue;
     if (kind === 'ground') {
-      for (const root of rootSites(patch, group, edges)) if (!trail(mesh, ground, root)) return;
+      for (const root of rootSites(patch, group, edges))
+        if (!trail(mesh, grass, ground, root)) return;
       continue;
     }
     // Allow the margins to overlap, but not two whole sprays in the
@@ -208,21 +210,54 @@ export function growIvy(
   return { mesh, stats };
 }
 
+// Only the lower right quadrant is needed by the grass draw.
+function grassMaps(maps: PbrMaps) {
+  const n = maps.width / 2;
+  const crop = (source: Uint8Array) => {
+    const dest = new Uint8Array(n * n * 4);
+    for (let j = 0; j < n; j++) {
+      const start = 4 * ((n + j) * maps.width + n);
+      dest.set(source.subarray(start, start + 4 * n), j * 4 * n);
+    }
+    return dest;
+  };
+  return {
+    width: n,
+    height: n,
+    rgba: crop(maps.rgba),
+    normal: crop(maps.normal),
+    orm: crop(maps.orm),
+  };
+}
+
 export async function plantIvy(
   r: Renderer,
   mesh: NonNullable<ReturnType<typeof growIvy>>['mesh'],
   name: string
 ) {
   if (!mesh.indices.length) return;
+  const { grass, ...leaves } = mesh;
   const m = r.createMesh({
-    ...mesh,
+    ...leaves,
     name,
     material: { doubleSided: true, roughness: 1, cutoff: 0.32 },
   });
+  let fan: typeof m | undefined;
   try {
-    await bindPbr(m, ivyAtlas());
+    const atlas = ivyAtlas();
+    await bindPbr(m, atlas);
+    if (grass.indices.length) {
+      fan = r.createMesh({
+        ...grass,
+        name: name + ' / grass',
+        material: { doubleSided: false, roughness: 1, cutoff: 0.27 },
+      });
+      await bindPbr(fan, grassMaps(atlas));
+      r.spawn(fan, { pickable: false });
+    }
     return r.spawn(m, { pickable: false });
   } catch (error) {
+    fan?.unload();
     m.unload();
     throw error;
   }

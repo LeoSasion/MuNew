@@ -4,7 +4,19 @@ import { partitionGround, type GroundDraw } from '../worldRay/ground';
 import { hash, variation, tileNormals } from '../worldRay/material';
 import { spawnGroundDetail, type GroundDetail } from '../worldRay/detail';
 
+// Map coordinates use positive rows. Fade out before the boundary of the
+// reserved tiles, even with three texels of padding at the lowest density.
+export const wellApron = {
+  cell: (x: number, z: number) => x >= 141 && x < 153 && z >= 110 && z < 119,
+  cover(x: number, z: number, noise: number) {
+    const d = Math.hypot((x - 146.9) / 5.7, (z - 116.35) / 6.1);
+    const inner = fade((1 - d + (noise - 0.5) * 0.14) * 3.1);
+    const rim = Math.min(x - 141, 153 - x, z - 110, 119 - z);
+    return inner * fade((rim - 0.2) * 1.5);
+  },
+};
 const forest: GroundDetail = {
+  soil: wellApron,
   layers: [0, 1],
   span: 12,
   tint: [119, 119, 103],

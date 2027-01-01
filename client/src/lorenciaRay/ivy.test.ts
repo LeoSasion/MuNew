@@ -57,20 +57,44 @@ const floor = {
   ),
   terrain: {},
 } as Draw;
-it('keeps patch placement stable across batching and orients each leaf and stem above terrain', () => {
+it('keeps patch placement stable across batching and orients each sprig and grass fan above terrain', () => {
   const draw = ivy(1.65, 20, 1.2),
     original = draw.positions.slice();
   const a = lorenciaIvy([draw], ground)!;
   const b = lorenciaIvy([ivy(2.2, 20, 1.2), draw], ground)!;
   const m = a.mesh;
-  expect(m.positions.length / 3).toBe(5 * 80);
-  expect(m.indices.length / 3).toBe(5 * 48);
-  expect(m.uvs.length).toBe(5 * 80 * 2);
-  expect(m.colours.length).toBe(5 * 80 * 4);
+  expect(m.positions.length / 3).toBe(5 * 4);
+  expect(m.indices.length / 3).toBe(5 * 2);
+  expect(m.uvs.length).toBe(5 * 4 * 2);
+  expect(m.colours.length).toBe(5 * 4 * 4);
   expect(m.uvs.every((v) => v > 0 && v < 1)).toBe(true);
   expect(m.colours.every((v) => v >= 0 && v <= 1)).toBe(true);
   expect(b.mesh.positions.slice(-m.positions.length)).toEqual(m.positions);
   expect(b.mesh.uvs.slice(-m.uvs.length)).toEqual(m.uvs);
+  const fans = m.grass;
+  expect(fans.positions.length / 3).toBe(5 * 6 * 6);
+  expect(fans.indices.length / 3).toBe(5 * 6 * 2);
+  expect(fans.uvs.every((v) => v > 0 && v < 1)).toBe(true);
+  expect(b.mesh.grass).toEqual(fans);
+  for (let j = 0; j < fans.indices.length; j += 6) {
+    const [a, b, c, d, e, f] = fans.indices.slice(j, j + 6);
+    for (const [p, q] of [
+      [a, d],
+      [b, f],
+      [c, e],
+    ]) {
+      expect(fans.positions.slice(p * 3, p * 3 + 3)).toEqual(
+        fans.positions.slice(q * 3, q * 3 + 3)
+      );
+      for (const index of [p, q]) {
+        expect(fans.normals[index * 3 + 1]).toBeGreaterThan(0);
+        expect(Math.hypot(...fans.normals.slice(index * 3, index * 3 + 3))).toBeCloseTo(1, 6);
+      }
+    }
+    expect(fans.positions[a * 3 + 1]).toBeLessThan(1.65);
+    expect(fans.positions[a * 3 + 1]).toBeGreaterThan(1.63);
+    expect(fans.positions[b * 3 + 1]).toBeGreaterThan(fans.positions[a * 3 + 1]);
+  }
   expect(draw.positions).toEqual(original);
   expect(b.stats).toEqual({ wall: 1, ground: 1, buried: 0 });
   expect(
@@ -93,11 +117,12 @@ it('keeps patch placement stable across batching and orients each leaf and stem 
 it('merges coincident roots without losing a suspended patch', () => {
   const clustered = lorenciaIvy([ivy()], ground)!.mesh;
   const pair = lorenciaIvy([ivy(), ivy(2.4)], ground)!.mesh;
-  expect(clustered.indices.length).toBeGreaterThanOrEqual(12);
-  expect(clustered.indices.length).toBeLessThan(20 * 12);
+  expect(clustered.grass.indices.length).toBe(6 * 6);
+  expect(pair.grass).toEqual(clustered.grass);
   const suspended = lorenciaIvy([ivy(2.4)], ground)!.mesh;
   expect(pair.indices.length).toBe(clustered.indices.length + suspended.indices.length);
-  expect(clustered.indices.length / 3).toBe(48);
+  expect(clustered.indices.length / 3).toBe(2);
+  expect(suspended.grass.indices).toHaveLength(0);
 });
 it('only discards buried runners when all supporting terrain is known', () => {
   const draw = ivy(-0.1);
@@ -137,7 +162,7 @@ it('leaves partial, transformed, unrelated or unsupported materials untouched as
     expect(lorenciaIvy([broken], ground)).toBeUndefined();
   }
 });
-it('preserves source indices and builds one nonpickable batch for both S6 surfaces', async () => {
+it('preserves source indices and batches nonpickable ivy and grass separately', async () => {
   vi.stubGlobal('ImageData', class {});
   try {
     const draws = [floor, ivy(), ivy(2.1)],
@@ -154,9 +179,16 @@ it('preserves source indices and builds one nonpickable batch for both S6 surfac
     await populate(stage, { draws: [{ name: 'ground' } as Draw, ...draws.slice(1)] }, plan.hidden);
     expect(stage.models.slice(1)).toEqual([undefined, undefined]);
     await wilds(stage.renderer, { draws } as Shot, stage.models, plan);
-    expect(createMesh).toHaveBeenCalledTimes(2);
+    expect(createMesh).toHaveBeenCalledTimes(3);
+    expect(createMesh).toHaveBeenLastCalledWith(
+      expect.objectContaining({ material: expect.objectContaining({ doubleSided: false }) })
+    );
+    expect(spawn.mock.calls[2][1].pickable).toBe(false);
     expect(spawn.mock.calls[1][1].pickable).toBe(false);
     expect(setTexture.mock.calls.map((v) => v[2] ?? 'colour')).toEqual([
+      'colour',
+      'normal',
+      'surface',
       'colour',
       'normal',
       'surface',
@@ -170,27 +202,28 @@ it('preserves source indices and builds one nonpickable batch for both S6 surfac
     vi.unstubAllGlobals();
   }
 });
-it('unloads a failed upload and never spawns partial ivy', async () => {
+it.each([1, 2])('unloads every mesh after failure in upload %i', async (failAt) => {
   vi.stubGlobal('ImageData', class {});
   try {
     const unload = vi.fn(),
       spawn = vi.fn(),
-      setTexture = vi
-        .fn()
-        .mockResolvedValueOnce(undefined)
-        .mockRejectedValueOnce(Error('texture upload'));
-    const r = { createMesh: () => ({ unload, setTexture }), spawn } as unknown as Renderer;
+      setTexture = vi.fn().mockRejectedValue(Error('texture upload'));
+    let created = 0;
+    const r = {
+      createMesh: () => ({ unload, setTexture: ++created === failAt ? setTexture : vi.fn() }),
+      spawn,
+    } as unknown as Renderer;
     await expect(plantIvy(r, lorenciaIvy([ivy()], ground)!.mesh, 'ivy')).rejects.toThrow(
       'texture upload'
     );
-    expect(unload).toHaveBeenCalledTimes(1);
+    expect(unload).toHaveBeenCalledTimes(failAt);
     expect(spawn).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }
 });
 
-it('roots a pair of continuous stems on the outside edge of a static stone lip', () => {
+it('roots the short ivy and six grass fans on the outside edge of a static stone lip', () => {
   const rim = {
     name: 'joint',
     positions: Float32Array.of(140, 1.65, -128, 140, 1.65, -125, 139.8, 1.9, -127),
@@ -201,15 +234,17 @@ it('roots a pair of continuous stems on the outside edge of a static stone lip',
   expect(a.positions).toEqual(b.positions);
   const center = (v: number, k: number) =>
     (a.positions[3 * v + k] + a.positions[3 * v + 3 + k]) * 0.5;
-  for (const start of [0, 50]) {
-    expect(center(start, 0)).toBeCloseTo(140, 6);
-    expect(center(start, 1)).toBeCloseTo(1.659, 6);
-    expect(center(start, 2)).toBeCloseTo(center(0, 2), 6);
-    expect(center(start + 6, 0)).toBeGreaterThan(140);
-  }
-  // The second pair of stem vertices is shared across two segments.
-  expect(a.indices.slice(6, 12)).toEqual([0, 1, 7, 0, 7, 6]);
-  expect(a.indices.slice(24, 30)).toEqual([6, 7, 17, 6, 17, 16]);
+
+  expect(center(0, 0)).toBeCloseTo(140, 6);
+  expect(center(0, 1)).toBeCloseTo(1.659, 6);
+  expect(center(2, 0)).toBeGreaterThan(140);
+  expect(center(2, 1)).toBeGreaterThan(center(0, 1));
+  expect(a.grass.positions).toEqual(b.grass.positions);
+  expect(a.grass.positions.length).toBe(6 * 6 * 3);
+  for (let k = 0; k < a.grass.positions.length; k += 18)
+    expect(a.grass.positions[k]).toBeGreaterThan(140);
+  expect(a.indices).toEqual([0, 1, 2, 0, 2, 3]);
+  expect(Math.abs(center(2, 2) - center(0, 2))).toBeLessThan(0.43);
   const bare = lorenciaIvy([ivy()], ground)!.mesh;
   for (const surface of [{ character: true }, { blended: true }]) {
     const hidden = lorenciaIvy(

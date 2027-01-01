@@ -8,6 +8,7 @@ import {
   type partitionGround,
 } from './ground';
 import type { PbrMaps } from './image';
+import { dampEarth } from './soil';
 import { clamp, ease, frac, hash, slope } from './material';
 
 type Mesh = NonNullable<ReturnType<typeof partitionGround>>['land'];
@@ -182,7 +183,7 @@ export function roadAtlas(
     const a = layers[k],
       b = layers[k + 1];
     if (
-      (path(a) || path(b)) &&
+      (path(a) || path(b) || ground.soil?.cell(x, z)) &&
       valid(a) &&
       (valid(b) || b === 255) &&
       solid(src.positions, 12 * i) &&
@@ -204,8 +205,10 @@ export function roadAtlas(
     const i = 8 * cell;
     const u = Math.abs(src.uvs[i + 4] - src.uvs[i]) * atlas.width,
       v = Math.abs(src.uvs[i + 5] - src.uvs[i + 1]) * atlas.height;
-    if (near === density || Math.max(u, v) <= density + 0.01) return 0;
+    if (near === density) return 0;
     if (Math.min(u, v) > density + 0.01) return 2;
+    if (ground.soil?.cell(src.positions[12 * cell], -src.positions[12 * cell + 2])) return 1;
+    if (Math.max(u, v) <= density + 0.01) return 0;
     const k = STRIDE * (src.positions[12 * cell] - SIDE * src.positions[12 * cell + 2]);
     const a = layers[k],
       b = layers[k + 1];
@@ -245,6 +248,7 @@ export function roadAtlas(
   for (let i = 0; i < road.length; i++) {
     const x0 = mesh.positions[i * 12],
       z0 = -mesh.positions[i * 12 + 2];
+    const soil = ground.soil?.cell(x0, z0) ? ground.soil : undefined;
     const cornerIndex = x0 + (SIDE + 1) * z0;
     const group = ranks[i] >= threshold ? focus : regular;
     const { cols, pitch } = group,
@@ -409,13 +413,23 @@ export function roadAtlas(
             12 * flake) *
           (1 - 0.37 * seam - 0.17 * wet - 0.058 * film - 0.11 * fringe - 0.32 * split) *
           shade;
+        // Use one metric relief field on both the exposed ground and its
+        // transition into paving. Solid stone keeps its own rain and finish.
+        const contact = sample(atlas.orm, source, stride, step, tx, tz);
+        const amount = soil && weight < 1 ? soil.cover(x, z, 0.56 * broad + 0.44 * clod) : 0;
+        const earth =
+          amount > 0
+            ? dampEarth(x, z, broad, clod, grit, sand, chipNoise, hold, contact / 255)
+            : undefined;
+        const fraction = amount * (1 - weight);
         const warmth = (hash(col + 77, row + 24) - 0.5) * 15 + 4 - 4 * wet;
         for (let c = 0; c < 3; c++) {
           const worldTint =
             u > v
               ? tint[c] * (1 - u) + tint[3 + c] * (u - v) + tint[6 + c] * v
               : tint[c] * (1 - v) + tint[9 + c] * (v - u) + tint[6 + c] * u;
-          const forest = field.rgba[fieldIndex + c] * Math.sqrt(clamp(worldTint));
+          let forest = field.rgba[fieldIndex + c] * Math.sqrt(clamp(worldTint));
+          if (earth) forest += amount * (earth.rgb[c] - forest);
           const colour = stone + (c === 0 ? warmth : c === 1 ? 10 * moss : -warmth - 13 * moss);
           const original = c === 0 ? red : c === 1 ? green : blue;
           const roadValue = 0.81 * colour + 0.19 * original;
@@ -423,7 +437,6 @@ export function roadAtlas(
             (1 - edge) * original + edge * (roadValue * weight + forest * (1 - weight))
           );
         }
-        const contact = sample(atlas.orm, source, stride, step, tx, tz);
         const ao = clamp(
           (0.99 - (1 - 0.42 * film) * (0.35 * seam + 0.17 * split + 0.13 * flake) - 0.12 * fringe) *
             (0.37 + (0.63 * contact) / 255)
@@ -438,21 +451,31 @@ export function roadAtlas(
           0.062 * flake;
         const rough = clamp(substrate * (1 - film) + film * (0.137 + 0.046 * (chipNoise - 0.5)));
         orm[dst] = channel(
-          (1 - edge) * contact + edge * (255 * ao * weight + (1 - weight) * field.orm[fieldIndex])
+          (1 - edge) * contact +
+            edge *
+              (255 * ao * weight +
+                (1 - weight) * field.orm[fieldIndex] +
+                (earth ? fraction * (earth.ao - field.orm[fieldIndex]) : 0))
         );
         orm[dst + 1] = channel(
           (1 - edge) * sample(atlas.orm, source + 1, stride, step, tx, tz) +
-            edge * (255 * rough * weight + (1 - weight) * field.orm[fieldIndex + 1])
+            edge *
+              (255 * rough * weight +
+                (1 - weight) * field.orm[fieldIndex + 1] +
+                (earth ? fraction * (earth.rough - field.orm[fieldIndex + 1]) : 0))
         );
         rgba[dst + 3] = orm[dst + 3] = 255;
         // Attenuate the derivative, not the input height: otherwise
         // differentiating the water mask produces a raised shoreline.
-        level[pos] = bed;
-        mix[pos] = weight * edge * (1 - 0.982 * film);
+        level[pos] = earth ? bed * weight + earth.height * (1 - weight) : bed;
+        mix[pos] =
+          edge * (weight * (1 - 0.982 * film) + (earth ? fraction * (1 - 0.94 * earth.pool) : 0));
         for (let c = 0; c < 2; c++)
           normal[dst + c] = channel(
             (1 - edge) * sample(atlas.normal, source + c, stride, step, tx, tz) +
-              edge * (weight * 127.5 + (1 - weight) * field.normal[fieldIndex + c])
+              edge *
+                ((weight + fraction) * 127.5 +
+                  (1 - weight - fraction) * field.normal[fieldIndex + c])
           );
       }
     for (let j = 0; j < pitch; j++)

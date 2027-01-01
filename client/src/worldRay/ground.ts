@@ -87,7 +87,15 @@ export type GroundDraw = {
   paving?: { width: number; height: number; moor?: Uint8Array; uvs: Float32Array };
 };
 
+// Map-specific cells with a unique earth surface need a place on the
+// packed road atlas, including unpaved cells bordering a mixed verge.
+export type SoilPatch = {
+  cell: (x: number, z: number) => boolean;
+  cover: (x: number, z: number, noise: number) => number;
+};
+
 export type GroundProfile = {
+  soil?: SoilPatch;
   /** Only cells whose base and any overlay are in this set can be replaced. */
   layers: readonly number[];
   /** Width of one repeat in world metres. */
@@ -128,7 +136,7 @@ export function cornerTint(
 export function partitionGround(
   d: GroundDraw,
   rgb: Uint8Array,
-  { layers, span, tint }: GroundProfile
+  { layers, span, tint, soil }: GroundProfile
 ) {
   const a = d.paving,
     map = a?.moor;
@@ -156,6 +164,7 @@ export function partitionGround(
   const detailCells: number[] = [],
     other: number[] = [];
 
+  let localSoil = false;
   for (let i = 0; i < p.length; i += 12) {
     const tile = tileAt(p, i);
     if (tile < 0) return;
@@ -164,9 +173,11 @@ export function partitionGround(
       overlay = map[cell + 1];
     const field =
       solid(p, i) && layers.includes(base) && (overlay === 255 || layers.includes(overlay));
-    (field ? detailCells : other).push(i / 3);
+    const patch = field && soil?.cell(p[i], -p[i + 2]);
+    if (patch) localSoil = true;
+    (field && !patch ? detailCells : other).push(i / 3);
   }
-  if (!detailCells.length || !other.length) return;
+  if ((!detailCells.length && !localSoil) || !other.length) return;
   const batch = (ids: number[], detail: boolean) => {
     const positions = new Float32Array(ids.length * 12),
       normals = new Float32Array(positions.length),

@@ -23,14 +23,16 @@ export async function spawnGroundDetail(
   const parts = partitionGround(d, rgb, profile);
   if (!parts) return;
   const material = { roughness: 1, metallic: 1, doubleSided: true };
-  const m = r.createMesh({
-    ...parts.floor,
-    name: profile.detailName,
-    material: { ...material },
-  });
   const field = profile.makeTexture(profile.span);
-  await bindPbr(m, field);
-  r.spawn(m);
+  if (parts.floor.indices.length) {
+    const m = r.createMesh({
+      ...parts.floor,
+      name: profile.detailName,
+      material: { ...material },
+    });
+    await bindPbr(m, field);
+    r.spawn(m);
+  }
   let remaining = parts.land;
   if (profile.road && atlas && d.paving?.moor) {
     const road = roadAtlas(parts.land, d.paving.moor, atlas, field, profile, profile.road);
