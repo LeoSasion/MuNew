@@ -9,7 +9,8 @@ import { highlands } from './ridges';
 import { lightQuays } from './quay';
 import { causeways } from './causeway';
 import { banks } from './pall';
-import { wilds, type woodland } from './wilds';
+import { createStandVisibility } from '../worldRay/standVisibility';
+import { wilds, woodland } from './wilds';
 import { citadel } from './citadel';
 import { harvest } from './harvest';
 import { vintage } from './vintage';
@@ -201,7 +202,10 @@ export async function ember(
   await dressRoads(r, shot);
   const fixtures = await dressFrontages(r, shot);
   await dressGardens(stage, shot);
-  const replaced = await wilds(r, shot, stage.models, plan, stage.lobes);
+  const woods = plan ?? woodland(shot.draws);
+  const stands = createStandVisibility(r, woods.plants);
+  const replaced = await wilds(r, shot, stage.models, woods, stage.lobes, stands);
+  stands.update();
   const reveal = await citadel(r, shot);
   const coals = fireside(r, rig);
   const tavern = lantern(stage, shot, rig);
@@ -211,6 +215,7 @@ export async function ember(
   releaseReplaced(stage, shot, replaced);
   releaseReplaced(stage, shot, fixtures);
   const flicker = (dt: number) => {
+    stands.update();
     reveal();
     current?.(dt);
     coals(dt);

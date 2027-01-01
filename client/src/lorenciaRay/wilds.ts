@@ -1,3 +1,6 @@
+import { lorenciaIvy } from './ivy';
+import { plantIvy } from '../worldRay/ivy';
+import type { createStandVisibility } from '../worldRay/standVisibility';
 import { canScatterLeaves } from '../worldRay/leaf';
 import { gardenPlots, inGarden } from './gardens';
 import type { Model, Renderer } from 'raysynapse';
@@ -17,8 +20,8 @@ export { variations } from '../worldRay/vegetation';
 
 const clamp = (s: number) => Math.max(0.58, Math.min(1.24, s));
 
-// Only Lorencia's verified S6 surfaces and proportions. Keep sloping ivy,
-// fallen logs, the tavern interior and unknown material packs untouched.
+// Only Lorencia's verified S6 surfaces and proportions. Keep fallen logs,
+// the tavern interior and unknown material packs untouched.
 const vegetation: VegetationProfile = {
   accept: ({ x, z, height, spread }, stride) =>
     spread > 0.1 &&
@@ -78,7 +81,9 @@ const vegetation: VegetationProfile = {
   ],
 };
 
-export function woodland(draws: Draw[]) {
+type Woods = { plants: Plant[]; hidden: Set<number>; ivy?: ReturnType<typeof lorenciaIvy> };
+
+export function woodland(draws: Draw[]): Woods {
   const terrain = draws.find((d) => d.terrain);
   if (!terrain) return { plants: [] as Plant[], hidden: new Set<number>() };
   const ground = forestFloor(terrain.positions);
@@ -109,7 +114,9 @@ export function woodland(draws: Draw[]) {
       allowed: (x, y, z) => y >= 0.95 && y <= 2.48 && !(x > 104 && x < 161 && z < -102 && z > -161),
     });
   }
-  return plan;
+  const ivy = lorenciaIvy(draws, ground);
+  if (ivy) for (const index of ivy.ids) plan.hidden.add(index);
+  return { ...plan, ivy };
 }
 
 export async function wilds(
@@ -117,8 +124,10 @@ export async function wilds(
   shot: Shot,
   models: readonly (Model | undefined)[],
   plan = woodland(shot.draws),
-  lobes = false
+  lobes = false,
+  visibility?: ReturnType<typeof createStandVisibility>
 ) {
   const scatter = canScatterLeaves(lobes, r.stats?.programs);
-  return spawnVegetation(r, models, plan, 'Lorencia', scatter);
+  if (plan.ivy) await plantIvy(r, plan.ivy.mesh, 'Lorencia / ivy');
+  return spawnVegetation(r, models, plan, 'Lorencia', scatter, visibility);
 }

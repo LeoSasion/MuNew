@@ -189,7 +189,8 @@ export async function spawnVegetation(
   models: readonly (Model | undefined)[],
   plan: ReturnType<typeof planVegetation>,
   label: string,
-  scatter = false
+  scatter = false,
+  visibility?: { add(index: number, object: { visible: boolean }): void }
 ) {
   const { plants, hidden } = plan;
   // A verified batch can be fully covered by another planting pass. In
@@ -202,7 +203,7 @@ export async function spawnVegetation(
   const barkMap = bark();
   const foliage = new Map<Species, ReturnType<typeof shoots> & { thickness?: Uint8Array }>();
   const library = new Map<string, Model[]>();
-  for (const { species, variant, transform } of plants) {
+  for (const [i, { species, variant, transform }] of plants.entries()) {
     const key = species + ' ' + variant;
     let parts = library.get(key);
     if (!parts) {
@@ -246,7 +247,10 @@ export async function spawnVegetation(
       }
       library.set(key, parts);
     }
-    for (const part of parts) r.spawn(part, transform);
+    for (const part of parts) {
+      const object = r.spawn(part, transform);
+      visibility?.add(i, object);
+    }
   }
   for (const original of sources) original.visible = false;
   return hidden;
