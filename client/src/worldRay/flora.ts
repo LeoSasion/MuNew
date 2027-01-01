@@ -1,3 +1,5 @@
+import { fernFrond } from './fern';
+
 // Local-space plants. Each cultivar is uploaded once and instanced across the map.
 export type Species = 'pine' | 'oak' | 'thorn' | 'fern' | 'sedge' | 'stump';
 type V = [number, number, number];
@@ -96,7 +98,8 @@ export function grow(species: Species, variant: number) {
   ) {
     // The scythe-like bend and torsion of the tip are independent of the
     // growth RNG so changes to the leaf mesh leave the woody skeleton alone.
-    const pine = species === 'pine';
+    const pine = species === 'pine',
+      fern = species === 'fern';
     const curl = Math.sin(11 * a + p[1] * 5) * run * (pine ? 0.19 : 0.11);
     const segments = pine ? 2 : 3;
     const across = radial(a + Math.PI / 2, 0, 1);
@@ -104,7 +107,9 @@ export function grow(species: Species, variant: number) {
       const t = j / segments,
         y = rise * t + bow * (4 * t * (1 - t));
       const center = add(add(p, radial(a, y, run * t)), across, curl * t * t);
-      const roll = tilt + (pine ? (t - 0.5) * Math.sin(a * 9) * 0.86 : 0);
+      const roll =
+        tilt +
+        (pine ? (t - 0.5) * Math.sin(a * 9) * 0.86 : fern ? Math.sin(a * 4 + t * 3) * 0.39 * t : 0);
       const edge = radial(a + Math.PI / 2, Math.sin(roll), Math.cos(roll));
       const tangent = add(radial(a, rise + 4 * bow * (1 - 2 * t), run), across, 2 * curl * t);
       // Bend shading normals around a spray of needles, rather than shading
@@ -112,7 +117,9 @@ export function grow(species: Species, variant: number) {
       const normal = unit(
         add(cross(edge, tangent), [0, 1, 0], (pine ? 0.62 : 0.31) * Math.hypot(run, rise))
       );
-      const c = Math.min(1, (0.47 + t * 0.63) * light);
+      const c = fern
+        ? Math.min(0.96, (0.59 + 0.33 * t) * light)
+        : Math.min(1, (0.47 + t * 0.63) * light);
       const profile = pine ? 0.87 + 0.1 * Math.sin(Math.PI * t) - 0.35 * t : 1 - 0.54 * t;
       for (const side of [-1, 1]) {
         leaves.positions.push(...add(center, edge, side * width * profile));
@@ -413,7 +420,7 @@ export function grow(species: Species, variant: number) {
         a,
         run,
         rise,
-        fern ? 0.09 + (0.11 + 0.1 * random()) * t : 0.036,
+        fern ? 0.08 + (0.1 + 0.075 * random()) * t : 0.036,
         fern ? 0.119 + random() * 0.083 : 0.134,
         random() * 0.88 - 0.44,
         0.77 + random() * 0.57
@@ -425,7 +432,8 @@ export function grow(species: Species, variant: number) {
 
 // Draw a branch into a transparent mask with tapered strokes. The branch
 // runs in +V. Empty texels carry a leaf colour for mip and edge filtering.
-export function shoots(species: Species) {
+export function shoots(species: Species): { n: number; rgba: Uint8Array; normal?: Uint8Array } {
+  if (species === 'fern') return fernFrond();
   const n = 256,
     rgba = new Uint8Array(n * n * 4);
   const rng = dice(907);

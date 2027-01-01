@@ -134,7 +134,12 @@ export function place(
       position: [x, y, z],
       rotation: [0, Math.sin(yaw), 0, Math.cos(yaw)],
       scale: [width, size, width],
-      tint: [light + 0.33 * hue, light + 0.11 * dry, light - 0.16 * hue],
+      // Dry patches can turn fern pinnae yellow under warm lamps.
+      // Limit their shift without changing the neighbouring sedges.
+      tint:
+        species === 'fern'
+          ? [0.94 + 0.11 * hue, 0.94 + (light - 1) * 0.48, 1.01 - 0.085 * hue]
+          : [light + 0.33 * hue, light + 0.11 * dry, light - 0.16 * hue],
       pickable: false,
     },
   });
@@ -240,8 +245,9 @@ export async function spawnVegetation(
               : undefined,
           });
         }
-        const { rgba, n, thickness } = foliage.get(species)!;
+        const { rgba, n, normal, thickness } = foliage.get(species)!;
         await m.setTexture('surface', image(rgba, n, n));
+        if (normal) await m.setTexture('surface', image(normal, n, n), 'normal');
         if (thickness) await m.setTexture('surface', image(thickness, n, n), 'scatter');
         parts.push(m);
       }

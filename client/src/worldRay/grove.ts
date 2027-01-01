@@ -1,6 +1,6 @@
 import { dice } from './flora';
 import { coverage, SIDE, STRIDE } from './ground';
-import { variation } from './material';
+import { clamp, ease, variation } from './material';
 import { place, seedAt, type Ground, type Plant } from './vegetation';
 
 type Mesh = { positions: Float32Array; indices: Uint32Array };
@@ -11,6 +11,45 @@ type Cover = {
   maxStep: number;
   seed: number;
 };
+
+function components(v: NonNullable<Plant['transform']['position']>) {
+  return 'x' in v ? ([v.x, v.y, v.z] as const) : v;
+}
+
+// A cooler green understory stays legible beneath the canopy. Resolve this
+// once on the complete planting plan, before any view-dependent culling.
+// Use the strongest canopy only so overlapping trees never stack gains.
+export function canopyFerns(plants: Plant[]) {
+  const trees = [];
+  for (const { species, transform } of plants) {
+    if (species !== 'pine' && species !== 'oak') continue;
+    const { position, scale = 1 } = transform;
+    if (!position) continue;
+    const [sx, height, sz] = typeof scale === 'number' ? [scale, scale, scale] : components(scale);
+    const width = Math.max(sx, sz);
+    if (width > 0 && height > 0) trees.push({ q: components(position), width, height });
+  }
+  for (const plant of plants) {
+    if (plant.species !== 'fern') continue;
+    const { position, tint } = plant.transform;
+    if (!position || !tint) continue;
+    const p = components(position);
+    let cover = 0;
+    for (const { q, width, height } of trees) {
+      if (p[1] < q[1] - 1 || p[1] > q[1] + 3 * height) continue;
+      const d = Math.hypot(p[0] - q[0], p[2] - q[2]) / width;
+      cover = Math.max(cover, ease(clamp((5.2 - d) / 2.75)));
+      if (cover === 1) break;
+    }
+    if (cover > 0) {
+      const [r, g, b] = components(tint);
+      plant.transform = {
+        ...plant.transform,
+        tint: [r * (1 + 0.53 * cover), g * (1 + 0.83 * cover), b * (1 + 0.69 * cover)],
+      };
+    }
+  }
+}
 
 // Stamp projected triangle bounds at quarter-metre resolution, never an
 // entire batched mesh's extent. A single batch can span the whole world.

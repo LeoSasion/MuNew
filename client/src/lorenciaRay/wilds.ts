@@ -5,7 +5,7 @@ import { canScatterLeaves } from '../worldRay/leaf';
 import { gardenPlots, inGarden } from './gardens';
 import type { Model, Renderer } from 'raysynapse';
 import type { Shot } from './capture';
-import { understory } from '../worldRay/grove';
+import { canopyFerns, understory } from '../worldRay/grove';
 import { SIDE as side, STRIDE, forestFloor } from '../worldRay/ground';
 import {
   planVegetation,
@@ -114,6 +114,7 @@ export function woodland(draws: Draw[]): Woods {
       allowed: (x, y, z) => y >= 0.95 && y <= 2.48 && !(x > 104 && x < 161 && z < -102 && z > -161),
     });
   }
+  canopyFerns(plan.plants);
   const ivy = lorenciaIvy(draws, ground);
   if (ivy) for (const index of ivy.ids) plan.hidden.add(index);
   return { ...plan, ivy };

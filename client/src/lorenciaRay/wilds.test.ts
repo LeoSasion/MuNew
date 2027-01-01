@@ -288,7 +288,9 @@ it('binds the thin leaf map only when the reserved lobe programs are available',
         { hidden: new Set<number>(), plants: [{ species: 'fern', variant: 0, transform: {} }] },
         reserved
       );
-      expect(setTexture.mock.calls.some((args) => args[2] === 'scatter')).toBe(expected);
+      expect(setTexture.mock.calls.map((args) => args[2] ?? 'colour')).toEqual(
+        expected ? ['colour', 'normal', 'scatter'] : ['colour', 'normal']
+      );
       expect(r.spawn).toHaveBeenCalled();
     }
   } finally {

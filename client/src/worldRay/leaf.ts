@@ -18,7 +18,8 @@ export function foliageMaterial(
   const pine = species === 'pine',
     grass = species === 'sedge';
   const base = {
-    roughness: species === 'stump' ? 0.84 : pine ? 0.51 : grass ? 0.56 : 0.59,
+    roughness:
+      species === 'stump' ? 0.84 : pine ? 0.51 : grass ? 0.56 : species === 'fern' ? 0.69 : 0.59,
     cutoff: pine ? 0.29 : 0.32,
     doubleSided: true,
   };
@@ -26,7 +27,7 @@ export function foliageMaterial(
   return {
     ...base,
     lobes: {
-      scatter: pine ? 0.47 : grass ? 0.66 : 0.72,
+      scatter: pine ? 0.47 : grass ? 0.66 : species === 'fern' ? 0.52 : 0.72,
       thickness: pine ? 0.00118 : grass ? 0.00058 : 0.00076,
       scatterDistance: pine ? [0.0004, 0.00064, 0.00025] : [0.00029, 0.00046, 0.00017],
       specular: pine ? 0.78 : 0.56,
