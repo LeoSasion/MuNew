@@ -34,6 +34,7 @@ bun run dev
 
 | 任务 | 入口 |
 | --- | --- |
+| 核对模型、框架、玩法与服务端的来源 | [上游差异溯源](docs/upstream-provenance.md) |
 | 准备可选缓存、逐项开关 | [模型、地形和装备](docs/cache-options.md) |
 | 修改资源、检查动态引用、分离共用图片 | [独立编辑](docs/asset-editing.md) |
 | 接入装备法线、金属粗糙度和自发光，核对游戏内材质 | [装备 PBR 贴图接入与验收](docs/equipment-pbr.md) |
