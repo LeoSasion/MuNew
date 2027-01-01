@@ -113,9 +113,7 @@ it('shares the atlas across all plant instances and disposes each model once', a
   }
 }, 30000);
 it('keeps unrelated vegetation and honours the original source slots', async () => {
-  const tile = (x: number) => [
-    x, 1.65, -133, x + 1, 1.65, -133, x + 1, 1.65, -134, x, 1.65, -134,
-  ];
+  const tile = (x: number) => [x, 1.65, -133, x + 1, 1.65, -133, x + 1, 1.65, -134, x, 1.65, -134];
   const terrain = { terrain: {}, positions: Float32Array.of(...tile(136), ...tile(138)) };
   const grass = (count: number) => {
     const p = new Float32Array(336 * 3 * count);
@@ -150,3 +148,47 @@ it('keeps unrelated vegetation and honours the original source slots', async () 
   expect(result).toEqual(new Set([4]));
   expect(objects.map((o) => o.visible)).toEqual([true, true, true, true, false]);
 });
+
+it('keeps thin-leaf maps off masonry and soil and falls back on refused programs', async () => {
+  vi.stubGlobal('ImageData', class {});
+  try {
+    for (const refused of [0, 1]) {
+      const records: {
+        name: string;
+        material: NonNullable<import('raysynapse').MeshInput['material']>;
+        slots: string[];
+      }[] = [];
+      const { dispose } = await dressGardens(
+        {
+          lobes: true,
+          renderer: {
+            stats: { programs: { refused, missing: 0 } },
+            createMesh({ name, material }) {
+              const slots: string[] = [];
+              records.push({ name, material, slots });
+              return {
+                async setTexture(_n, _d, slot) {
+                  slots.push(slot);
+                },
+                unload() {},
+              };
+            },
+            spawn() {},
+          },
+        },
+        { draws: complete }
+      );
+      expect(records.length).toBeGreaterThan(2);
+      for (const { name, material, slots } of records) {
+        const thin = !refused && /^garden (bush|rosette|tuft)/.test(name);
+        expect(slots.includes('scatter')).toBe(thin);
+        expect(material.doubleSided).toBe(thin);
+        expect(!!material.lobes?.scatter).toBe(thin);
+        expect(material.emissive).toBeUndefined();
+      }
+      dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}, 30000);

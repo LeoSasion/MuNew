@@ -1,6 +1,13 @@
 import type { MeshInput } from 'raysynapse';
 import type { Species } from './flora';
 
+export function canScatterLeaves(
+  reserved: boolean,
+  programs?: { refused: number; missing: number } | null
+) {
+  return reserved && programs?.refused === 0 && programs.missing === 0;
+}
+
 // Use the renderer's thin-surface lobe, not refraction or emission. A
 // cutout still casts a shadow, and there is no backlight without a lamp
 // or a sun. Optical distances are in metres, longest in green.
@@ -55,4 +62,58 @@ export function leafThickness(species: Species, rgba: Uint8Array, n: number) {
       map[i + 3] = 255;
     }
   return map;
+}
+
+type BladeMesh = {
+  positions: number[];
+  normals: number[];
+  colours: number[];
+  uvs: number[];
+  indices: number[];
+};
+
+// Software WebGPU has no scattering pass. With doubleSided the shader
+// inverts the entire normal on a back face, making an overhead sky light
+// a horizontal leaf from only one side. Give each side its own shading
+// normal instead. The two windings need back-face culling, not an offset.
+// Mutate only a fresh, unshared prototype. Each chart must be disjoint.
+export function wrapLeafNormals(mesh: BladeMesh, woodU = Infinity) {
+  const { positions: p, normals: n, colours: c, uvs: uv, indices } = mesh;
+  const reverse = new Int32Array(p.length / 3).fill(-1);
+  for (let i = 0; i < reverse.length; i++) {
+    if (uv[2 * i] >= woodU) continue;
+    const k = i * 3,
+      j = i * 4,
+      x = n[k],
+      y = n[k + 1],
+      z = n[k + 2];
+    // Blend the local fold with the outside of the crown. The underside
+    // is more diffuse, and slightly paler where it catches skylight.
+    const spread = 0.18 / Math.max(0.075, Math.hypot(p[k], p[k + 2]));
+    const side = (sign: number) => {
+      const a = sign * x + p[k] * spread,
+        b = 0.46 + 0.58 * Math.max(0, y * sign) + 0.15 * Math.abs(y),
+        d = sign * z + p[k + 2] * spread;
+      const s = 1 / Math.hypot(a, b, d);
+      return [a * s, b * s, d * s] as const;
+    };
+    [n[k], n[k + 1], n[k + 2]] = side(1);
+    reverse[i] = p.length / 3;
+    p.push(p[k], p[k + 1], p[k + 2]);
+    n.push(...side(-1));
+    uv.push(uv[2 * i], uv[2 * i + 1]);
+    c.push(
+      Math.min(1, c[j] * 1.08),
+      Math.min(1, c[j + 1] * 1.12),
+      Math.min(1, c[j + 2] * 1.18),
+      c[j + 3]
+    );
+  }
+  const count = indices.length;
+  for (let i = 0; i < count; i += 3) {
+    const a = reverse[indices[i]],
+      b = reverse[indices[i + 1]],
+      c = reverse[indices[i + 2]];
+    if (a >= 0 && b >= 0 && c >= 0) indices.push(a, c, b);
+  }
 }

@@ -1,5 +1,6 @@
 // Metres, Y up. All three habits use one opaque atlas and vertex tints in
-// linear space. Render both faces of the leaves, including in shadow passes.
+// linear space. The last chart is reserved for opaque woody stems.
+export const BARK_U = 0.728;
 type V = [number, number, number];
 type Habit = 'bush' | 'rosette' | 'tuft';
 const tau = Math.PI * 2;
@@ -146,37 +147,43 @@ export function bramble(seed: number, habit: Habit) {
         leaf(root, a, reach, rise, 0.013 + 0.016 * rnd(), length * (0.17 + 0.098 * rnd()), age);
       }
     }
-    const crown = 7 + Math.floor(2 * rnd());
+    // Upright canes, an open arch, and a low spreading stool. Keep the
+    // windward side short and turn the older outer shoots back to the soil.
+    const form = Math.abs(seed | 0) % 3;
+    const crown = 6 + form;
+    const height = [0.593, 0.51, 0.422][form];
+    const span = [0.292, 0.365, 0.394][form];
     for (let i = 0; i < crown; i++) {
-      const a = skew + 2.4 * i + 0.57 * rnd(),
-        spread = Math.sqrt(i / crown);
-      const p = radial(a, 0.014 + 0.037 * rnd(), -0.028);
-      const top = move(
-        radial(
-          a,
-          0.35 * spread + 0.055 * rnd(),
-          0.558 + 0.055 * rnd() - (0.153 + 0.157 * rnd()) * spread
-        ),
-        lean
-      );
-      const d = move(top, p, -1);
-      const elbow = move(move(p, d, 0.37), radial(a + 0.58, 0.026, 0));
-      const shoulder = move(move(p, d, 0.715), radial(a - 1.31, 0.034, 0));
-      const base = 0.011 + 0.008 * rnd();
-      stem(p, elbow, base, base * 0.74, 6);
-      stem(elbow, shoulder, base * 0.79, 0.006, 5);
-      stem(shoulder, top, 0.0066, 0.0017, 4);
-      spray(shoulder, top, a, 10);
-      for (let k = 0; k < 3; k++) {
-        const side = a + (k === 1 ? -1 : 1) * (0.34 + 1.19 * rnd());
-        const from =
-          k === 0 ? elbow : k === 1 ? move(elbow, move(shoulder, elbow, -1), 0.56) : shoulder;
-        const tip = move(from, radial(side, 0.107 + 0.092 * rnd(), 0.048 + 0.099 * rnd()));
-        stem(from, tip, 0.0057, 0.0016, 4);
-        if (k > 0 || rnd() > 0.19) spray(from, tip, side, 7 + Math.floor(3 * rnd()));
+      const a = skew + 2.4 * i + 0.68 * rnd(),
+        spread = Math.sqrt(i / (crown - 1)),
+        outward = span * spread * (0.8 + 0.2 * rnd()),
+        rise = height * (1 - spread * (0.33 + 0.26 * rnd() - 0.15 * Math.cos(a - skew)));
+      const p = radial(a, 0.012 + 0.044 * rnd(), -0.027);
+      const turn = (rnd() - 0.5) * 1.31;
+      const elbow = radial(a - turn, outward * 0.34 + 0.032, rise * (0.19 + rnd() * 0.17));
+      const bow = (form === 0 ? 0.026 : 0.113) * spread;
+      const shoulder = radial(a + turn * 0.36, 0.72 * outward + 0.013, 0.69 * rise + bow);
+      const top = move(radial(a, outward + 0.022, rise), lean);
+      const base = 0.006 + 0.005 * rnd();
+      stem(p, elbow, base, base * 0.78, 6);
+      stem(elbow, shoulder, base * 0.81, 0.004, 5);
+      stem(shoulder, top, 0.0043, 0.0013, 4);
+      spray(shoulder, top, a, 9 + Math.floor(4 * rnd()));
+      const branches = 2 + Math.floor(2.65 * rnd());
+      const hand = rnd() < 0.5 ? -1 : 1;
+      for (let k = 0; k < branches; k++) {
+        const side = a + hand * (k % 2 ? -1 : 1) * (0.58 + 1.19 * rnd());
+        const from = move(elbow, move(shoulder, elbow, -1), (k + 0.17 + 0.64 * rnd()) / branches);
+        const lift = 0.048 + 0.108 * rnd() - form * spread * 0.036;
+        const tip = move(from, radial(side, 0.096 + 0.087 * rnd(), lift));
+        stem(from, tip, 0.0042, 0.0013, 4);
+        if (k > 0 || rnd() > 0.1) spray(from, tip, side, 7 + Math.floor(3 * rnd()));
         const fork = move(from, move(tip, from, -1), 0.52);
-        const spur = move(fork, radial(side + 1.33, 0.044 + 0.05 * rnd(), 0.03 + 0.051 * rnd()));
-        stem(fork, spur, 0.0035, 0.001, 4);
+        const spur = move(
+          fork,
+          radial(side + hand * 1.33, 0.044 + 0.05 * rnd(), 0.03 + 0.051 * rnd())
+        );
+        stem(fork, spur, 0.0025, 0.001, 4);
         if (rnd() > 0.48) spray(fork, spur, side, 4);
       }
     }
@@ -222,12 +229,13 @@ export function bramble(seed: number, habit: Habit) {
 
 // Separate charts leave room for filtering. The centre vein and lateral
 // ribs affect both pigment and tangent-space relief. No baked highlights.
-export function brambleMaps(n = 256) {
+export function brambleMaps(n = 256, thin = false) {
   if (!Number.isInteger(n) || n < 16 || n > 2048) throw RangeError('Invalid bramble atlas size');
   const rgba = new Uint8Array(4 * n * n),
     normal = new Uint8Array(rgba.length),
     orm = new Uint8Array(rgba.length);
   const relief = new Float32Array(n * n);
+  const scatter = thin ? new Uint8Array(rgba.length) : undefined;
   const random = stream(48521);
   const channel = (v: number) => Math.round(255 * clamp(v / 255));
   const line = (x: number, k: number) => Math.exp(-k * x * x);
@@ -242,7 +250,7 @@ export function brambleMaps(n = 256) {
       const grain =
         0.25 * Math.sin(171 * u + 52 * v) + 0.4 * vein + 0.35 * Math.sin(51 * v - 24 * u);
       let r: number, g: number, b: number, ao: number, rough: number;
-      if (u > 0.728) {
+      if (u >= BARK_U) {
         const knot = Math.sin(164 * u + 1.2 * vein + 0.4 * Math.sin(57 * v));
         const bark = 0.76 + 0.18 * knot + 0.21 * grain + 0.27 * fleck;
         r = 111 * bark;
@@ -266,8 +274,18 @@ export function brambleMaps(n = 256) {
         b = (blade ? 77 : 75) * tissue + 12 * mid - 8 * rust;
         ao = 201 + 49 * clamp(v * 2.2) - 11 * mid;
         rough = (blade ? 164 : 139) + 27 * grain + 42 * rust + 24 * mid;
+        // The midrib and basal tissue are thicker than the leaf margin.
+        // Bark has zero scattering, even though the charts share a model.
+        if (scatter) {
+          const tissue = clamp(
+            0.55 * mid + 0.19 * rib + 0.16 * (1 - v) + 0.1 * (1 - clamp(distance))
+          );
+          scatter[j] = channel(241 - 163 * tissue - 34 * rust);
+          scatter[j + 1] = channel(62 + 193 * tissue);
+        }
         relief[i] = 0.72 * mid + 0.28 * rib + 0.17 * grain + 0.098 * fleck;
       }
+      if (scatter) scatter[j + 3] = 255;
       rgba[j] = channel(r);
       rgba[j + 1] = channel(g);
       rgba[j + 2] = channel(b);
@@ -289,5 +307,5 @@ export function brambleMaps(n = 256) {
       normal[j + 2] = channel(127.5 + scale);
       normal[j + 3] = 255;
     }
-  return { width: n, height: n, rgba, normal, orm };
+  return { width: n, height: n, rgba, normal, orm, scatter };
 }

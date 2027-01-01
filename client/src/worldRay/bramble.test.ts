@@ -40,6 +40,31 @@ it('grows within the footprint used for scatter and roots every habit in the soi
   }
 });
 
+it('gives the three planted shrubs distinct silhouettes and foliage heights', () => {
+  const crowns = [301, 372, 443].map((seed) => {
+    const { positions, uvs } = bramble(seed, 'bush');
+    let height = 0,
+      radius = 0,
+      leaves = 0,
+      low = 0;
+    for (let i = 0; i < positions.length / 3; i++) {
+      if (uvs[i * 2] > 0.73) continue;
+      const y = positions[i * 3 + 1];
+      height = Math.max(height, y);
+      radius = Math.max(radius, Math.hypot(positions[i * 3], positions[i * 3 + 2]));
+      leaves++;
+      if (y < 0.15) low++;
+    }
+    return { height, aspect: height / radius, low: low / leaves };
+  });
+  const heights = crowns.map((c) => c.height).sort((a, b) => a - b);
+  expect(heights[1] - heights[0]).toBeGreaterThan(0.06);
+  expect(heights[2] - heights[1]).toBeGreaterThan(0.06);
+  const [spreading, , upright] = crowns.sort((a, b) => a.aspect - b.aspect);
+  expect(upright.aspect).toBeGreaterThan(spreading.aspect * 1.35);
+  expect(spreading.low).toBeGreaterThan(upright.low + 0.04);
+});
+
 it('retains nonzero surface and UV area after float32 upload', () => {
   for (const [habit] of habits) {
     const m = bramble(71, habit);
@@ -81,4 +106,23 @@ it('packs opaque, non-metallic leaves and bark with independent roughness', () =
       throw Error('Invalid bramble map channels');
   }
   expect(() => brambleMaps(8)).toThrow(RangeError);
+});
+
+it('reserves scattering for tissue and attenuates it at the midrib and base', () => {
+  expect(brambleMaps(32).scatter).toBeUndefined();
+  const { scatter: s, width: w } = brambleMaps(256, true);
+  const at = (u: number, v: number) => 4 * (Math.floor(w * u) + w * Math.floor(w * v));
+  const vein = at(0.262, 0.78),
+    rim = at(0.46, 0.78),
+    base = at(0.262, 0.05);
+  expect(s![vein]).toBeLessThan(s![rim]);
+  expect(s![vein + 1]).toBeGreaterThan(s![rim + 1]);
+  expect(s![base + 1]).toBeGreaterThan(s![vein + 1]);
+  for (let y = 0; y < w; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = 4 * (x + y * w);
+      if ((x + 0.5) / w > 0.728 ? s![i] !== 0 : s![i] === 0 || s![i + 1] === 0)
+        throw Error('Invalid tissue mask');
+    }
+  }
 });

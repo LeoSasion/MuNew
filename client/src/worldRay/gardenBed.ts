@@ -1,3 +1,5 @@
+import { variation } from './material';
+
 // Coordinates in metres, Y up. The border can be an open polyline.
 // Clearance disks reserve the full crown, not just a root or a pivot.
 type Point = readonly [x: number, z: number];
@@ -69,8 +71,10 @@ export function gardenBed(b: GardenBed) {
     }
     return Math.sqrt(d) - width * 0.475;
   };
+  const margin = (x: number, z: number) => Math.min(x - x0, x1 - x, z - z0, z1 - z);
+  const feather = !closed && !!b.pockets?.length;
   function inside(x: number, z: number) {
-    let d = Math.min(x - x0, x1 - x, z - z0, z1 - z);
+    let d = margin(x, z);
     if (b.pockets) {
       let reach = -Infinity;
       for (const [u, v, rx, rz] of b.pockets)
@@ -84,14 +88,30 @@ export function gardenBed(b: GardenBed) {
   }
   const drift = (x: number, z: number) =>
     Math.sin(x * 3.6 + z * 1.78 + seed) * Math.cos(2.94 * z - x) + 0.45 * Math.sin(7.8 * z + 4 * x);
-  function rise(x: number, z: number) {
+  function rise(x: number, z: number, d = inside(x, z)) {
     const h =
       0.056 +
       0.016 * drift(x, z) +
       0.007 * Math.cos(19 * z + 7 * x) * Math.sin(12 * x - z) +
       0.004 * Math.sin(31 * x + 13 * z);
     const packed = 1 - 0.47 * smooth(1 - distance(x, z, b.contacts) / 0.24);
-    return level - 0.026 + (0.026 + h * packed) * smooth(inside(x, z) / (closed ? 0.075 : 0.18));
+    if (!feather || d >= 0.18)
+      return level - 0.026 + (0.026 + h * packed) * smooth(d / (closed ? 0.075 : 0.18));
+    if (d <= -0.32) return level - 0.026;
+
+    // Thin the loose soil into patches a few millimetres above and below
+    // the ground. Both opaque surfaces stay depth tested. Keep the apron
+    // buried at the mesh bounds and the interior unchanged under roots.
+    const u = (x + seed) / 8,
+      v = (z - seed) / 8;
+    const clods = 0.021 * (variation(u, v, 38, 44) - 0.5) + 0.014 * (variation(u, v, 97, 89) - 0.5);
+    const apron = smooth((d + 0.32) / 0.23),
+      mound = smooth((d + 0.09) / 0.27);
+    return (
+      level -
+      0.026 +
+      smooth(margin(x, z) / 0.18) * (apron * (0.026 + clods * (1 - mound)) + h * packed * mound)
+    );
   }
   const area = (x1 - x0) * (z1 - z0);
   function place(habit: Habit, x: number, z: number, scale: number) {
@@ -164,7 +184,8 @@ export function gardenBed(b: GardenBed) {
       const x = x0 + ((x1 - x0) * i) / nx,
         z = z0 + ((z1 - z0) * j) / nz,
         k = positions.length / 3;
-      const h = rise(x, z),
+      const d = inside(x, z),
+        h = rise(x, z, d),
         dx = rise(x - 0.025, z) - rise(x + 0.025, z),
         dz = rise(x, z - 0.025) - rise(x, z + 0.025),
         inv = 1 / Math.hypot(dx, 0.05, dz);
@@ -181,9 +202,18 @@ export function gardenBed(b: GardenBed) {
         const sq = (p.x - x) ** 2 + (p.z - z) ** 2;
         root = Math.max(root, 1 - sq / (0.04 + p.radius * 0.58) ** 2);
       }
+      // More moss shows through the thinner rim. Apply the contact shadows
+      // to both pigments so even the outermost stones remain grounded.
+      const moss = feather ? smooth((0.18 - d) / 0.27) : 0;
+      const tone = 0.86 + 0.09 * drift(x, z);
       const shade =
-        (1 - 0.59 * skirt) * (1 - 0.65 * foot) * (1 - 0.45 * root) * (0.86 + 0.09 * drift(x, z));
-      colours.push(shade * (1 - 0.18 * skirt), shade, shade * 0.92, 1);
+        (1 - 0.59 * skirt) * (1 - 0.65 * foot) * (1 - 0.45 * root) * (tone + moss * (0.98 - tone));
+      colours.push(
+        shade * (1 - 0.18 * skirt) * (1 - 0.08 * moss),
+        shade,
+        shade * (0.92 - 0.43 * moss),
+        1
+      );
       if (i && j) indices.push(k - nx - 2, k - 1, k, k - nx - 2, k, k - nx - 1);
     }
   return { plants, soil: { positions, normals, indices, uvs, colours } };

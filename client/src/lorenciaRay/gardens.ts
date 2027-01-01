@@ -1,3 +1,4 @@
+import { canScatterLeaves } from '../worldRay/leaf';
 import { gardenBed, type GardenBed } from '../worldRay/gardenBed';
 import { plantGardens, type GardenRenderer } from '../worldRay/plantGardens';
 
@@ -170,12 +171,13 @@ export function inGarden(beds: readonly GardenBed[], x: number, y: number, z: nu
 }
 
 export async function dressGardens(
-  stage: { renderer: GardenRenderer },
+  stage: { renderer: GardenRenderer; lobes?: boolean },
   shot: { draws: readonly Draw[] }
 ) {
   const beds = gardenPlots(shot.draws);
   return plantGardens(
     stage.renderer,
-    beds.map((b) => ({ bed: b, ...gardenBed(b) }))
+    beds.map((b) => ({ bed: b, ...gardenBed(b) })),
+    canScatterLeaves(!!stage.lobes, stage.renderer.stats?.programs)
   );
 }

@@ -1,4 +1,6 @@
-import { bramble, brambleMaps } from './bramble';
+import type { MeshInput } from 'raysynapse';
+import { foliageMaterial, wrapLeafNormals } from './leaf';
+import { BARK_U, bramble, brambleMaps } from './bramble';
 import type { gardenBed, GardenBed } from './gardenBed';
 import { kerb, kerbMaps } from './kerb';
 import { loam } from './loam';
@@ -8,14 +10,17 @@ type Maps = ReturnType<typeof loam>;
 type Bed = ReturnType<typeof gardenBed> & { bed: GardenBed };
 type V = [number, number, number];
 type Model = {
-  setTexture(name: string, data: ImageData, slot: 'colour' | 'normal' | 'surface'): Promise<void>;
+  setTexture(
+    name: string,
+    data: ImageData,
+    slot: 'colour' | 'normal' | 'surface' | 'scatter'
+  ): Promise<void>;
   unload(): void;
 };
 // Keep map and mesh generation independent of the runtime renderer package.
 export interface GardenRenderer<M extends Model = Model> {
-  createMesh(
-    input: Mesh & { name: string; material: { doubleSided: boolean; roughness: number } }
-  ): M;
+  readonly stats?: { programs: { refused: number; missing: number } | null };
+  createMesh(input: Mesh & { name: string; material: NonNullable<MeshInput['material']> }): M;
   spawn(
     model: M,
     options: {
@@ -37,31 +42,40 @@ function combine(input: Mesh[]): Mesh {
   }
   return out;
 }
-function textures({ width, height, rgba, normal, orm }: Maps) {
+function textures({ width, height, rgba, normal, orm, scatter }: Maps & { scatter?: Uint8Array }) {
   const image = (data: Uint8Array) => new ImageData(new Uint8ClampedArray(data), width, height);
-  return { colour: image(rgba), normal: image(normal), surface: image(orm) };
+  return {
+    colour: image(rgba),
+    normal: image(normal),
+    surface: image(orm),
+    scatter: scatter && image(scatter),
+  };
 }
-export async function plantGardens<M extends Model>(r: GardenRenderer<M>, beds: Bed[]) {
+export async function plantGardens<M extends Model>(
+  r: GardenRenderer<M>,
+  beds: Bed[],
+  scatter = false
+) {
   const models: M[] = [];
   const dispose = () => {
     for (const m of models.splice(0)) m.unload();
   };
   const stats = { plots: beds.length, bush: 0, rosette: 0, tuft: 0, triangles: 0 };
   if (!beds.length) return { stats, dispose };
-  const build = async (
-    name: string,
-    mesh: Mesh,
-    maps: ReturnType<typeof textures>,
-    twoSided = false
-  ) => {
+  const build = async (name: string, mesh: Mesh, maps: ReturnType<typeof textures>) => {
     const model = r.createMesh({
       ...mesh,
       name,
-      material: { doubleSided: twoSided, roughness: 1 },
+      material: {
+        doubleSided: !!maps.scatter,
+        roughness: 1,
+        ...(maps.scatter && { lobes: foliageMaterial('thorn', true).lobes }),
+      },
     });
     models.push(model);
     for (const slot of ['colour', 'normal', 'surface'] as const)
       await model.setTexture('surface', maps[slot], slot);
+    if (maps.scatter) await model.setTexture('surface', maps.scatter, 'scatter');
     return model;
   };
   try {
@@ -80,7 +94,7 @@ export async function plantGardens<M extends Model>(r: GardenRenderer<M>, beds: 
     const stone = await build('garden stone', borders, textures(kerbMaps()));
     const earth = await build('garden loam', soil, textures(loam()));
     stats.triangles = (borders.indices.length + soil.indices.length) / 3;
-    const atlas = textures(brambleMaps()),
+    const atlas = textures(brambleMaps(256, scatter)),
       plants = beds.flatMap((b) => b.plants);
     const prototypes = new Map<string, { model: M; faces: number }>();
     const instances = [];
@@ -89,8 +103,9 @@ export async function plantGardens<M extends Model>(r: GardenRenderer<M>, beds: 
       let asset = prototypes.get(key);
       if (!asset) {
         const mesh = bramble(301 + 71 * p.variant, p.habit);
+        if (!scatter) wrapLeafNormals(mesh, BARK_U);
         asset = {
-          model: await build('garden ' + key, mesh, atlas, true),
+          model: await build('garden ' + key, mesh, atlas),
           faces: mesh.indices.length / 3,
         };
         prototypes.set(key, asset);

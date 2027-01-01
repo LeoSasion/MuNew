@@ -1,3 +1,4 @@
+import { canScatterLeaves } from '../worldRay/leaf';
 import { gardenPlots, inGarden } from './gardens';
 import type { Model, Renderer } from 'raysynapse';
 import type { Shot } from './capture';
@@ -118,7 +119,6 @@ export async function wilds(
   plan = woodland(shot.draws),
   lobes = false
 ) {
-  const programs = r.stats?.programs;
-  const scatter = lobes && !!programs && !programs.refused && !programs.missing;
+  const scatter = canScatterLeaves(lobes, r.stats?.programs);
   return spawnVegetation(r, models, plan, 'Lorencia', scatter);
 }

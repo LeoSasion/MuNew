@@ -1,6 +1,6 @@
 import type { Model, Renderer, SpawnOptions } from 'raysynapse';
 import { bark, dice, grow, rings, shoots, type Species } from './flora';
-import { foliageMaterial, leafThickness } from './leaf';
+import { foliageMaterial, leafThickness, wrapLeafNormals } from './leaf';
 import { image } from './image';
 import { variation } from './material';
 
@@ -221,6 +221,10 @@ export async function spawnVegetation(
       }
       if (leaves.indices.length) {
         const material = foliageMaterial(species, scatter);
+        if (!scatter && species !== 'stump' && species !== 'oak') {
+          wrapLeafNormals(leaves);
+          material.doubleSided = false;
+        }
         const m = r.createMesh({
           name: label + ' / foliage ' + key,
           ...leaves,
