@@ -48,27 +48,34 @@ function ivy(y = 1.65, n = 20, gap = 0.004): Draw {
 }
 const ground = () => 1.65;
 const floor = {
-  positions: Float32Array.of(140, 1.65, -126, 141, 1.65, -126, 141, 1.65, -127, 140, 1.65, -127),
+  positions: Float32Array.from(
+    Array.from({ length: 25 }, (_, i) => {
+      const x = 138 + (i % 5),
+        z = -124 - Math.floor(i / 5);
+      return [x, 1.65, z, x + 1, 1.65, z, x + 1, 1.65, z - 1, x, 1.65, z - 1];
+    }).flat()
+  ),
   terrain: {},
 } as Draw;
-it('grows two facing sprays per runner with stable placement, unit normals and fewer faces', () => {
+it('keeps patch placement stable across batching and orients each leaf and stem above terrain', () => {
   const draw = ivy(1.65, 20, 1.2),
     original = draw.positions.slice();
   const a = lorenciaIvy([draw], ground)!;
   const b = lorenciaIvy([ivy(2.2, 20, 1.2), draw], ground)!;
   const m = a.mesh;
-  expect(m.positions.length / 3).toBe(160);
-  expect(m.indices.length / 3).toBe(80);
-  expect(m.uvs.length).toBe(320);
-  expect(m.colours.length).toBe(640);
+  expect(m.positions.length / 3).toBe(5 * 80);
+  expect(m.indices.length / 3).toBe(5 * 48);
+  expect(m.uvs.length).toBe(5 * 80 * 2);
+  expect(m.colours.length).toBe(5 * 80 * 4);
   expect(m.uvs.every((v) => v > 0 && v < 1)).toBe(true);
+  expect(m.colours.every((v) => v >= 0 && v <= 1)).toBe(true);
   expect(b.mesh.positions.slice(-m.positions.length)).toEqual(m.positions);
   expect(b.mesh.uvs.slice(-m.uvs.length)).toEqual(m.uvs);
   expect(draw.positions).toEqual(original);
   expect(b.stats).toEqual({ wall: 1, ground: 1, buried: 0 });
   expect(
     b.mesh.positions
-      .slice(0, m.positions.length)
+      .slice(0, -m.positions.length)
       .filter((_, i) => i % 3 === 1)
       .every((y) => y > 2.19)
   ).toBe(true);
@@ -80,15 +87,17 @@ it('grows two facing sprays per runner with stable placement, unit normals and f
   for (let j = 0; j < m.indices.length; j += 3) {
     const [a, b, c] = m.indices.slice(j, j + 3);
     const v = (k: number, d: number) => m.positions[3 * k + d] - m.positions[3 * a + d];
-    expect(v(b, 2) * v(c, 0) - v(b, 0) * v(c, 2)).toBeGreaterThan(0.01);
+    expect(v(b, 2) * v(c, 0) - v(b, 0) * v(c, 2)).toBeGreaterThan(0.0001);
   }
 });
-it('thins overlapping sprays locally while retaining independent layers', () => {
+it('merges coincident roots without losing a suspended patch', () => {
   const clustered = lorenciaIvy([ivy()], ground)!.mesh;
   const pair = lorenciaIvy([ivy(), ivy(2.4)], ground)!.mesh;
   expect(clustered.indices.length).toBeGreaterThanOrEqual(12);
   expect(clustered.indices.length).toBeLessThan(20 * 12);
-  expect(pair.indices.length).toBe(clustered.indices.length * 2);
+  const suspended = lorenciaIvy([ivy(2.4)], ground)!.mesh;
+  expect(pair.indices.length).toBe(clustered.indices.length + suspended.indices.length);
+  expect(clustered.indices.length / 3).toBe(48);
 });
 it('only discards buried runners when all supporting terrain is known', () => {
   const draw = ivy(-0.1);
@@ -179,4 +188,41 @@ it('unloads a failed upload and never spawns partial ivy', async () => {
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('roots a pair of continuous stems on the outside edge of a static stone lip', () => {
+  const rim = {
+    name: 'joint',
+    positions: Float32Array.of(140, 1.65, -128, 140, 1.65, -125, 139.8, 1.9, -127),
+    indices: Uint32Array.of(0, 1, 2),
+  } as Draw;
+  const a = lorenciaIvy([ivy(), rim], ground)!.mesh;
+  const b = lorenciaIvy([ivy(), { ...rim, indices: Uint32Array.of(1, 0, 2) }], ground)!.mesh;
+  expect(a.positions).toEqual(b.positions);
+  const center = (v: number, k: number) =>
+    (a.positions[3 * v + k] + a.positions[3 * v + 3 + k]) * 0.5;
+  for (const start of [0, 50]) {
+    expect(center(start, 0)).toBeCloseTo(140, 6);
+    expect(center(start, 1)).toBeCloseTo(1.659, 6);
+    expect(center(start, 2)).toBeCloseTo(center(0, 2), 6);
+    expect(center(start + 6, 0)).toBeGreaterThan(140);
+  }
+  // The second pair of stem vertices is shared across two segments.
+  expect(a.indices.slice(6, 12)).toEqual([0, 1, 7, 0, 7, 6]);
+  expect(a.indices.slice(24, 30)).toEqual([6, 7, 17, 6, 17, 16]);
+  const bare = lorenciaIvy([ivy()], ground)!.mesh;
+  for (const surface of [{ character: true }, { blended: true }]) {
+    const hidden = lorenciaIvy(
+      [ivy(), { ...rim, surface: { ...ivy().surface!, ...surface } }],
+      ground
+    )!.mesh;
+    expect(hidden.positions).toEqual(bare.positions);
+  }
+  expect(lorenciaIvy([ivy(), rim], (x) => (x === 140 ? undefined : 1.65))?.mesh.positions).toEqual(
+    bare.positions
+  );
+});
+
+it('retains the original if a new shoot leaves the known terrain', () => {
+  expect(lorenciaIvy([ivy()], (x, z) => (z > -126.09 ? undefined : 1.65))).toBeUndefined();
 });

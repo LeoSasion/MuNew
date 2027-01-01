@@ -116,3 +116,37 @@ it('preserves character, terrain and effect slots during both upload and retirem
     vi.unstubAllGlobals();
   }
 });
+
+it('binds a road-only remainder once without uploading an empty mesh or rebinding the ground atlas', async () => {
+  vi.stubGlobal('ImageData', class {});
+  try {
+    const d = strip();
+    const createMesh = vi.fn((m: { indices: Uint32Array }) => {
+      expect(m.indices.length).toBeGreaterThan(0);
+      return { setTexture: vi.fn() };
+    });
+    const spawn = vi.fn();
+    const renderer = { createMesh, spawn } as unknown as RayStage['renderer'];
+    const maps = { width: 3, height: 1, rgba: rgb, normal: rgb, orm: rgb };
+    const tracked = await spawnGroundDetail(
+      renderer,
+      d,
+      rgb,
+      {
+        ...ridge,
+        detailName: 'grass',
+        landName: 'floor',
+        road: { name: 'edge', setts: 2, slabs: 1, density: 48, maxSide: 256, exclude: () => false },
+        makeTexture: () => maps,
+      },
+      maps
+    );
+    expect(createMesh).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(tracked?.needsAtlas).toBe(false);
+    expect(tracked?.model).toBe(spawn.mock.calls[1][0]);
+    expect(createMesh.mock.results[1].value.setTexture).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

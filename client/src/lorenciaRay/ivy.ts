@@ -1,3 +1,5 @@
+import { footings, type Footing } from '../worldRay/runners';
+import { stock } from './stock';
 import { growIvy, ivyStrips } from '../worldRay/ivy';
 import type { Ground } from '../worldRay/vegetation';
 import type { Draw } from './pipeline';
@@ -36,6 +38,35 @@ export function lorenciaIvy(draws: readonly Draw[], ground: Ground) {
     for (const row of strips) runners.push(row);
   }
   if (!ids.length) return;
-  const canopy = growIvy(runners, ground, perPatch);
+  const edges: Footing[] = [];
+  for (const d of draws) {
+    if (
+      !/^(joint|c_wall04|c_wall06)$/.test(d.name) ||
+      d.surface?.character ||
+      d.surface?.blended ||
+      !d.positions ||
+      !d.indices
+    )
+      continue;
+    for (const edge of footings(d.positions, d.indices, ground)) edges.push(edge);
+  }
+  if (draws.some((d) => d.paving)) {
+    for (const [x, z, y, size, a] of stock) {
+      if (Math.abs((ground(x, z) ?? Infinity) - y) >= 0.045) continue;
+      for (let k = 0; k < 4; k++) {
+        const u = Math.cos(a + (k * Math.PI) / 2),
+          v = Math.sin(a + (k * Math.PI) / 2);
+        edges.push({
+          x: x + 0.5 * size * (u + v),
+          z: z + 0.5 * size * (v - u),
+          dx: -size * v,
+          dz: size * u,
+          outside: [u, v],
+        });
+      }
+    }
+  }
+  // Grass01 and Grass02 each contain five groups of four crossing strips.
+  const canopy = growIvy(runners, ground, perPatch, edges, 4);
   if (canopy) return { ...canopy, ids };
 }

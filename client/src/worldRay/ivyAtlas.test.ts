@@ -1,7 +1,7 @@
 import { it, expect } from 'vitest';
 import { ivyAtlas } from './ivyAtlas';
 
-it('keeps each ivy spray distinct, rooted, and clear of its neighbours', () => {
+it('keeps hanging sprays and single petiolate leaves distinct and within their charts', () => {
   const { width, height, rgba, orm, normal } = ivyAtlas();
   expect([width, height]).toEqual([256, 256]);
   for (const map of [rgba, orm, normal]) expect(map.length).toBe(width * height * 4);
@@ -29,8 +29,15 @@ it('keeps each ivy spray distinct, rooted, and clear of its neighbours', () => {
           throw Error('Invalid ivy normal');
       }
     signatures.add(signature);
-    expect(visible / (128 * 128)).toBeGreaterThan(0.42);
-    expect(visible / (128 * 128)).toBeLessThan(0.55);
+    expect(visible / (128 * 128)).toBeGreaterThan(chart < 2 ? 0.42 : 0.22);
+    expect(visible / (128 * 128)).toBeLessThan(chart < 2 ? 0.55 : 0.31);
+    if (chart >= 2) {
+      for (let y = 33; y <= 123; y++) {
+        const i = 4 * (start + y * width + 64);
+        if (rgba[i + 3] < 90) throw Error('Disconnected stem');
+        if (y < 68 && rgba[i + 1] <= rgba[i]) throw Error('Dead leaf');
+      }
+    }
     expect(base).toBeGreaterThan(0);
   }
   expect(signatures.size).toBe(4);

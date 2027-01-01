@@ -10,7 +10,8 @@ export type GroundDetail = GroundProfile & {
   makeTexture: (span: number) => PbrMaps;
 };
 
-// Return the mesh for the remaining atlas. Callers bind their own atlas maps.
+// The tracked model can be the road itself if a crop has no other surfaces.
+// Only a remaining land mesh needs the source atlas bound by the caller.
 // Never allocate a detail texture for an unsupported layout or empty split.
 export async function spawnGroundDetail(
   r: Renderer,
@@ -41,10 +42,11 @@ export async function spawnGroundDetail(
       });
       await bindPbr(lanes, road.maps);
       r.spawn(lanes);
+      if (!road.land.indices.length) return { model: lanes, needsAtlas: false };
       remaining = { ...road.land, colours: undefined };
     }
   }
   const land = r.createMesh({ ...remaining, name: profile.landName, material });
   r.spawn(land);
-  return land;
+  return { model: land, needsAtlas: true };
 }

@@ -1,3 +1,4 @@
+import { rootSites, trail, type Footing } from './runners';
 import type { Renderer } from 'raysynapse';
 import { bindPbr } from './image';
 import { ivyAtlas } from './ivyAtlas';
@@ -107,10 +108,19 @@ function support(patch: Point[][], ground: Ground) {
   return low >= -0.24 && low <= 0.04 && high <= 0.46 ? 'ground' : 'wall';
 }
 
-export function growIvy(strips: Point[][], ground: Ground, perPatch: number) {
+export function growIvy(
+  strips: Point[][],
+  ground: Ground,
+  perPatch: number,
+  edges: readonly Footing[] = [],
+  group = 1
+) {
   if (
     !Number.isSafeInteger(perPatch) ||
     perPatch < 1 ||
+    !Number.isSafeInteger(group) ||
+    group < 1 ||
+    perPatch % group ||
     strips.length % perPatch ||
     strips.some((row) => row.length !== 8)
   )
@@ -120,12 +130,17 @@ export function growIvy(strips: Point[][], ground: Ground, perPatch: number) {
     indices: number[] = [],
     uvs: number[] = [],
     colours: number[] = [];
+  const mesh = { positions, normals, indices, uvs, colours };
   const stats = { ground: 0, wall: 0, buried: 0 };
   for (let start = 0; start < strips.length; start += perPatch) {
     const patch = strips.slice(start, start + perPatch),
       kind = support(patch, ground);
     stats[kind]++;
     if (kind === 'buried') continue;
+    if (kind === 'ground') {
+      for (const root of rootSites(patch, group, edges)) if (!trail(mesh, ground, root)) return;
+      continue;
+    }
     // Allow the margins to overlap, but not two whole sprays in the
     // same space. Compare 3D centres so separate wall layers survive.
     const occupied: { center: Point; radius: number }[] = [];
@@ -143,16 +158,7 @@ export function growIvy(strips: Point[][], ground: Ground, perPatch: number) {
         const tip = (i: number) => interpolate(row[end + i], row[(end === 0 ? 2 : 4) + i], f);
         const root = flip ? [right, left] : [left, right];
         const points = [...root, tip(1 - flip), tip(flip)];
-        const atlas = Math.floor(4 * hash(seed, 17 + end));
-        const height = 0.065 + 0.089 * hash(seed, 8 + end);
-        if (kind === 'ground') {
-          for (let j = 0; j < 4; j++) {
-            const q = points[j],
-              h = ground(q[0], q[2]);
-            if (h === undefined || !Number.isFinite(h)) return;
-            q[1] = h + (j < 2 ? 0.009 : height * (0.67 + 0.52 * hash(seed, 29 + end + j)));
-          }
-        }
+        const atlas = Math.floor(2 * hash(seed, 17 + end));
         const [a, b, c, d] = points;
         const center = interpolate(interpolate(a, b, 0.5), interpolate(c, d, 0.5), 0.55);
         const radius = 0.39 * Math.hypot(...delta(a, b));
@@ -182,7 +188,7 @@ export function growIvy(strips: Point[][], ground: Ground, perPatch: number) {
           const lift = (j < 2 ? 0.68 : 1) * (0.73 + 0.24 * hash(seed, 31 + end));
           colours.push(
             lift * (0.68 + 0.29 * tint),
-            lift * (0.94 - 0.14 * tint),
+            Math.min(1, lift * (1.08 - 0.08 * tint)),
             lift * (0.83 - 0.32 * tint),
             1
           );
@@ -199,7 +205,7 @@ export function growIvy(strips: Point[][], ground: Ground, perPatch: number) {
       }
     }
   }
-  return { mesh: { positions, normals, indices, uvs, colours }, stats };
+  return { mesh, stats };
 }
 
 export async function plantIvy(

@@ -6,24 +6,12 @@ import { mount } from './finishes';
 import { forestFloor } from './wilds';
 import { hash, coverage } from './moor';
 import type { Shot } from './capture';
+import { stock } from './stock';
+export { stock } from './stock';
 import type { TerrainAtlas } from './terrain';
 
 const pitch = 6,
   side = 256 * pitch;
-export const stock = [
-  [129.91, -128.58, 1.65, 0.78, 0.054],
-  [129.95, -127.71, 1.65, 0.68, -0.13],
-  [129.93, -128.57, 2.43, 0.525, -0.11],
-  [129.93, -126.85, 1.65, 0.59, 0.09],
-  [130.03, -134.34, 1.65, 0.67, -0.17],
-  [130.6, -134.87, 1.65, 0.4, 0.14],
-  [139.5, -143.54, 1.65, 0.72, 0.19],
-  [138.78, -143.58, 1.65, 0.61, -0.08],
-  [139.49, -143.57, 2.37, 0.39, -0.12],
-  [144.84, -118.34, 1.65, 0.68, -0.2],
-  [145.43, -118.88, 1.65, 0.514, -0.083],
-] as const;
-
 function cargo(g: Joinery, x: number, z: number, y: number, size: number, a: number) {
   const p = (u: number, v: number, w: number): Point => [
     x + size * (Math.cos(a) * u - Math.sin(a) * w),

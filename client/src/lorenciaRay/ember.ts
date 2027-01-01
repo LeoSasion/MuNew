@@ -156,7 +156,8 @@ export async function finishSurfaces({ renderer: r, models }: RayStage, shot: Sh
       const land = await forestMaterial(r, d, maps);
       if (land) {
         m.unload();
-        m = models[i] = land;
+        m = models[i] = land.model;
+        if (!land.needsAtlas) continue;
       }
     }
     const { width, height } = maps;

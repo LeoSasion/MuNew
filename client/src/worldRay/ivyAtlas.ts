@@ -83,31 +83,38 @@ export function ivyAtlas(n = 256) {
         height[i] = alpha * 0.6;
       });
     }
-    for (let y = 124; y > 30; y -= 8) twig(runner(y), y, runner(y - 8), y - 8, 0.46 + 0.005 * y);
-    const blades = leaves.map(([x, y, angle, size], k) => {
-      const seed = chart * 53 + k;
-      const safe = (v: number) => Math.max(24, Math.min(104, v));
-      const cx = safe(64 + mirror * (x - 64) + 11 * (hash(seed, 1) - 0.5)),
-        cy = safe(y + 11 * (hash(seed, 2) - 0.5));
-      const a = angle * mirror + 1.16 * (hash(seed, 3) - 0.5),
-        c = Math.cos(a),
-        s = Math.sin(a);
-      const r = size * (0.94 + 0.12 * hash(seed, 4));
-      const px = cx - 0.4 * s * r,
-        py = cy + 0.4 * c * r;
-      const joint = Math.min(117, cy + 16 + 12 * hash(seed, 5));
-      const elbow = runner(joint) * 0.37 + px * 0.63,
-        turn = joint * 0.38 + py * 0.62 - 5 * hash(seed, 6);
-      twig(runner(joint), joint, elbow, turn, 0.73);
-      twig(elbow, turn, px, py, 0.51);
-      return { cx, cy, c, s, r, seed };
-    });
+    // Upper row for hanging sprays, lower row for whole blades. The
+    // petiole reaches the centre of the base edge at v = 0.97.
+    const single = chart >= 2;
+    if (single) twig(64, 124, 64, 72, 2.1);
+    else
+      for (let y = 124; y > 30; y -= 8) twig(runner(y), y, runner(y - 8), y - 8, 0.46 + 0.005 * y);
+    const blades = single
+      ? [{ cx: 64, cy: 62, c: 1, s: 0, r: chart === 2 ? 48 : 45, seed: chart * 53 + 8 }]
+      : leaves.map(([x, y, angle, size], k) => {
+          const seed = chart * 53 + k;
+          const safe = (v: number) => Math.max(24, Math.min(104, v));
+          const cx = safe(64 + mirror * (x - 64) + 11 * (hash(seed, 1) - 0.5)),
+            cy = safe(y + 11 * (hash(seed, 2) - 0.5));
+          const a = angle * mirror + 1.16 * (hash(seed, 3) - 0.5),
+            c = Math.cos(a),
+            s = Math.sin(a);
+          const r = size * (0.94 + 0.12 * hash(seed, 4));
+          const px = cx - 0.4 * s * r,
+            py = cy + 0.4 * c * r;
+          const joint = Math.min(117, cy + 16 + 12 * hash(seed, 5));
+          const elbow = runner(joint) * 0.37 + px * 0.63,
+            turn = joint * 0.38 + py * 0.62 - 5 * hash(seed, 6);
+          twig(runner(joint), joint, elbow, turn, 0.73);
+          twig(elbow, turn, px, py, 0.51);
+          return { cx, cy, c, s, r, seed };
+        });
     blades.forEach(({ cx, cy, c, s, r, seed }, k) => {
       const curl = 0.38 * (hash(seed, 7) - 0.5),
-        dry = hash(seed, 8) ** 4;
+        dry = (single ? 0.06 : 0.34) * hash(seed, 8) ** 4;
       const width = 0.83 + 0.23 * hash(seed, 10),
         round = 0.65 * hash(seed, 11);
-      const light = 0.79 + 0.35 * hash(seed, 9) + k * 0.01;
+      const light = single ? 1.09 : 0.79 + 0.35 * hash(seed, 9) + k * 0.01;
       patch(cx, cy, 1.23 * r, (i, dx, dy) => {
         const v = (s * dx - c * dy) / r,
           u = (c * dx + s * dy) / (r * width) + curl * v * v,
@@ -136,9 +143,9 @@ export function ivyAtlas(n = 256) {
         const wear = clamp(dry + 0.3 * mottle + 0.24 * clamp(1 - edge * 0.65) + 0.12 * grain);
         const shade =
           light * (0.9 + 0.25 * mottle + 0.13 * grain + 0.11 * v + 0.06 * distance + 0.075 * u);
-        rgba[j] = Math.min(255, (102 + 54 * wear) * shade + 47 * vein);
-        rgba[j + 1] = (126 + 3 * wear) * shade + 33 * vein;
-        rgba[j + 2] = (73 - 17 * wear) * shade + 23 * vein;
+        rgba[j] = Math.min(255, (76 + 52 * wear) * shade + 39 * vein);
+        rgba[j + 1] = (132 + 3 * wear) * shade + 32 * vein;
+        rgba[j + 2] = (79 - 17 * wear) * shade + 23 * vein;
         rgba[j + 3] = Math.max(rgba[j + 3], 255 * alpha);
         orm[j] = 216 + 29 * clamp(0.48 + distance * 0.54);
         orm[j + 1] = 128 + 41 * wear + 23 * mottle + 14 * grain + 25 * vein;

@@ -192,25 +192,36 @@ export function roadAtlas(
       road.push(i);
     } else rest.push(i);
   }
-  if (!road.length || !rest.length) return;
+  if (!road.length) return;
   const near = profile.nearDensity ?? density;
   if (!Number.isInteger(near) || near < density) return;
   // Stack two grids. Both read one occupancy mask so a density boundary
   // cannot turn into a faded strip or a duplicate pair of triangles.
-  const wide = (cell: number) => {
+  // A focus boundary can leave only nine samples along one axis. Give
+  // slab/soil edges a square high-density cell too, if the page fits.
+  // Drop only that extension on tight budgets, keeping the focus intact.
+  const priority = (cell: number) => {
     const i = 8 * cell;
-    return (
-      near > density &&
-      Math.min(
-        Math.abs(src.uvs[i + 4] - src.uvs[i]) * atlas.width,
-        Math.abs(src.uvs[i + 5] - src.uvs[i + 1]) * atlas.height
-      ) >
-        density + 0.01
-    );
+    const u = Math.abs(src.uvs[i + 4] - src.uvs[i]) * atlas.width,
+      v = Math.abs(src.uvs[i + 5] - src.uvs[i + 1]) * atlas.height;
+    if (near === density || Math.max(u, v) <= density + 0.01) return 0;
+    if (Math.min(u, v) > density + 0.01) return 2;
+    const k = STRIDE * (src.positions[12 * cell] - SIDE * src.positions[12 * cell + 2]);
+    const a = layers[k],
+      b = layers[k + 1];
+    return (a === slabs && ground.layers.includes(b)) || (b === slabs && ground.layers.includes(a))
+      ? 1
+      : 0;
   };
-  const high = road.filter(wide).length;
-  const low = road.length - high;
-  const layout = roadLayout(low, high, density, near, maxSide);
+  const ranks = road.map(priority);
+  let threshold = 1;
+  let high = ranks.filter((n) => n >= threshold).length;
+  let layout = roadLayout(road.length - high, high, density, near, maxSide);
+  if (!layout && ranks.includes(1)) {
+    threshold = 2;
+    high = ranks.filter((n) => n >= threshold).length;
+    layout = roadLayout(road.length - high, high, density, near, maxSide);
+  }
   if (!layout) return;
   const { regular, focus, width, height, basePitch, nearPitch } = layout;
   const rgba = new Uint8Array(width * height * 4),
@@ -235,7 +246,7 @@ export function roadAtlas(
     const x0 = mesh.positions[i * 12],
       z0 = -mesh.positions[i * 12 + 2];
     const cornerIndex = x0 + (SIDE + 1) * z0;
-    const group = wide(road[i]) ? focus : regular;
+    const group = ranks[i] >= threshold ? focus : regular;
     const { cols, pitch } = group,
       n = pitch - 2 * pad,
       cell = group.index++;

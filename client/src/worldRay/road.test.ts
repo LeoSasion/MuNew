@@ -164,3 +164,37 @@ it('filters narrow source charts across adjacent texel centres at the authored b
   expect(sample(8)).toBeGreaterThan(sample(0) + 31);
   expect(sample(23)).toBeGreaterThan(245);
 });
+
+it('restores square detail on stretched mixed cells even when every land cell is a lane', () => {
+  const { land, moor, field, atlas } = scene();
+  // Five road tiles and no water, indoor floor or other residual surface.
+  moor.set([6, 8, 255, 255, 0, 0], 6);
+  moor.set([6, 255], 4 * 6);
+  const uvs = land.uvs;
+  uvs.set([0, 0, 1, 0, 1, 9 / 80, 0, 9 / 80], 0);
+  uvs.set([0, 0, 1, 0, 1, 1, 0, 1], 8);
+  const expand = (src: Uint8Array) =>
+    Uint8Array.from({ length: 80 * 80 * 4 }, (_, i) => src[i % 4]);
+  const source = {
+    width: 80,
+    height: 80,
+    rgba: expand(atlas.rgba),
+    normal: expand(atlas.normal),
+    orm: expand(atlas.orm),
+  };
+  const settings = { ...rules, exclude: () => false, nearDensity: 96 };
+  const r = roadAtlas(land, moor, source, field, ground, settings)!;
+  expect(r.land.indices.length).toBe(0);
+  expect(r.mesh.indices).toEqual(land.indices);
+  expect(r.focused).toBe(2);
+  const uv = r.mesh.uvs;
+  expect((uv[4] - uv[0]) * r.maps.width).toBeCloseTo(96, 3);
+  expect((uv[5] - uv[1]) * r.maps.height).toBeCloseTo(96, 3);
+  const tight = roadAtlas(land, moor, source, field, ground, {
+    ...settings,
+    maxSide: 188,
+    exclude: rules.exclude,
+  })!;
+  expect(tight.focused).toBe(1);
+  expect(tight.mesh.positions).toEqual(land.positions.slice(0, 48));
+});
