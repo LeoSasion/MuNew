@@ -947,9 +947,10 @@ diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
 index 351fae0b..50474ac2 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
-@@ -14,4 +14,9 @@ import {
+@@ -14,4 +14,10 @@ import {
    type Node,
  } from '../libs/babylon/exports';
++import { innkeeper } from './innkeeper';
 +import { ActorCache } from './actorCache';
 +import { rememberModel } from './downloadProfiles';
 +import { sharedGear } from './sharedGear';
@@ -1307,6 +1308,17 @@ index 351fae0b..50474ac2 100644
 +    }
    }
 
+@@ -768,5 +789,9 @@ export async function loadGLTF(
+   let skeleton = entries.skeletons[0];
+
+-  if (!skeleton && filePath.includes('player.glb')) {
++  // Female01 contains animation tracks but no mesh. Its four linked
++  // parts would otherwise keep their independent, stationary bind poses.
++  const resident = fileName === 'Female01.glb' &&
++    innkeeper.instances.has(world.getByNetId(innkeeper.netId)!);
++  if (!skeleton && (filePath.includes('player.glb') || resident)) {
+     skeleton = synthesizeRigSkeleton(root, fileName, scene);
+   }
 @@ -777,5 +797,6 @@ export async function loadGLTF(
    // the raw, tilted BMD orientation. Instantiated clones do not inherit the
    // auto-play, so reproduce it here.
