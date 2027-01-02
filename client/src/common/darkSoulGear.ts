@@ -6,7 +6,7 @@ import { improvedItemEffectsOn } from './itemEffectMode';
 import { filterAnisotropy } from './materialQuality';
 import { authoredPbrEntry, textureSourceName } from './pbrMaps';
 
-type Panel = { model: string; color: string; label: string };
+type Panel = { model: string; color: string; flow: string; label: string };
 
 // S6 item 22 in groups 7–11. Source labels survive HD pack changes.
 // Static URLs let Vite fingerprint and package these separately from the GLBs.
@@ -14,31 +14,37 @@ const panels = new Map<string, Panel>([
   ['head_15m', {
     model: 'Player/HelmMale23.glb',
     color: new URL('./munew-dark-soul/helm.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/helm-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-helm.webp',
   }],
   ['upper_15m', {
     model: 'Player/ArmorMale23.glb',
     color: new URL('./munew-dark-soul/armor.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/armor-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-armor.webp',
   }],
   ['lower_15m', {
     model: 'Player/PantMale23.glb',
     color: new URL('./munew-dark-soul/pants.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/pants-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-pants.webp',
   }],
   ['lower2_15m', {
     model: 'Player/PantMale23.glb',
     color: new URL('./munew-dark-soul/mantle.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/mantle-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-mantle.webp',
   }],
   ['gloves_15m', {
     model: 'Player/GloveMale23.glb',
     color: new URL('./munew-dark-soul/gloves.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/gloves-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-gloves.webp',
   }],
   ['boots_15m', {
     model: 'Player/BootMale23.glb',
     color: new URL('./munew-dark-soul/boots.webp', import.meta.url).href,
+    flow: new URL('./munew-dark-soul/boots-flow.webp', import.meta.url).href,
     label: 'munew-dark-soul-boots.webp',
   }],
 ]);
@@ -48,6 +54,8 @@ type Surface = {
   files?: Awaited<ReturnType<typeof authoredPbrEntry>>;
   albedo: Texture;
   emit?: Texture;
+  flowUrl: string;
+  flow?: Texture;
   detail?: { normal: Texture | null; metallicRoughness: Texture; emissive: null };
 };
 
@@ -77,7 +85,7 @@ function dataMap(scene: Scene, file: string): Texture {
 // used by Data/PBR/manifest.json. Never relabel the loader's shared texture.
 function createSurface(scene: Scene, panel: Panel): Surface {
   const albedo = load(scene, panel.color, true);
-  const surface: Surface = { scene, albedo };
+  const surface: Surface = { scene, albedo, flowUrl: panel.flow };
   const selectMaps = () => {
     albedo.name = panel.label;
     const internal = albedo.getInternalTexture() as { label?: string } | null;
@@ -100,13 +108,22 @@ export function darkSoulSurface(mesh: AbstractMesh): Surface | null {
   return surface && !meta.brightMesh && ready(surface.albedo) ? surface : null;
 }
 
-// The classic and PBR paths share the same authored RGB emission and halo.
+// Classic and PBR use the same inset RGB core. Only PBR traces the walls.
 // The star pass owns the same Shiny02 sampler, so it takes precedence.
 export function darkSoulMask(mesh: AbstractMesh): Texture | null {
   const surface = darkSoulSurface(mesh);
   if (!surface?.files?.emissive || mesh.metadata.bodyShine?.star || !improvedItemEffectsOn()) return null;
   const emit = surface.emit ??= dataMap(surface.scene, surface.files.emissive);
   return ready(emit) ? emit : null;
+}
+
+// PBR reuses the otherwise black emissive slot. A missing field keeps the
+// original pulse. Never bind vector data during an aura or ordinary shading.
+export function darkSoulFlow(mesh: AbstractMesh): Texture | null {
+  const surface = darkSoulSurface(mesh);
+  if (!surface || !surface.emit || mesh.metadata.bodyShine?.aura || !darkSoulMask(mesh)) return null;
+  const flow = surface.flow ??= load(surface.scene, surface.flowUrl);
+  return ready(flow) ? flow : null;
 }
 
 // Only the PBR material calls this. No derivatives, texture readback or

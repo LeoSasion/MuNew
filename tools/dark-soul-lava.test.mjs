@@ -15,7 +15,7 @@ const panels = [
   ['Pant', 'lower2_15m', 'mantle'],
 ];
 const files = panels.flatMap(([, , name]) =>
-  ['', '-emit', '-normal', '-mr'].map(s => name + s + '.webp'));
+  ['', '-emit', '-flow', '-normal', '-mr'].map(s => name + s + '.webp'));
 
 test('the six Dark Soul panels ship a complete WebP set', () => {
   assert.deepEqual(readdirSync(maps).filter(f => f.endsWith('.webp')).sort(), [...files].sort());
@@ -28,17 +28,23 @@ test('the six Dark Soul panels ship a complete WebP set', () => {
   }
 });
 
-test('emission stays lossless with separate eyes and half-size mantle embroidery', () => {
+test('six relief atlases pair flow and metric profiles at emission resolution', () => {
   const sizes = {
     armor: [384, 384], helm: [384, 384], gloves: [192, 192], boots: [160, 320],
     pants: [256, 256], mantle: [224, 224],
   };
   for (const [name, expected] of Object.entries(sizes)) {
+    const field = readFileSync(new URL(name + '-flow.webp', maps));
+    assert.equal(field.toString('ascii', 12, 16), 'VP8L', name);
+    const header = field.readUInt32LE(21);
+    assert.equal((header >>> 28) & 1, name === 'armor' ? 1 : 0, name + ' projection metadata');
     const data = readFileSync(new URL(name + '-emit.webp', maps));
     assert.equal(data.toString('ascii', 12, 16), 'VP8L', name);
     assert.equal(data[20], 0x2f, name);
     // VP8L packs width - 1 and height - 1 into two 14-bit fields.
     const dims = data.readUInt32LE(21);
+    assert.deepEqual([1 + (header & 0x3fff), 1 + ((header >>> 14) & 0x3fff)],
+      [expected[0] * 2, expected[1]], name + ' needs two equal charts');
     assert.deepEqual([1 + (dims & 0x3fff), 1 + ((dims >>> 14) & 0x3fff)], expected, name);
   }
 });
@@ -98,7 +104,7 @@ async function setup(t) {
 }
 
 test('worn clones share each ready map per scene, with lazy relief and live glow', async t => {
-  const { wearDarkSoulLava, darkSoulSurface, darkSoulMask, darkSoulDetail, options, uploads, get } = await setup(t);
+  const { wearDarkSoulLava, darkSoulSurface, darkSoulMask, darkSoulFlow, darkSoulDetail, options, uploads, get } = await setup(t);
   const scene = {};
   for (const [part, source, name] of panels) {
     const path = 'Player/' + part + 'Male23.glb';
@@ -135,6 +141,16 @@ test('worn clones share each ready map per scene, with lazy relief and live glow
     assert.ok(emit.url.endsWith('/Data/PBR/' + surface.files.emissive));
     emit.ready = true;
     assert.equal(darkSoulMask(clone), emit);
+    assert.equal(darkSoulFlow(clone), null);
+    const flow = get(name + '-flow.webp');
+    assert.equal(flow.gammaSpace, false);
+    flow.ready = true;
+    assert.equal(darkSoulFlow(other), flow);
+    clone.metadata.bodyShine = { aura: { x: 1, y: 0, z: 0 } };
+    assert.equal(darkSoulFlow(clone), null);
+    clone.metadata.bodyShine = null;
+    flow.fail();
+    assert.equal(darkSoulFlow(clone), null);
     assert.equal(darkSoulMask(other), emit);
     options.improved = false;
     assert.equal(darkSoulMask(clone), null);

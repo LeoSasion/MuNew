@@ -635,16 +635,23 @@ index 4392ee5a..0d6df34f 100644
    for (const [t, v] of candidates) {
      if (hasItemIconFile(group, num, t, v)) urls.push(packUrl(group, num, t, v));
 diff --git a/src/common/itemMaterial.ts b/src/common/itemMaterial.ts
-index 32215fd9..02e223db 100644
+index 32215fd..7875286 100644
 --- a/src/common/itemMaterial.ts
 +++ b/src/common/itemMaterial.ts
-@@ -9,4 +9,5 @@ import {
+@@ -1,3 +1,4 @@
+ import {
++  Matrix,
+   CustomMaterial,
+   PBRCustomMaterial,
+@@ -9,4 +10,7 @@ import {
    type Scene,
  } from '../libs/babylon/exports';
-+import { darkSoulDetail, darkSoulMask, darkSoulSurface } from './darkSoulGear';
++import { pulseGlsl, pulseSeconds } from './lavaPulse';
++import { lavaRelief } from './lavaRelief';
++import { darkSoulDetail, darkSoulFlow, darkSoulMask, darkSoulSurface } from './darkSoulGear';
  import type { BodyShine } from './modelObject';
  import { pbrMapsFor, pbrPlaceholders } from './pbrMaps';
-@@ -552,9 +553,10 @@ function addLitDefines(material: ItemMaterial, scene: Scene): void {
+@@ -552,9 +556,10 @@ function addLitDefines(material: ItemMaterial, scene: Scene): void {
    };
 
 -  scene.onBeforeRenderObservable.add(() => {
@@ -656,33 +663,41 @@ index 32215fd9..02e223db 100644
 +  material.onDisposeObservable.addOnce(() => scene.onBeforeRenderObservable.remove(watch));
  }
 
-@@ -572,4 +574,5 @@ const FX_AURA = 0x1000; // Ultra's outlaw: black body, itemGlow on the edge and
+@@ -572,4 +577,5 @@ const FX_AURA = 0x1000; // Ultra's outlaw: black body, itemGlow on the edge and
  const FX_AURA_WING = 0x2000; // ...a wing: the membrane's own pattern is the vein
  const FX_AURA_BONE = 0x4000; // ...a wing's bone frame: lit red from its art
 +const FX_LAVA = 0x8000; // worn Dark Soul, including +0
 
  /** Tint of the body shine passes, per mesh (`ModelObject.BodyShine`). */
-@@ -677,6 +680,29 @@ const PBR_VARS: ShaderVars = {
+@@ -677,6 +683,37 @@ const PBR_VARS: ShaderVars = {
  };
 
-+// Static UVs keep the fissures pinned to the armour. Animate heat inside
-+// them, after the level passes so even polished metal has a warm core.
++// The six panels share the player's rig, including when they use separate
++// materials. Bone 18 follows the same convention as itemGlowSystem (+ root).
++const lavaFrame = Matrix.Identity();
++function bindPulse(effect: Effect, mesh: AbstractMesh) {
++  const chest = mesh.skeleton?.bones[19]?.getTransformNode();
++  if (chest) chest.getWorldMatrix().invertToRef(lavaFrame);
++  else Matrix.IdentityToRef(lavaFrame);
++  effect.setMatrix('muLavaFrame', lavaFrame);
++  effect.setFloat2('muLavaCycle', (itemGlowClock() % pulseSeconds) / pulseSeconds, chest ? 1 : 0);
++}
++
 +const lavaPass = (color: string, pbr: boolean) => `
 +  #ifdef ${pbr ? 'ALBEDO' : 'DIFFUSE'}
 +    if ((fx & ${FX_LAVA}) != 0) {
 +      vec2 lavaUV = ${pbr ? 'vAlbedoUV' : 'vDiffuseUV'};
 +      vec3 ember = texture2D(shiny2Sampler, lavaUV).rgb;
-+      // Phase by temperature so matching edges across UV islands pulse together.
-+      // The pale core stays steadier than the amber fracture walls.
-+      float heat = 1.06 + (0.12 - 0.08 * ember.g) * sin(time * 1.52 - 1.25 * ember.g);
-+      #ifdef IMAGEPROCESSINGPOSTPROCESS
-+        // The post chain receives scene-linear energy. Preserve dim red
-+        // fissures while reserving the bloom threshold for the hot chips.
-+        vec3 hot = ember * (ember * vec3(1.56, 1.41, 1.16) + vec3(0.18, 0.085, 0.045));
-+      #else
-+        vec3 hot = ember;
++      vec3 localPoint = (muLavaFrame * vec4(vPositionW, 1.)).xyz;
++      float cover = 0.9 * ember.r;
++      vec3 flow = vec3(0.), lightFilter = vec3(1.), rock = vec3(0.);
++      ${pbr ? lavaRelief : ''}
++      vec3 hot = muLavaCycle.y > 0.5 ? muLavaPulse(localPoint, ember, muLavaCycle.x, lavaUV, flow) : ember;
++      hot = hot * lightFilter + rock;
++      #ifndef IMAGEPROCESSINGPOSTPROCESS
++        hot = pow(max(vec3(0.), hot / (0.73 + hot)), vec3(0.454545));
 +      #endif
-+      ${color}.rgb = ${color}.rgb * (1.0 - 0.9 * ember.r) + hot * heat;
++      ${color}.rgb = ${color}.rgb * (1.0 - cover) + hot;
 +    }
 +  #endif
 +`;
@@ -693,7 +708,7 @@ index 32215fd9..02e223db 100644
 +    highp int fx = int(${ITEM_FX_UNIFORM});
      int fxLevel = fx & ${FX_LEVEL_MASK};
      bool fxExc = (fx & ${FX_EXCELLENT}) != 0;
-@@ -811,14 +837,14 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
+@@ -811,14 +848,14 @@ const legacyPasses = ({ color, texel, bodyLight }: ShaderVars) => `
      }
 
 +  ${lavaPass(color, color === PBR_VARS.color)}
@@ -711,7 +726,7 @@ index 32215fd9..02e223db 100644
 +}>();
 
  /**
-@@ -833,5 +859,6 @@ let chromeScene: Scene | null = null;
+@@ -833,5 +870,6 @@ let chromeScene: Scene | null = null;
   */
  function getChromeTextures(scene: Scene) {
 -  if (chromeTextures && chromeScene === scene) return chromeTextures;
@@ -719,14 +734,14 @@ index 32215fd9..02e223db 100644
 +  if (cached) return cached;
 
    const load = (file: string, clamp: boolean, nearest: boolean) => {
-@@ -850,5 +877,5 @@ function getChromeTextures(scene: Scene) {
+@@ -850,5 +888,5 @@ function getChromeTextures(scene: Scene) {
 
      void loadMuSprite(`Effect/${file}`).then(
 -      sprite => texture.updateURL(sprite.url),
 +      sprite => { if (!scene.isDisposed) texture.updateURL(sprite.url); },
        error => console.error(`Could not load item chrome map ${file}:`, error)
      );
-@@ -857,6 +884,5 @@ function getChromeTextures(scene: Scene) {
+@@ -857,6 +895,5 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  chromeScene = scene;
@@ -734,7 +749,7 @@ index 32215fd9..02e223db 100644
 +  const textures = {
      chrome: load('Chrome01.OZJ', false, false),
      shiny: load('Shiny01.OZJ', true, false),
-@@ -865,5 +891,6 @@ function getChromeTextures(scene: Scene) {
+@@ -865,5 +902,6 @@ function getChromeTextures(scene: Scene) {
    };
 
 -  return chromeTextures;
@@ -742,7 +757,7 @@ index 32215fd9..02e223db 100644
 +  return textures;
  }
 
-@@ -871,7 +898,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
+@@ -871,7 +909,5 @@ type ItemMaterial = CustomMaterial | PBRCustomMaterial;
 
  /** The item-effect uniforms both variants share. */
 -function addItemUniforms(material: ItemMaterial, scene: Scene) {
@@ -751,7 +766,14 @@ index 32215fd9..02e223db 100644
 +function addItemUniforms(material: ItemMaterial) {
    material.AddUniform(ITEM_FX_UNIFORM, 'float', 0);
    material.AddUniform(SNOW_CAP_UNIFORM, 'float', 0);
-@@ -891,12 +916,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
+@@ -885,4 +921,6 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
+   material.AddUniform(TOON_CAM_X_UNIFORM, 'vec3', null);
+   material.AddUniform(TOON_CAM_Y_UNIFORM, 'vec3', null);
++  material.AddUniform('muLavaFrame', 'mat4', null);
++  material.AddUniform('muLavaCycle', 'vec2', null);
+   material.AddUniform('time', 'float', 0);
+   material.AddUniform('chromeColor', 'vec3', null);
+@@ -891,12 +929,13 @@ function addItemUniforms(material: ItemMaterial, scene: Scene) {
    material.AddUniform('itemGlow', 'vec3', null);
    material.AddUniform(BODY_SHINE_UNIFORM, 'vec3', null);
 -  material.AddUniform(COVERAGE_UNIFORM, 'float', 1);
@@ -771,7 +793,7 @@ index 32215fd9..02e223db 100644
 +  }
  }
 
-@@ -909,10 +935,10 @@ function bindItemEffect(
+@@ -909,10 +948,10 @@ function bindItemEffect(
    effect: Effect,
    mesh: AbstractMesh,
 -  time: number
@@ -784,17 +806,20 @@ index 32215fd9..02e223db 100644
 -  effect.setFloat('time', time + (mesh.metadata?.timeOffset ?? 0));
    effect.setFloat(COVERAGE_UNIFORM, mesh.metadata?.coverage ?? 1);
    bindItemFrame(effect, frame);
-@@ -974,5 +1000,9 @@ function bindItemEffect(
+@@ -974,5 +1013,12 @@ function bindItemEffect(
    }
 
-+  if (lava && !auraOn) fx |= FX_LAVA;
++  if (lava && !auraOn) {
++    fx |= FX_LAVA;
++    bindPulse(effect, mesh);
++  }
    effect.setFloat(ITEM_FX_UNIFORM, fx);
-+  if (fx & (FX_LEGACY | FX_BODY_SHINE | FX_LAVA)) {
++  if (fx & (FX_LEGACY | FX_BODY_SHINE)) {
 +    effect.setFloat('time', time + (mesh.metadata?.timeOffset ?? 0));
 +  }
 
    // Snow caps: only map props flagged for it, never a glow card. The mesh's
-@@ -1073,8 +1103,12 @@ export function packBodyLightFor(
+@@ -1073,8 +1119,12 @@ export function packBodyLightFor(
  const packedLight = [1, 1, 1];
 
 -function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
@@ -809,14 +834,14 @@ index 32215fd9..02e223db 100644
 +  } else if (bodyLight && UNIFIED_LIGHT_MODEL) {
      // `cardGain`: emissive effect art's exposure (effects/core `lightCardGain`),
      // which the cap above would otherwise fold back to 1.
-@@ -1085,5 +1119,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1085,5 +1135,5 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
 
      effect.setFloat4(
 -      uniform,
 +      BODY_LIGHT_UNIFORM,
        packedLight[0] * blend,
        packedLight[1] * blend,
-@@ -1091,24 +1125,54 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
+@@ -1091,24 +1141,54 @@ function bindBodyLight(effect: Effect, mesh: AbstractMesh, uniform: string) {
        mesh.visibility
      );
 -  }
@@ -885,7 +910,7 @@ index 32215fd9..02e223db 100644
 +    bindBodyLight(effect, mesh);
    });
  }
-@@ -1219,7 +1283,7 @@ export function createItemMaterial(
+@@ -1219,7 +1299,7 @@ export function createItemMaterial(
    simpleMaterial.specularColor.setAll(0);
 
 -  simpleMaterial.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -895,7 +920,14 @@ index 32215fd9..02e223db 100644
 +  addItemUniforms(simpleMaterial);
    // Outside the Material UBO, so the per-mesh write below actually lands -
    // see bindBodyLight.
-@@ -1266,21 +1330,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
+@@ -1231,5 +1311,5 @@ export function createItemMaterial(
+
+   simpleMaterial.Fragment_Definitions(
+-    lightTintGlsl() +
++    pulseGlsl + lightTintGlsl() +
+       cloudFieldGlsl(false) +
+       INSTANCE_FRAGMENT_DEFINITIONS +
+@@ -1266,21 +1346,10 @@ ${bright || flatLit ? '' : sunResponseGlsl('diffuseBase', '') + UNCLAMP}${
  `);
 
 -  trackTime(scene, now => {
@@ -923,7 +955,7 @@ index 32215fd9..02e223db 100644
 +    }
    });
 
-@@ -1335,9 +1388,10 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1335,9 +1404,10 @@ export function createItemPbrMaterial(scene: Scene) {
    const flat = pbrPlaceholders(scene);
 
 -  material.maxSimultaneousLights = 2 + pointLightPoolSize();
@@ -935,7 +967,7 @@ index 32215fd9..02e223db 100644
 +  material.onDisposeObservable.addOnce(() => pbrMaterials.delete(material));
    material.useMetallnessFromMetallicTextureBlue = true;
    material.useRoughnessFromMetallicTextureGreen = true;
-@@ -1375,8 +1429,8 @@ export function createItemPbrMaterial(scene: Scene) {
+@@ -1375,8 +1445,8 @@ export function createItemPbrMaterial(scene: Scene) {
    applyPbrDetail(material);
 
 -  addItemUniforms(material, scene);
@@ -946,7 +978,36 @@ index 32215fd9..02e223db 100644
 +  material.AddUniform('muEmissiveSampler', 'sampler2D', null);
    addLitDefines(material, scene);
 
-@@ -1428,28 +1482,19 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
+@@ -1384,5 +1454,5 @@ export function createItemPbrMaterial(scene: Scene) {
+
+   material.Fragment_Definitions(
+-    lightTintGlsl() +
++    pulseGlsl + lightTintGlsl() +
+       cloudFieldGlsl(false) +
+       INSTANCE_FRAGMENT_DEFINITIONS +
+@@ -1420,6 +1490,20 @@ ${snowCapGlsl('surfaceAlbedo')}
+   `);
+
++  // Preserve metallic trim. Read the raw blue channel before quality scaling.
++  material.Fragment_Custom_MetallicRoughness(`
++    #ifdef REFLECTIVITY
++    if ((int(${ITEM_FX_UNIFORM}) & ${FX_LAVA}) != 0 && ${DETAIL_UNIFORM} > 0.0) {
++      float trim = smoothstep(38.0/255.0, 94.0/255.0, surfaceMetallicOrReflectivityColorMap.b);
++      surfaceAlbedo *= mix(0.061, 1.0, trim);
++      metallicRoughness.r *= trim;
++      metallicRoughness.g = mix(249.0/255.0, metallicRoughness.g, trim);
++    }
++    #endif
++  `);
++
+   material.Fragment_Before_Fog(`
+-    finalColor.rgb += texture2D(muEmissiveSampler, vAlbedoUV).rgb * ${PBR_EMISSIVE_GAIN} * ${DETAIL_UNIFORM};
++    if ((int(${ITEM_FX_UNIFORM}) & ${FX_LAVA}) == 0) {
++      finalColor.rgb += texture2D(muEmissiveSampler, vAlbedoUV).rgb * ${PBR_EMISSIVE_GAIN} * ${DETAIL_UNIFORM};
++    }
+ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
+     finalColor.rgb = muLightTint(finalColor.rgb, diffuseBase);
+@@ -1428,28 +1512,19 @@ ${sunResponseGlsl('finalColor.rgb', 'surfaceAlbedo')}
    material.Fragment_Before_FragColor(legacyPasses(PBR_VARS));
 
 -  trackTime(scene, now => {
@@ -986,7 +1047,7 @@ index 32215fd9..02e223db 100644
 +      'reflectivitySampler',
 +      maps?.metallicRoughness ?? flat.metallicRoughness
 +    );
-+    effect.setTexture('muEmissiveSampler', maps?.emissive ?? flat.black);
++    effect.setTexture('muEmissiveSampler', (surface ? darkSoulFlow(mesh) : maps?.emissive) ?? flat.black);
 +  }, flat.black);
 
    return material;
