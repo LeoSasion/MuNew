@@ -182,6 +182,7 @@ class CheckoutTests(unittest.TestCase):
         'Data/Object7/snotice.OZJ', 'Data/Skill/gmmzine.OZJ', 'Data-v097d/Gate.bmd',
         'public/game-assets/World1/EncTerrain1.map', 'public/game-assets/Player/Angel.glb',
         'public/packs/pack.json', 'public/items/item.png',
+        'Data/World1/TileGrass02.OZT',
     ] + [f'Data/Object8/wt{n:02d}.OZJ' for n in range(32)]
     raw = ['Data/Player/player.bmd', 'Data/World1/EncTerrain1.map',
            'Data/Interface/UI/Face.tga', 'Data/Object8/wt32.OZJ', 'Data/Monster/raw.bmd']
@@ -246,6 +247,20 @@ class CheckoutTests(unittest.TestCase):
         prepare.prepare(True)
         self.check_paths(runtime=True, full=True)
         self.assertEqual(local.read_text(), 'local change')
+
+    def test_old_sparse_profile_expands_once_for_grass_sources(self):
+        with patch.object(prepare, 'SUPPLEMENTS', set()):
+            prepare.prepare(False)
+        item = self.work / 'Data/World1/TileGrass02.OZT'
+        self.assertFalse(item.exists())
+        settings = json.loads(self.state.read_text())
+        del settings['grass_sources']
+        self.state.write_text(json.dumps(settings))
+        prepare.prepare(False)
+        self.assertTrue(item.is_file())
+        item.write_text('custom art')
+        prepare.prepare(False)
+        self.assertEqual(item.read_text(), 'custom art')
 
     def test_legacy_asset_checkout_remains_full(self):
         prepare.prepare(False, full_data=True)

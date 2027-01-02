@@ -64,13 +64,15 @@ type LampState = {
   radial?: { x: number; z: number; power: number; weights: Float64Array };
 };
 const emitterTiles = new Map<TerrainLightEmitter, LampState>();
-const touched: number[] = [];
-let touchedCount = 0;
+const written: number[] = [];
 let touchedDirty = true;
 let wasActive = false;
 let stamped = false;
 
-/** `touched` as a flag per tile, for readers that test a sample point. */
+// Each rebuild uses two successive byte values. The lower marks the
+// conservative footprint for readers. The upper marks actual writes,
+// including receding edges that must be cleared after sub-tile movement.
+let writeMark = 0;
 const touchedMask = new Uint8Array(TERRAIN_SIZE * TERRAIN_SIZE);
 
 /** Bumped whenever the tiles the layer may have written change, idling included. */
@@ -99,8 +101,9 @@ export function initTerrainDynamicLight(liftedBaked: Float32Array): void {
 
 function resetEmitters(): void {
   emitterTiles.clear();
-  touched.length = touchedCount = 0;
+  written.length = 0;
   touchedDirty = true;
+  writeMark = 0;
   touchedMask.fill(0);
   wasActive = stamped = false;
   touchedVersion++;
@@ -213,12 +216,13 @@ export function terrainLightTouchesSample(x: number, z: number): boolean {
 
   const xi = Math.floor(x);
   const yi = Math.floor(z);
+  const footprint = writeMark - 1;
 
   return (
-    touchedMask[TERRAIN_INDEX_REPEAT(xi, yi)] !== 0 ||
-    touchedMask[TERRAIN_INDEX_REPEAT(xi + 1, yi)] !== 0 ||
-    touchedMask[TERRAIN_INDEX_REPEAT(xi + 1, yi + 1)] !== 0 ||
-    touchedMask[TERRAIN_INDEX_REPEAT(xi, yi + 1)] !== 0
+    touchedMask[TERRAIN_INDEX_REPEAT(xi, yi)] >= footprint ||
+    touchedMask[TERRAIN_INDEX_REPEAT(xi + 1, yi)] >= footprint ||
+    touchedMask[TERRAIN_INDEX_REPEAT(xi + 1, yi + 1)] >= footprint ||
+    touchedMask[TERRAIN_INDEX_REPEAT(xi, yi + 1)] >= footprint
   );
 }
 
@@ -234,9 +238,13 @@ export function registerTerrainLight(emitter: TerrainLightEmitter): () => void {
 }
 
 function rebuildTouched(): void {
-  // Reuse the sample mask for deduplication, including the 255 → 0 seam.
-  for (let i = 0; i < touchedCount; i++) touchedMask[touched[i]] = 0;
-  touchedCount = 0;
+  // Avoid clearing 64 KiB on every tile crossing by a moving light.
+  writeMark += 2;
+  if (writeMark > 255) {
+    touchedMask.fill(0);
+    writeMark = 2;
+  }
+  written.length = 0;
 
   for (const lamp of emitterTiles.values()) {
     const { emitter } = lamp;
@@ -249,10 +257,7 @@ function rebuildTouched(): void {
 
     for (let y = yi - range; y <= yi + range; y++) {
       for (let x = xi - range; x <= xi + range; x++) {
-        const tile = TERRAIN_INDEX_REPEAT(x, y);
-        if (touchedMask[tile]) continue;
-        touchedMask[tile] = 1;
-        touched[touchedCount++] = tile;
+        touchedMask[TERRAIN_INDEX_REPEAT(x, y)] = writeMark - 1;
       }
     }
   }
@@ -266,8 +271,8 @@ function resetTouched(clearTexture: boolean): void {
   if (!stamped || !primary || !baked || !floor || !bodyLift || !deltaBytes) return;
   stamped = false;
 
-  for (let i = 0; i < touchedCount; i++) {
-    const o = touched[i] * CHANNELS;
+  for (let i = 0; i < written.length; i++) {
+    const o = written[i] * CHANNELS;
 
     primary[o] = baked[o];
     primary[o + 1] = baked[o + 1];
@@ -276,11 +281,11 @@ function resetTouched(clearTexture: boolean): void {
     floor[o] = floor[o + 1] = floor[o + 2] = 0;
     bodyLift[o] = bodyLift[o + 1] = bodyLift[o + 2] = 0;
     if (clearTexture) {
-      const d = touched[i] * 4;
+      const d = written[i] * 4;
       deltaBytes[d] = deltaBytes[d + 1] = deltaBytes[d + 2] = 0;
     }
   }
-  if (clearTexture && touchedCount) deltaDirty = true;
+  if (clearTexture && written.length) deltaDirty = true;
 }
 
 /**
@@ -332,7 +337,12 @@ function addTerrainLight(
       }
       if (lf < 0) continue;
 
-      const o = TERRAIN_INDEX_REPEAT(sx, sy) * CHANNELS;
+      const tile = TERRAIN_INDEX_REPEAT(sx, sy);
+      if (touchedMask[tile] !== writeMark) {
+        touchedMask[tile] = writeMark;
+        written.push(tile);
+      }
+      const o = tile * CHANNELS;
 
       if (bodyLift) {
         bodyLift[o] += r * lf;
@@ -410,9 +420,9 @@ export function updateTerrainDynamicLight(
   if (deltaBytes && floor) {
     const encode = DELTA_ENCODE * dynamicLightGain();
 
-    for (let i = 0; i < touchedCount; i++) {
-      const o = touched[i] * CHANNELS;
-      const d = touched[i] * 4;
+    for (let i = 0; i < written.length; i++) {
+      const o = written[i] * CHANNELS;
+      const d = written[i] * 4;
 
       // Compress by peak, not channel: preserve hue as bright pools overlap.
       const r = floor[o] * encode;
@@ -479,8 +489,6 @@ export function requestBakedTerrainLight(
   return baked ? sampleBilinear(baked, x, y, out) : false;
 }
 
-const bodyDelta = { x: 0, y: 0, z: 0 };
-
 /**
  * How much of the tile's dynamic light a surface takes as exposure.
  *
@@ -519,69 +527,47 @@ export function requestBodyTerrainLight(
   y: number,
   out: { x: number; y: number; z: number }
 ): boolean {
-  if (!requestBakedTerrainLight(x, y, out)) return false;
-
-  if (!wasActive || !bodyLift) return true;
-  // Away from all footprints the dynamic sample is known to be zero. The
-  // comparison still matters for negative or signed-zero baked channels.
-  if (!terrainLightTouchesSample(x, y)) {
-    if (out.x < 0) out.x = 0;
-    if (out.y < 0) out.y = 0;
-    if (out.z < 0) out.z = 0;
-    return true;
-  }
-  sampleBilinear(bodyLift, x, y, bodyDelta);
-  const r = bodyDelta.x * BODY_LIFT_SHARE;
-  const g = bodyDelta.y * BODY_LIFT_SHARE;
-  const b = bodyDelta.z * BODY_LIFT_SHARE;
-
-  if (r > out.x) out.x = r;
-  if (g > out.y) out.y = g;
-  if (b > out.z) out.z = b;
-
-  return true;
+  return baked ? sampleBilinear(baked, x, y, out, wasActive ? bodyLift : null) : false;
 }
 
 function sampleBilinear(
   field: Float32Array,
   x: number,
   y: number,
-  out: { x: number; y: number; z: number }
+  out: { x: number; y: number; z: number },
+  lift?: Float32Array | null
 ): boolean {
-  const xi = Math.floor(x);
-  const yi = Math.floor(y);
+  const xi = Math.floor(x), yi = Math.floor(y);
+  if (xi < 0 || yi < 0 || xi >= TERRAIN_SIZE - 1 || yi >= TERRAIN_SIZE - 1) return false;
 
-  if (xi < 0 || yi < 0 || xi >= TERRAIN_SIZE - 1 || yi >= TERRAIN_SIZE - 1) {
-    return false;
+  // The bounds check excludes both wrapping edges. The bake and the
+  // dynamic exposure use the same four neighbours and interpolation.
+  const tile = TERRAIN_INDEX(xi, yi);
+  const base = tile * CHANNELS;
+  const xd = x - xi, yd = y - yi;
+  out.x = bilinearChannel(field, base, xd, yd);
+  out.y = bilinearChannel(field, base + 1, xd, yd);
+  out.z = bilinearChannel(field, base + 2, xd, yd);
+
+  if (lift) {
+    const row = tile + TERRAIN_SIZE;
+    const lit = touchedMask[tile] === writeMark || touchedMask[tile + 1] === writeMark ||
+      touchedMask[row] === writeMark || touchedMask[row + 1] === writeMark;
+    const r = lit ? bilinearChannel(lift, base, xd, yd) * BODY_LIFT_SHARE : 0;
+    const g = lit ? bilinearChannel(lift, base + 1, xd, yd) * BODY_LIFT_SHARE : 0;
+    const b = lit ? bilinearChannel(lift, base + 2, xd, yd) * BODY_LIFT_SHARE : 0;
+    if (r > out.x) out.x = r;
+    if (g > out.y) out.y = g;
+    if (b > out.z) out.z = b;
   }
-
-  const i1 = TERRAIN_INDEX(xi, yi) * CHANNELS;
-  const i2 = TERRAIN_INDEX(xi + 1, yi) * CHANNELS;
-  const i3 = TERRAIN_INDEX(xi + 1, yi + 1) * CHANNELS;
-  const i4 = TERRAIN_INDEX(xi, yi + 1) * CHANNELS;
-
-  const xd = x - xi;
-  const yd = y - yi;
-
-  out.x = bilinearChannel(field, i1, i2, i3, i4, xd, yd);
-  out.y = bilinearChannel(field, i1 + 1, i2 + 1, i3 + 1, i4 + 1, xd, yd);
-  out.z = bilinearChannel(field, i1 + 2, i2 + 2, i3 + 2, i4 + 2, xd, yd);
-
   return true;
 }
 
-function bilinearChannel(
-  field: Float32Array,
-  i1: number,
-  i2: number,
-  i3: number,
-  i4: number,
-  xd: number,
-  yd: number
-): number {
-  const left = field[i1] + (field[i4] - field[i1]) * yd;
-  const right = field[i2] + (field[i3] - field[i2]) * yd;
-
+const ROW = TERRAIN_SIZE * CHANNELS;
+function bilinearChannel(field: Float32Array, i: number, xd: number, yd: number): number {
+  const j = i + CHANNELS;
+  const left = field[i] + (field[i + ROW] - field[i]) * yd;
+  const right = field[j] + (field[j + ROW] - field[j]) * yd;
   return left + (right - left) * xd;
 }
 

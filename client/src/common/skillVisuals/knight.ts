@@ -22,7 +22,7 @@ import { RIGHT_HAND_BONE } from '../weaponAttachment';
 import {
   whenClipKey, seq, atCaster, cm, TICK, weaponsOf, ticks, perTick, DEG, forwardOf, QUAKE_SCROLL, groundAt,
   explosion, sprite, particles, ringOf, after, WEAPON_LINK_BONE, CAST_HEIGHT, magicScrew, IMPACT_HEIGHT, toward,
-  lightAt, type SkillVisual, type SkillContext, type Step,
+  randInt, lightOn, lightAt, type SkillVisual, type SkillContext, type Step,
 } from './shared';
 
 // ---- dk2 steps
@@ -33,13 +33,17 @@ const rand = (min: number, max: number): number => min + Math.random() * (max - 
 const muAngles = (out: Vector3, pitch: number, roll: number, yaw: number): Vector3 => out.set(-pitch, -yaw, -roll);
 /** `VectorRotate((x, y, 0), AngleMatrix(0, 0, yaw))` in cm, added to `out` in tiles. MU (x, y) is world (x, z). */
 const addMuOffset = (out: Vector3, yaw: number, x: number, y: number): Vector3 => {
-  out.x += cm(x * Math.cos(yaw) - y * Math.sin(yaw));
-  out.z += cm(x * Math.sin(yaw) + y * Math.cos(yaw));
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  out.x += cm(x * cos - y * sin);
+  out.z += cm(x * sin + y * cos);
   return out;
 };
 /** `VectorRotate((0, -1, 0), AngleMatrix(pitch, 0, yaw))`: the way a JOINT_SPARK's `Velocity` carries its head. */
-const sparkHeading = (pitch: number, yaw: number): Vector3 =>
-  new Vector3(Math.sin(yaw) * Math.cos(pitch), -Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch));
+const sparkHeading = (pitch: number, yaw: number): Vector3 => {
+  const horizontal = Math.cos(pitch);
+  return new Vector3(Math.sin(yaw) * horizontal, -Math.sin(pitch), -Math.cos(yaw) * horizontal);
+};
 
 /** `RequestTerrainLight` at a point, as the grey level the original's BodyLight adds `o->Light` to. */
 function terrainLevel(x: number, z: number): number {
@@ -387,7 +391,7 @@ function quake(c: SkillContext, m: string, places: readonly QuakePlace[], life: 
 /** EarthQuake01's camera kick, `(rand() % 8 - 4) x 0.1`°, on the ticks its LifeTime is over 15 and a multiple of 3 (ZzzEffect.cpp:7109-7112). */
 function craterShake(): void {
   for (let lt = 33; lt > 15; lt -= 3) {
-    const kick = (): void => earthQuake((Math.floor(Math.random() * 8) - 4) * 0.1);
+    const kick = (): void => earthQuake((randInt(8) - 4) * 0.1);
     // Re-rolled through the tick, as every frame of it writes the global.
     delay(ticks(35 - lt), kick);
     delay(ticks(35 - lt + 0.5), kick);
@@ -542,12 +546,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
       sprite({ texture: TEX.flare, colour: [1, 0.5, 0.22], size: 2, seconds: ticks(12), grow: 1.3, growFrom: 0.5, fadeTail: 0.7 })(hit, c);
       particles({ recipe: FURY_BURST_SPARKS, count: 24 })(hit, c);
       ringOf(particles({ recipe: FURY_DUST, count: 1 }), 10, 1.1)(new Vector3(hit.x, hit.y - cm(20), hit.z), c);
-      const burst = hit.clone();
-      lighting.skillBody(c.scene, skill, 'burst', out => {
-        out.x = burst.x;
-        out.y = burst.y;
-        out.z = burst.z;
-      });
+      lighting.skillBody(c.scene, skill, 'burst', lightAt(hit));
     }
     for (let j = 0; j < 8; j++) {
       const at = new Vector3(hit.x + rand(-0.1, 0.1), hit.y, hit.z + rand(-0.1, 0.1));
@@ -589,11 +588,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
     craterShake();
     wallStones(c, crater, 11, 15, 10);
     if (hd) effects.spawn('particles', c.scene, crater, { recipe: FURY_EMBERS, rate: 10, seconds: ticks(24) });
-    lighting.skillBody(c.scene, skill, 'crater', out => {
-      out.x = crater.x;
-      out.y = crater.y;
-      out.z = crater.z;
-    });
+    lighting.skillBody(c.scene, skill, 'crater', lightOn(crater));
 
     // Five satellites at SubType + 72°·i, 100-249 cm out, on ground that is walkable, dry and there.
     const world = storeRef().world;
@@ -611,11 +606,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
       satellites.push({ at: p, scale, yaw });
       wallStones(c, p, 10, 35, 15);
       if (hd) after(ticks(4), particles({ recipe: FURY_EMBERS, rate: 4, seconds: ticks(28) }))(p, c);
-      lighting.skillBody(c.scene, skill, 'wall', out => {
-        out.x = p.x;
-        out.y = p.y;
-        out.z = p.z;
-      });
+      lighting.skillBody(c.scene, skill, 'wall', lightOn(p));
     }
     quake(c, MODEL.earthQuake4, satellites, 35, body, fadeThirty(35), 10, false, glowTint);
     quake(c, MODEL.earthQuake5, satellites, 40, body, rampThenFade(40), 15, true, glowTint);
@@ -632,7 +623,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
     const cracks: QuakePlace[] = [];
     for (let j = 0; j < 4; j++) {
       const step = rand(85, 100);
-      if (j >= 3) count = Math.floor(Math.random() * 2);
+      if (j >= 3) count = randInt(2);
       for (let i = 0; i < 5; i++) {
         turn[i] += (count % 2 === 0 ? 1 : -1) * rand(50, 80);
         const a = (turn[i] + i * rand(62, 72)) * DEG;
@@ -642,11 +633,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
         p.y = groundAt(p.x, p.z, feet.y) + cm(3);
         const at = p.clone();
         cracks.push({ at, scale: 1, yaw: a + 270 * DEG });
-        lighting.skillBody(c.scene, skill, 'wall', out => {
-          out.x = at.x;
-          out.y = at.y;
-          out.z = at.z;
-        });
+        lighting.skillBody(c.scene, skill, 'wall', lightOn(at));
       }
       count++;
     }
@@ -655,12 +642,7 @@ const furyStrikeOf = (hd: boolean): Step => (_at, c) => {
     if (hd) {
       // Graded tiers: embers off each crack's last step, and one light over the whole glowing field.
       for (const tip of pos) after(ticks(4), particles({ recipe: FURY_EMBERS, rate: 4, seconds: ticks(26) }))(tip, c);
-      const centre = hit.clone();
-      lighting.skillBody(c.scene, skill, 'field', out => {
-        out.x = centre.x;
-        out.y = centre.y;
-        out.z = centre.z;
-      });
+      lighting.skillBody(c.scene, skill, 'field', lightAt(hit));
     }
   });
 };
@@ -678,9 +660,8 @@ const furyEmptyHand: Step = (_at, c) => {
 };
 
 /** `m_vPosSword`: `Weapon[0]`'s link bone, 300 cm along the facing (ZzzCharacter.cpp:2652-2660). */
-function swordPoint(caster: Entity, forward: number, out: Vector3): Vector3 {
+function swordPoint(caster: Entity, forward: number, out: Vector3, f = forwardOf(entityYaw(caster))): Vector3 {
   bonePos(caster, WEAPON_LINK_BONE, out, CAST_HEIGHT);
-  const f = forwardOf(entityYaw(caster));
   out.x += f.x * forward;
   out.z += f.z * forward;
   return out;
@@ -696,12 +677,22 @@ interface GatherStreak {
 const GATHER_LIFE = 20;
 const GATHER_TAILS = 5;
 
+/** spawnPathSet visits every (path, tail) in order, starting at (0, 0). Read the effects clock once per batch. */
+function pathTick(t0 = fxNow()) {
+  let tick = 0;
+  return (k = 0, j = 0): number => {
+    if (k === 0 && j === 0) tick = Math.floor((fxNow() - t0) / TICK + 1e-3);
+    return tick;
+  };
+}
+
 /**
  * Death Stab's gather streaks as one batch (ZzzEffectJoint.cpp:4283-4306): NSkill, Light (1, 0.3, 0.3), width
  * `LifeTime x 3` cm. A head runs from its start (+ a 1 cm GetMagicScrew wobble) onto the gathering point of its
  * tick over LT 20..10 and rests there; its tails are where it was the ticks before.
  */
-function gatherStreaks(c: SkillContext, tickOf: () => number, t0: number, streaks: GatherStreak[], gathers: Vector3[]): void {
+function gatherStreaks(c: SkillContext, t0: number, streaks: GatherStreak[], gathers: Vector3[]): void {
+  const tickOf = pathTick(t0);
   const screw = new Vector3();
   const head = (s: GatherStreak, a: number, out: Vector3): Vector3 => {
     const g = gathers[Math.min(s.born + a, gathers.length - 1)];
@@ -714,7 +705,7 @@ function gatherStreaks(c: SkillContext, tickOf: () => number, t0: number, streak
       fill: (k, j, out) => {
         const s = streaks[k];
         if (!s) return 0;
-        const age = tickOf() - s.born;
+        const age = tickOf(k, j) - s.born;
         if (age < 0 || age >= GATHER_LIFE) return 0;
         head(s, Math.max(0, age - j), out);
         return (GATHER_LIFE - age) / GATHER_LIFE;
@@ -730,10 +721,10 @@ function gatherStreaks(c: SkillContext, tickOf: () => number, t0: number, streak
   });
 }
 
-/** One BITMAP_FLARE sub12 of the drill: its MODEL_SPEAR emitter, the facing, the tick it was born and its `Direction[0]`. */
-interface DrillFlare {
+/** One BITMAP_FLARE of the drill (sub12) or Impale cone (sub4): its MODEL_SPEAR emitter, the facing, the tick it was born and its `Direction[0]`. */
+interface SpearFlare {
   emitter: Vector3;
-  yaw: number;
+  forward: ReturnType<typeof forwardOf>;
   born: number;
   phase: number;
 }
@@ -744,46 +735,71 @@ const DRILL_TAILS = 50;
  * MoveJoint re-runs itself until LifeTime hits a multiple of 12 (ZzzEffectJoint.cpp:6959-6968), each sub-step
  * moving and leaving a tail: 10 sub-steps on the birth tick, 12 on each tick after, dead on its seventh tick.
  */
-const drillSubSteps = (age: number): number => 10 + 12 * age;
 const DRILL_TICKS = 6;
 /** A MODEL_SPEAR emitter's life (EffectRegistry.cpp:57): one flare a tick from each of the two. */
 const DRILL_EMITTER_TICKS = 10;
+
+/**
+ * RenderJoints' U for tail j is `(NumTails - j) / (MaxTails - 1)` (ZzzEffectJoint.cpp:7087-7091) while `paths` puts slot i
+ * at `1 - i / (MaxTails - 1)`: a joint still filling starts at slot `MaxTails - 1 - NumTails`, the slots before it closed on its head.
+ */
+const tailOfSlot = (i: number, numTails: number, maxTails: number): number => Math.max(0, i - (maxTails - 1 - numTails));
+/** BITMAP_FLARE sub4's life and tails (ZzzEffectJoint.cpp:1905-1914): 110, spent 2 sub-steps on the birth tick, 12 on each after. */
+const CONE_LIFE = 110;
+const CONE_TAILS = 200;
+const CONE_TICKS = 10;
+
+function emitFlares(flares: SpearFlare[], emitter: Vector3, forward: SpearFlare['forward'], born: number): void {
+  for (let k = 0; k < DRILL_EMITTER_TICKS; k++) {
+    for (let e = 0; e < 2; e++) flares.push({ emitter, forward, born: born + k, phase: randInt(360) });
+  }
+}
 
 /**
  * Death Stab's blue drill as one batch (EffectBehaviors.cpp:87-95; ZzzEffectJoint.cpp:1883-1897, :5570-5604):
  * Flare.jpg, Light (0.1, 0.1, 1), width 100 cm. A flare's centre walks 4 cm a sub-step along the facing; its
  * head circles 26 cm out in the side/up plane at 0.1 rad a sub-step, sinking `(90 - LifeTime) x 0.3` cm.
  */
-function drillFlares(c: SkillContext, tickOf: () => number, flares: DrillFlare[], count: number, seconds: number): void {
-  const head = (d: DrillFlare, a: number, out: Vector3): Vector3 => {
-    const lifeTime = DRILL_LIFE - a;
-    const turn = (d.phase + lifeTime) * 0.1;
-    const side = -Math.cos(turn) * 26;
-    const up = Math.sin(turn) * 26 - (90 - lifeTime) * 0.3;
-    const fx = Math.sin(d.yaw);
-    const fz = -Math.cos(d.yaw);
-    const sx = Math.cos(d.yaw);
-    const sz = Math.sin(d.yaw);
-    const walk = cm(4 * (a + 1));
-    return out.set(d.emitter.x + fx * walk + sx * cm(side), d.emitter.y + cm(up), d.emitter.z + fz * walk + sz * cm(side));
-  };
+function spearFlares(c: SkillContext, t0: number, flares: SpearFlare[], count: number, seconds: number, cone = false): void {
+  const tickOf = pathTick(t0);
+  const tails = cone ? CONE_TAILS : DRILL_TAILS;
+  const duration = cone ? CONE_TICKS : DRILL_TICKS;
+  const life = cone ? CONE_LIFE : DRILL_LIFE;
+  const head = new Vector3();
+  let previous: SpearFlare | undefined;
+  let step = -1;
   effects.spawn('joint', c.scene, Vector3.Zero(), {
     paths: {
       count,
       fill: (k, j, out) => {
         const d = flares[k];
         if (!d) return 0;
-        const age = tickOf() - d.born;
-        if (age < 0 || age >= DRILL_TICKS) return 0;
-        head(d, Math.max(0, drillSubSteps(age) - 1 - j), out);
+        const age = tickOf(k, j) - d.born;
+        if (age < 0 || age >= duration) return 0;
+        const n = (cone ? 2 : 10) + 12 * age;
+        const a = Math.max(0, n - 1 - (cone ? tailOfSlot(j, n, tails) : j));
+        // The cone's leading slots and the drill's trailing slots collapse to a single point.
+        if (d !== previous || a !== step) {
+          previous = d;
+          step = a;
+          const { emitter, forward: f } = d;
+          const lt = life - a;
+          const turn = (d.phase + lt) * 0.1;
+          const radius = cone ? Math.max(lt + 40, 10) * 0.65 : 26;
+          const side = cm(-Math.cos(turn) * radius);
+          const up = cm(Math.sin(turn) * radius - (cone ? 0 : (90 - lt) * 0.3));
+          const walk = cm((cone ? 2 : 4) * (a + 1));
+          head.set(emitter.x + f.x * walk - f.z * side, emitter.y + up, emitter.z + f.z * walk + f.x * side);
+        }
+        out.copyFrom(head);
         return 1;
       },
     },
-    maxTails: DRILL_TAILS - 1,
+    maxTails: tails - 1,
     seconds,
-    width: 1,
+    width: cone ? cm(50) : 1,
     fadeTail: 0,
-    colour: [0.1, 0.1, 1],
+    colour: cone ? RGBS.white : [0.1, 0.1, 1],
     texture: TEX.flareBig,
   });
 }
@@ -883,13 +899,13 @@ const deathStabOf = (hd: boolean): Step => (at, c) => {
   const caster = c.caster;
   const target = c.target;
   const t0 = fxNow();
-  const tickOf = (): number => Math.floor((fxNow() - t0) / TICK + 1e-3);
   const skill = c.base;
 
   const gathers = [swordPoint(caster, 3, new Vector3())];
   const streaks: GatherStreak[] = [];
-  gatherStreaks(c, tickOf, t0, streaks, gathers);
+  gatherStreaks(c, t0, streaks, gathers);
   if (hd) {
+    const tickOf = pathTick(t0);
     // Graded tiers: the gathering point swells red as the streaks arrive, with chips drawn in and its light.
     const gather: PointSource = out => out.copyFrom(gathers[Math.min(tickOf(), gathers.length - 1)]);
     delay(ticks(1), () => {
@@ -897,51 +913,39 @@ const deathStabOf = (hd: boolean): Step => (at, c) => {
       const p = gather(new Vector3());
       effects.spawn('sprite', c.scene, p, { texture: TEX.flare, colour: [1, 0.2, 0.08], size: 1.4, seconds: ticks(12), sizeAt: q => 0.35 + 0.65 * Math.min(1, q * 1.6), fadeTail: 0.35, follow: gather });
       effects.spawn('particles', c.scene, p, { recipe: GATHER_MOTES, rate: 40, seconds: ticks(8), follow: gather });
-      lighting.skillBody(c.scene, skill, 'gather', out => {
-        const g = gathers[Math.min(tickOf(), gathers.length - 1)];
-        out.x = g.x;
-        out.y = g.y;
-        out.z = g.z;
-      });
+      lighting.skillBody(c.scene, skill, 'gather', lightOn(p, gather));
     });
   }
 
   // The `rand_fps_check(2)` rolls of t6-12, drawn up front so the drill batch is sized to its flares.
   const rolls = Array.from({ length: 7 }, () => Math.random() < 0.5);
-  const flares: DrillFlare[] = [];
+  const flares: SpearFlare[] = [];
   const lastRoll = rolls.lastIndexOf(true);
-  if (lastRoll >= 0) drillFlares(c, tickOf, flares, rolls.filter(Boolean).length * 2 * DRILL_EMITTER_TICKS, ticks(5 + lastRoll + DRILL_EMITTER_TICKS + DRILL_TICKS + 1));
+  if (lastRoll >= 0) spearFlares(c, t0, flares, rolls.filter(Boolean).length * 2 * DRILL_EMITTER_TICKS, ticks(5 + lastRoll + DRILL_EMITTER_TICKS + DRILL_TICKS + 1));
 
   for (let t = 2; t <= 12; t++) {
     delay(ticks(t - 1), () => {
       if (entityGone(caster)) return;
       const n = t - 1;
-      const yaw = entityYaw(caster);
-      const f = forwardOf(yaw);
+      const f = forwardOf(entityYaw(caster));
       if (t <= 8) {
-        gathers[n] = swordPoint(caster, 3, new Vector3());
+        gathers[n] = swordPoint(caster, 3, new Vector3(), f);
         const base = entityPos(caster, cm(120), new Vector3());
         for (let j = 0; j < 3; j++) {
           const from = new Vector3(base.x + rand(-3, 3) - f.x * 14, base.y + rand(-3, 3), base.z + rand(-3, 3) - f.z * 14);
-          streaks.push({ from, born: n, screw: Math.floor(Math.random() * 4096) * 17721 });
+          streaks.push({ from, born: n, screw: randInt(4096) * 17721 });
         }
       }
       if (t === 8) sayAt(c, 'Sound/sKnightSkill2');
       if (t >= 6 && rolls[t - 6]) {
-        const emitter = swordPoint(caster, cm(100 + (t - 8) * 10), new Vector3());
-        for (let k = 0; k < DRILL_EMITTER_TICKS; k++) {
-          for (let e = 0; e < 2; e++) flares.push({ emitter, yaw, born: n + k, phase: Math.floor(Math.random() * 360) });
-        }
+        const emitter = swordPoint(caster, cm(100 + (t - 8) * 10), new Vector3(), f);
+        emitFlares(flares, emitter, f, n);
         if (hd) {
           // Graded tiers: motes flung forward off the spin, and one light down the drill's 2.8 m from its first roll.
           effects.spawn('particles', c.scene, emitter, { recipe: DRILL_MOTES, count: 10, heading: new Vector3(f.x, 0, f.z) });
           if (t - 6 === rolls.indexOf(true)) {
             const mid = new Vector3(emitter.x + f.x * 1.4, emitter.y, emitter.z + f.z * 1.4);
-            lighting.skillBody(c.scene, skill, 'drill', out => {
-              out.x = mid.x;
-              out.y = mid.y;
-              out.z = mid.z;
-            });
+            lighting.skillBody(c.scene, skill, 'drill', lightOn(mid));
           }
         }
       }
@@ -1056,15 +1060,15 @@ const fireBreath: Step = (_at, c) => {
     let roll = 0;
     for (let i = 0; i < 20; i++) {
       roll += (i * 18 * Math.PI) / 180;
-      const pitch = ((5 + Math.floor(Math.random() * 20)) * Math.PI) / 180;
+      const pitch = ((5 + randInt(20)) * Math.PI) / 180;
       const side = Math.sin(pitch) * Math.sin(roll);
       sparks.push({
         offset,
         dir: [f.x * Math.cos(pitch) - f.z * side, -Math.sin(pitch) * Math.cos(roll), f.z * Math.cos(pitch) + f.x * side],
-        speed: perTick(16 + Math.floor(Math.random() * 20)),
+        speed: perTick(16 + randInt(20)),
         accel: SPARK_ACCEL,
         width: BREATH_SPARK_WIDTH,
-        life: ticks(4 + Math.floor(Math.random() * 4)),
+        life: ticks(4 + randInt(4)),
       });
     }
   }
@@ -1079,7 +1083,7 @@ const fireBreath: Step = (_at, c) => {
   });
   for (let k = 0; k < 10; k++) {
     const tick = (): void => {
-      const size = cm(64) * ((5 + k) / 20) * (2 + Math.floor(Math.random() * 3));
+      const size = cm(64) * ((5 + k) / 20) * (2 + randInt(3));
       for (const right of [cm(20), cm(-20)]) {
         const speed = perTick(3.2 + Math.random() * 1.5);
         effects.spawn('sprite', c.scene, place(cm(20) + cm(30) * k, right, cm(50)), {
@@ -1203,13 +1207,13 @@ const blowOfDestruction: Step = (at, c) => {
     };
     splash(a, 0.9);
     splash(a, 0.9);
-    effects.spawn('model', cc.scene, a, { model: MODEL.knightPlanCrack, scale: 1.2 + Math.floor(Math.random() * 10) * 0.05, colour: tint, yaw: turn(), height: cm(10), seconds: ticks(25), fadeTail: 1, scrollV: streaks });
+    effects.spawn('model', cc.scene, a, { model: MODEL.knightPlanCrack, scale: 1.2 + randInt(10) * 0.05, colour: tint, yaw: turn(), height: cm(10), seconds: ticks(25), fadeTail: 1, scrollV: streaks });
     // KNIGHT_PLANCRACK_B every 55 cm from A, one per metre to B plus one: about half the way. Each is turned
     // +90 deg at its init and alternately 10-29 deg either side of the caster's facing.
     const dir = toward(a, b);
     const n = Math.floor(Math.hypot(b.x - a.x, b.z - a.z)) + 1;
     for (let i = 0; i < n; i++) {
-      const side = ((10 + Math.floor(Math.random() * 20)) * Math.PI) / 180;
+      const side = ((10 + randInt(20)) * Math.PI) / 180;
       const p = new Vector3(a.x + dir.x * cm(55) * i, a.y, a.z + dir.z * cm(55) * i);
       effects.spawn('model', cc.scene, p, { model: MODEL.knightPlanCrack2, scale: 1, colour: tint, yaw: yaw + Math.PI / 2 + (i % 2 === 0 ? side : -side), height: cm(15), seconds: ticks(25), fadeTail: 1, scrollV: streaks });
     }
@@ -1253,11 +1257,11 @@ const comboBurst: Step = (at, c) => {
   const rays: Ray[] = [];
   for (let i = 0; i < COMBO_RAYS; i++) {
     const heading = forwardOf(Math.random() * Math.PI * 2);
-    const pitch = ((30 - Math.floor(Math.random() * 40)) * Math.PI) / 180;
+    const pitch = ((30 - randInt(40)) * Math.PI) / 180;
     rays.push({
       dir: [heading.x * Math.cos(pitch), -Math.sin(pitch), heading.z * Math.cos(pitch)],
-      speed: perTick(10 * (10 + Math.floor(Math.random() * 10))),
-      width: cm(70 + Math.floor(Math.random() * 40)),
+      speed: perTick(10 * (10 + randInt(10))),
+      width: cm(70 + randInt(40)),
     });
   }
   effects.spawn('rays', c.scene, at, { rays, texture: TEX.flare, colour: [0.1, 0.5, 1], seconds: ticks(20), moveFor: ticks(4), tail: ticks(3), fadeTail: 0.05 });
@@ -1825,8 +1829,7 @@ interface SpearThread {
  * glint at the point, `(6 - |LT - 6|) x 0.15` bright and 0.4-0.75 of 32 x 64 texels.
  */
 function spearGather(c: SkillContext, at: Vector3, hd = false): void {
-  const t0 = fxNow();
-  const tickOf = (): number => Math.floor((fxNow() - t0) / TICK + 1e-3);
+  const tickOf = pathTick();
   const threads: SpearThread[] = [];
   for (let b = 0; b < 5; b++) {
     for (let j = 0; j < 3; j++) {
@@ -1843,7 +1846,7 @@ function spearGather(c: SkillContext, at: Vector3, hd = false): void {
       count: threads.length,
       fill: (k, j, out) => {
         const s = threads[k];
-        const m = tickOf() - s.born + 1;
+        const m = tickOf(k, j) - s.born + 1;
         if (m < 1 || m > 13) return 0;
         head(s, Math.max(0, m - j), out);
         return 1;
@@ -1872,28 +1875,17 @@ function spearGather(c: SkillContext, at: Vector3, hd = false): void {
     // Graded tiers: the point swells gold as the threads pass through it, with motes around it and its light.
     effects.spawn('sprite', c.scene, at, { texture: TEX.flare, colour: [1, 0.78, 0.4], size: 1.1, seconds: ticks(12), sizeAt: p => 0.3 + 0.7 * Math.min(1, p * 2), fadeTail: 0.4 });
     effects.spawn('particles', c.scene, at, { recipe: IMPALE_MOTES, rate: 50, seconds: ticks(7) });
-    lighting.skillBody(c.scene, c.base, 'gather', out => {
-      out.x = at.x;
-      out.y = at.y;
-      out.z = at.z;
-    });
+    lighting.skillBody(c.scene, c.base, 'gather', lightOn(at));
   }
 }
 
 /** Graded tiers: gold motes around Impale's gathering point, and the sparks the cone throws forward. */
 const IMPALE_MOTES: ParticleRecipe = {
-  texture: TEX.spark2,
+  ...GATHER_MOTES,
   colour: [1, 0.88, 0.5],
   colourEnd: [1, 0.45, 0.1],
   size: 0.06,
-  sizeJitter: 0.4,
-  life: 0.3,
-  lifeJitter: 0.3,
   box: [0.3, 0.3, 0.3],
-  dir1: [-1, -1, -1],
-  dir2: [1, 1, 1],
-  power: 0.6,
-  capacity: 128,
 };
 const CONE_SPARKS: ParticleRecipe = {
   ...JOINT_SPARKS,
@@ -1913,24 +1905,6 @@ const CONE_SPARKS: ParticleRecipe = {
 const SPEAR_STREAK: RGB = [0.3, 0.42, 0.85];
 const SPEAR_TINT_HD: RGB = [0.38, 0.45, 0.65];
 
-/** One BITMAP_FLARE sub4 of the Impale cone: its MODEL_SPEAR emitter, the facing, the tick it was born and its `Direction[0]`. */
-interface ConeFlare {
-  emitter: Vector3;
-  yaw: number;
-  born: number;
-  phase: number;
-}
-/**
- * RenderJoints' U for tail j is `(NumTails - j) / (MaxTails - 1)` (ZzzEffectJoint.cpp:7087-7091) while `paths` puts slot i
- * at `1 - i / (MaxTails - 1)`: a joint still filling starts at slot `MaxTails - 1 - NumTails`, the slots before it closed on its head.
- */
-const tailOfSlot = (i: number, numTails: number, maxTails: number): number => Math.max(0, i - (maxTails - 1 - numTails));
-/** BITMAP_FLARE sub4's life and tails (ZzzEffectJoint.cpp:1905-1914): 110, spent 2 sub-steps on the birth tick, 12 on each after. */
-const CONE_LIFE = 110;
-const CONE_TAILS = 200;
-const coneSubSteps = (age: number): number => 2 + 12 * age;
-const CONE_TICKS = 10;
-
 /**
  * Impale's cone (ZzzCharacter.cpp:2720-2731; EffectBehaviors.cpp:87-95; ZzzEffectJoint.cpp:1883-1921, :5570-5604):
  * two MODEL_SPEAR emitters, never drawn, 50 cm ahead and 110 cm up for LT 10, each leaving a white BITMAP_FLARE sub4
@@ -1939,62 +1913,26 @@ const CONE_TICKS = 10;
  */
 function spearCone(c: SkillContext, hd = false): void {
   const caster = c.caster;
-  const yaw = entityYaw(caster);
-  const f = forwardOf(yaw);
+  const f = forwardOf(entityYaw(caster));
   const emitter = entityPos(caster, cm(110), new Vector3());
   emitter.x += f.x * cm(50);
   emitter.z += f.z * cm(50);
   const t0 = fxNow();
-  const tickOf = (): number => Math.floor((fxNow() - t0) / TICK + 1e-3);
-  const flares: ConeFlare[] = [];
-  for (let k = 0; k < DRILL_EMITTER_TICKS; k++) {
-    for (let e = 0; e < 2; e++) flares.push({ emitter, yaw, born: k, phase: Math.floor(Math.random() * 360) });
-  }
-  const sx = Math.cos(yaw);
-  const sz = Math.sin(yaw);
-  const head = (d: ConeFlare, a: number, out: Vector3): Vector3 => {
-    const lifeTime = CONE_LIFE - a;
-    const r = Math.max(lifeTime + 40, 10) * 0.65;
-    const turn = (d.phase + lifeTime) * 0.1;
-    const side = cm(-Math.cos(turn) * r);
-    const walk = cm(2 * (a + 1));
-    return out.set(d.emitter.x + f.x * walk + sx * side, d.emitter.y + cm(Math.sin(turn) * r), d.emitter.z + f.z * walk + sz * side);
-  };
-  effects.spawn('joint', c.scene, Vector3.Zero(), {
-    paths: {
-      count: flares.length,
-      fill: (k, j, out) => {
-        const d = flares[k];
-        const age = tickOf() - d.born;
-        if (age < 0 || age >= CONE_TICKS) return 0;
-        const n = coneSubSteps(age);
-        head(d, Math.max(0, n - 1 - tailOfSlot(j, n, CONE_TAILS)), out);
-        return 1;
-      },
-    },
-    maxTails: CONE_TAILS - 1,
-    seconds: ticks(DRILL_EMITTER_TICKS + CONE_TICKS),
-    width: cm(50),
-    fadeTail: 0,
-    colour: RGBS.white,
-    texture: TEX.flareBig,
-  });
+  const flares: SpearFlare[] = [];
+  emitFlares(flares, emitter, f, 0);
+  spearFlares(c, t0, flares, flares.length, ticks(DRILL_EMITTER_TICKS + CONE_TICKS), true);
   if (!hd) return;
   // Graded tiers: sparks flung forward off the spiral while it runs, and the cone's warm light at its middle.
   const heading = new Vector3(f.x, 0, f.z);
+  const p = new Vector3(emitter.x + f.x * 0.6, emitter.y, emitter.z + f.z * 0.6);
+  const sparks = { recipe: CONE_SPARKS, count: 3, heading };
   for (let k = 0; k < DRILL_EMITTER_TICKS + 2; k++) {
     delay(ticks(k), () => {
-      if (entityGone(caster)) return;
-      const p = new Vector3(emitter.x + f.x * 0.6, emitter.y, emitter.z + f.z * 0.6);
-      effects.spawn('particles', c.scene, p, { recipe: CONE_SPARKS, count: 3, heading });
+      if (!entityGone(caster)) effects.spawn('particles', c.scene, p, sparks);
     });
   }
   const mid = new Vector3(emitter.x + f.x * 1.1, emitter.y, emitter.z + f.z * 1.1);
-  lighting.skillBody(c.scene, c.base, 'cone', out => {
-    out.x = mid.x;
-    out.y = mid.y;
-    out.z = mid.z;
-  });
+  lighting.skillBody(c.scene, c.base, 'cone', lightOn(mid));
 }
 
 /**
@@ -2074,6 +2012,8 @@ const impale = impaleOf(false);
 
 /** JOINT_SPIRIT sub2's life, tails and speed (ZzzEffectJoint.cpp:668-679, :3935-3945): 21 moves, Velocity 50 then +5 a move. */
 const SPIRIT_MOVES = 21;
+// The 36 fixed world headings are independent of caster and tier. Build them on the first burst.
+let spiritHeadings: readonly Vector3[] | undefined;
 const spiritReach = (m: number): number => cm(50 * m + 2.5 * m * (m - 1));
 /** One BITMAP_FLARE sub2 of the Swell Life column: its spot under the feet, LifeTime and first `Direction[2]`. */
 interface RisingFlare {
@@ -2100,9 +2040,8 @@ function swellLifeBurst(c: SkillContext, hd = false): void {
   sayAt(c, 'Sound/eSwellLife');
   const origin = entityPos(caster, 1, new Vector3());
   const feet = entityPos(caster, 0, new Vector3());
-  const t0 = fxNow();
-  const moves = (): number => Math.floor((fxNow() - t0) / TICK + 1e-3) + 1;
-  const headings = Array.from({ length: 36 }, (_, i) => sparkHeading(-10 * DEG, i * 10 * DEG));
+  const tickOf = pathTick();
+  const headings = spiritHeadings ??= Array.from({ length: 36 }, (_, i) => sparkHeading(-10 * DEG, i * 10 * DEG));
   const spirit = (i: number, m: number, out: Vector3): Vector3 => {
     const h = headings[i];
     const d = spiritReach(Math.max(0, m));
@@ -2112,7 +2051,7 @@ function swellLifeBurst(c: SkillContext, hd = false): void {
     paths: {
       count: headings.length,
       fill: (k, j, out) => {
-        const m = moves();
+        const m = tickOf(k, j) + 1;
         if (m > SPIRIT_MOVES) return 0;
         spirit(k, m - j, out);
         return hd ? (SPIRIT_SPINDLE_HD[j] ?? 0) : 1;
@@ -2128,7 +2067,7 @@ function swellLifeBurst(c: SkillContext, hd = false): void {
   });
   const headSize = cm(64) * (hd ? SPIRIT_HEAD_HD : 1);
   for (let i = 0; i < headings.length; i++) {
-    const follow: PointSource = out => spirit(i, Math.min(SPIRIT_MOVES, moves()), out);
+    const follow: PointSource = out => spirit(i, Math.min(SPIRIT_MOVES, tickOf() + 1), out);
     effects.spawn('sprite', c.scene, origin, { texture: TEX.flare, colour: hd ? SPIRIT_GLOW_HD : [1, 0.5, 0.1], size: headSize, seconds: ticks(11), fadeTail: 0, follow, sizeAt: p => 4 + Math.floor(p * 11) / 5 });
     delay(ticks(11), () =>
       effects.spawn('sprite', c.scene, origin, {
@@ -2143,7 +2082,7 @@ function swellLifeBurst(c: SkillContext, hd = false): void {
       })
     );
   }
-  const flares: RisingFlare[] = headings.map(() => ({ x: origin.x + rand(-1, 1), z: origin.z + rand(-1, 1), life: 25 + Math.floor(Math.random() * 50), rise: 35 + Math.floor(Math.random() * 20) }));
+  const flares: RisingFlare[] = headings.map(() => ({ x: origin.x + rand(-1, 1), z: origin.z + rand(-1, 1), life: 25 + randInt(50), rise: 35 + randInt(20) }));
   const floor = origin.y - 2;
   effects.spawn('joint', c.scene, Vector3.Zero(), {
     paths: {
@@ -2151,7 +2090,7 @@ function swellLifeBurst(c: SkillContext, hd = false): void {
       fill: (k, j, out) => {
         const fl = flares[k];
         // Born on the joint's second move; moves once a tick from the next.
-        const age = moves() - 2;
+        const age = tickOf(k, j) - 1;
         if (age < 0 || age > fl.life) return 0;
         const r = Math.min(26, Math.max(0, age - tailOfSlot(j, Math.min(20, age + 1), 20) - (fl.life - 25)));
         out.set(fl.x, floor + cm(r * fl.rise + 2.5 * r * (r + 1)), fl.z);
@@ -2208,14 +2147,9 @@ function swellLifeHd(c: SkillContext, origin: Vector3, feet: Vector3): void {
   const skill = c.base;
   effects.spawn('sprite', c.scene, origin, { texture: TEX.flare, colour: [1, 0.55, 0.18], size: 2.6, seconds: ticks(8), grow: 1.5, growFrom: 0.4, fadeTail: 0.7 });
   delay(ticks(2), () => effects.spawn('particles', c.scene, feet, { recipe: SWELL_MOTES, rate: 45, seconds: ticks(45) }));
-  const at = (p: Vector3) => (out: { x: number; y: number; z: number }) => {
-    out.x = p.x;
-    out.y = p.y;
-    out.z = p.z;
-  };
-  lighting.skillBody(c.scene, skill, 'burst', at(origin));
-  lighting.skillBody(c.scene, skill, 'ground', at(feet));
-  delay(ticks(2), () => lighting.skillBody(c.scene, skill, 'column', at(feet)));
+  lighting.skillBody(c.scene, skill, 'burst', lightOn(origin));
+  lighting.skillBody(c.scene, skill, 'ground', lightOn(feet));
+  delay(ticks(2), () => lighting.skillBody(c.scene, skill, 'column', lightOn(feet)));
 }
 
 /**

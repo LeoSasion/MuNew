@@ -2,6 +2,7 @@
 // their index responses, with one cold start across the requested folders.
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -33,8 +34,16 @@ globalThis.fetch = async url => {
 
 // Use the original grass reduction as an independent reference. Capture the
 // pixels it gives the GPU instead of constructing a graphics engine.
+const supplements = new Set(JSON.parse(execFileSync('python3', ['-B', '-c',
+  'import grass,json;print(json.dumps(sorted(grass.SUPPLEMENTS)))'],
+  { cwd: new URL('../', import.meta.url), encoding: 'utf8' })));
 globalThis.readCard = async file => {
-  const bytes = read(file);
+  let bytes;
+  try { bytes = read(file); }
+  catch (error) {
+    if (error.code !== 'ENOENT' || !supplements.has(file)) throw error;
+    bytes = readFileSync(join(root, '..', 'Data', file));
+  }
   baseline += gzipSync(bytes, { level: 9 }).length;
   cards++;
   return bytes;

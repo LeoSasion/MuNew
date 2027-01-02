@@ -1,4 +1,5 @@
 """Read-only GLB footprint and duplicate accounting, with synthetic images."""
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -57,6 +58,20 @@ class Audit(unittest.TestCase):
             self.assertEqual(result[key]['block4x4MipChain'], n * 48)
             self.assertEqual(result[key]['encoded'], len(second_image) + (n - 1) * len(self.png))
         self.assertEqual(before, {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in before})
+
+    def test_repeated_slots_count_separately_but_read_and_probe_each_view_once(self):
+        data = glb(self.png, self.png, b'bad', b'bad').replace(b'"bufferView": 1', b'"bufferView": 0')
+        self.one.write_bytes(data)
+        self.second.write_bytes(data)
+        with patch.object(audit.Image, 'open', wraps=audit.Image.open) as opened, \
+                patch.object(hashlib, 'sha256', wraps=hashlib.sha256) as hashed:
+            result = audit.audit(self.root)
+        self.assertEqual(hashed.call_count, 6)
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(result['perImage']['images'], 4)
+        self.assertEqual(result['distinctPerModel']['images'], 2)
+        self.assertEqual(result['distinctOverall']['images'], 1)
+        self.assertEqual(result['skipped'], {'unsupportedOrInvalidImage': 4})
 
     def test_rejected_or_external_images_are_reported(self):
         self.one.write_bytes(glb(b'unrecognized', self.png))

@@ -8,7 +8,7 @@ from pathlib import Path
 import zlib
 
 from release import (MAX_INDEX, MAX_SLICES, MAX_TREE, REPLAY, SLICES, check, destination, inventory, location,
-                     read_catalog, recipes, replay_api, replay_summary, safe, share_model_ranges, stream)
+                     read_catalog, recipes, replay_api, replay_summary, safe, share_images, stream)
 
 FORMAT = 'munew-compact-1'
 ATLAS_FORMAT = 'munew-compact-2'
@@ -77,10 +77,11 @@ def alias(row, assets, atlases=False):
         for part in prior:
             check(isinstance(part, list) and len(part) == 4, 'Invalid image slice')
             at, length, model, start = part
-            check(safe(model) in assets and model.lower().endswith('.glb') and
-                  model == prior[0][2], 'Invalid image source')
-            source = assets[model]
-            check(source.memory is None and not source.section and all(type(v) is int for v in (at, length, start)) and
+            if not pieces:
+                check(safe(model) in assets and model.lower().endswith('.glb'), 'Invalid image source')
+                source = assets[model]
+                check(source.memory is None and not source.section, 'Invalid image source')
+            check(model == prior[0][2] and all(type(v) is int for v in (at, length, start)) and
                   at == cursor and length > 0 and 0 <= start <= source.size - length,
                   'Invalid image bounds')
             pieces.append((source.offset + start, length, at))
@@ -119,15 +120,18 @@ def atlas_hints(root, files):
     result = {}
     limit = 1024 * 1024
     for name, (size, _) in files.items():
+        if size > limit or not name.endswith('.json'):
+            continue
         path = Path(name)
-        if path.parent.name != 'munew-models' or path.suffix != '.json' or size > limit:
+        if path.parent.name != 'munew-models' or not path.suffix:
             continue
         try:
             entries = read_catalog(root / name, limit)
         except (ValueError, OSError, EOFError, zlib.error, RecursionError):
             continue
+        folder = path.parent.parent / 'game-assets' / path.stem
         for filename, entry in entries.items():
-            model = (path.parent.parent / 'game-assets' / path.stem / filename).as_posix()
+            model = (folder / filename).as_posix()
             if (model not in files or not model.lower().endswith('.glb') or
                     not isinstance(entry, list) or len(entry) not in (4, 5) or
                     not isinstance(entry[3], list) or len(entry[3]) > MAX_SLICES):
@@ -153,9 +157,9 @@ def pack(source, target, *, model_replay=False):
         files, dirs = inventory(root)
         store = out / 'files'
         store.mkdir()
+        created = {store}
         rows = list(recipes(root, files))
-        if any(name.endswith('.img') for name in files):
-            share_model_ranges(root, rows)
+        share_images(root, rows)
         hints = atlas_hints(root, files) if any(len(r) == 3 and r[0].endswith('.img') for r in rows) else {}
         version = FORMAT
         if model_replay and replay_api().apply_replays(root, files, rows, budget=MAX_REPLAY_CACHE):
@@ -184,7 +188,10 @@ def pack(source, target, *, model_replay=False):
                         item = None  # Stale model catalog. Store the actual file.
             if item is None:
                 item = Asset(store / name, size, sha)
-                item.path.parent.mkdir(parents=True, exist_ok=True)
+                parent = item.path.parent
+                if parent not in created:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    created.add(parent)
                 with item.path.open('xb') as dst:
                     Asset(root / name, size, sha).verify(dst)
                 stored += size

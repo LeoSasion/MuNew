@@ -72,6 +72,32 @@ for (const [n, relative] of [[256, false], [257, false], [255, true], [256, true
     assert.equal(calls.length, 2);
   });
 }
+test('transferring the first slot immediately cannot detach duplicates or sibling slots', async t => {
+  const { data, calls, sharedGear } = await setup(t, 257, '?sharedGear=1', true);
+  const move = path => sharedGear(path).then(bytes => structuredClone(bytes, { transfer: [bytes.buffer] }));
+  const order = [2, 0, 2, 1, 2, 1];
+  const result = await Promise.all(order.map(i => move(paths[i])));
+  assert.equal(new Set(result.map(bytes => bytes.buffer)).size, order.length);
+  result.forEach((bytes, i) => assert.ok(data.originals[order[i]].equals(bytes)));
+  assert.equal(calls.length, 2);
+});
+
+test('corrupt row IDs in an unrequested equipment block still reject the pack', async t => {
+  const { data, sharedGear } = await setup(t, 257);
+  const [layout, files] = JSON.parse(data.raw.subarray(4, data.start));
+  for (const i of [0, 1]) {
+    const bytes = data.originals[i].subarray(0, 1);
+    files[paths[i].slice(root.length)] = [1, sha(bytes), [i]];
+  }
+  const header = Buffer.from(JSON.stringify([layout, files]));
+  const body = data.raw.subarray(data.start);
+  body.writeUInt16LE(257, 3);
+  data.raw = Buffer.concat([Buffer.alloc(4), header, body]);
+  data.raw.writeUInt32LE(header.length);
+  const packed = gzipSync(data.raw);
+  data.entry.splice(0, 3, sha(packed).slice(0, 32), data.raw.length, packed.length);
+  assert.deepEqual(await Promise.all(paths.slice(0, 2).map(sharedGear)), [undefined, undefined]);
+});
 for (const search of ['', '?sharedGear=1&nogz']) {
   test('no network when disabled ' + search, async t => {
     const { calls, load } = await setup(t, 256, search);

@@ -33,6 +33,28 @@ function payload(header, bytes) {
   return Buffer.concat([length, json, Buffer.from(bytes)]);
 }
 
+test('raw table runs keep their own cursors across literals and interleaved tables', () => {
+  const layouts = [[4, 6, 0, 4], [12, 2, 0, 12]];
+  const ranges = [[1, 8, 0], [0, 12, 1], [2, 16, 0], [0, 12, 1]];
+  const a = Buffer.from(Array.from({length: 24}, (_, i) => i + 128));
+  const b = Buffer.from(a).reverse();
+  const result = Buffer.concat([Buffer.of(42), a.subarray(0, 8), b.subarray(0, 12),
+    Buffer.of(2, 7), a.subarray(8), b.subarray(12), Buffer.of(99)]);
+  const source = payload([layouts, [], ranges], Buffer.concat([a, b, Buffer.of(42, 2, 7, 99)]));
+  assert.ok(result.equals(decodeModelBody(source, result.length)));
+  assert.equal(decodeModelBody(source, result.length - 1), undefined);
+  assert.equal(decodeModelBody(source, result.length + 1), undefined);
+});
+
+test('atlas slices may repeat or arrive out of order but must exactly cover each file', () => {
+  const recipe = list => [sha, key, 160, list.map(([n, start], i) =>
+    start === undefined ? [32 + i * 20, n, key] : [32 + i * 20, n, key, start, 12])];
+  assert.ok(valid(recipe([[6, 6], [4, 0], [2, 4], [6, 6]])));
+  assert.ok(valid(recipe([[12], [12, 0], [12]])));
+  for (const ranges of [[[3, 0], [8, 4]], [[4, 0], [9, 3]], [[12], [4, 1]], [[4, 1], [12]],
+    [[12, 0], [5, 0]], [[11], [12]], [[4, 0], [4, 4]]]) assert.equal(valid(recipe(ranges)), false);
+});
+
 test('rejects malformed ranges, incomplete dictionaries and references to future records', () => {
   const columns = [[4, 8, 2, 1]], spans = [[0, 32, 0]];
   const data = [0, 0, 2, 1, 2, 1, 2, 1, 1, 5, 2, 6, 3, 7, 4, 8];

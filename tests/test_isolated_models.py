@@ -46,6 +46,22 @@ class IsolatedModels(unittest.TestCase):
         files.extend(self.dest / (k + '.img') for _, _, k in entry[3])
         return entry, {f.name: (f.stat().st_mtime_ns, f.read_bytes()) for f in files}
 
+    def test_shared_texture_trial_is_local_to_each_cold_build(self):
+        for name in ('Object1/a.glb', 'Object2/b.glb'):
+            self.add(name, glb(self.texture, label=name))
+        for _ in range(2):
+            self.state.unlink(missing_ok=True)
+            with patch.object(gzip, 'compress', wraps=gzip.compress) as compress:
+                self.pack()
+            self.assertEqual(sum(c.args[0] == self.texture for c in compress.call_args_list), 1)
+            self.assertEqual(self.image.read_bytes(), self.texture)
+
+    def test_geometry_reuses_the_uncompressed_mask(self):
+        path = self.add('Object1/mesh.glb', model(3, texture=True, positions=True))
+        with patch.object(gzip, 'decompress', side_effect=AssertionError('redundant decode')):
+            self.pack()
+        self.assertIsNotNone(self.entry(path))
+
     def test_owner_count_rename_and_peer_edits_do_not_change_other_models(self):
         geometry = noise(3)
         original = glb(self.texture, label='keep', buffers=[geometry])

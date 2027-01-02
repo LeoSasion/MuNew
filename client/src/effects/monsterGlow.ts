@@ -240,22 +240,14 @@ function managerFor(scene: Scene, tex: GlowTexture, blend: GlowBlend): SpriteMan
   return null;
 }
 
-/** One card of one glow: a sprite waiting for, or riding, a bone. */
-type GlowSprite = {
-  readonly bone: number;
-  /** This bone's own offset (`locals`), else the glow's `local`. */
-  readonly local?: readonly [number, number, number];
-  readonly tex: GlowTexture;
-  readonly scale: number;
-  readonly blend: GlowBlend;
-  sprite: Sprite | null;
-};
-
 type LiveGlow = {
   readonly scene: Scene;
   readonly entity: Entity;
   readonly glow: MonsterGlow;
-  readonly sprites: GlowSprite[];
+  readonly bones: readonly number[];
+  readonly sprites: (Sprite | undefined)[];
+  pending: (SpriteManager | null)[] | null;
+  hidden: boolean;
   readonly rgb: readonly [number, number, number];
   clock: number;
   stopped: boolean;
@@ -286,8 +278,8 @@ function skipped(glow: MonsterGlow, bone: number): boolean {
  * converter keeps a dummy as a joint named `bone_<i>_Dummy`
  * (tools/bmdToGlb.ts:312), which is that test.
  */
-function bonesOf(glow: MonsterGlow, entity: Entity): number[] {
-  if (glow.bones !== 'body') return [...glow.bones];
+function bonesOf(glow: MonsterGlow, entity: Entity): readonly number[] {
+  if (glow.bones !== 'body') return glow.bones;
 
   const bones = entity.modelObject?.gltf?.skeleton?.bones;
   if (!bones) return [];
@@ -312,55 +304,67 @@ const tmpWorld = new Vector3();
 const tint = new Color4();
 
 function place(g: LiveGlow): void {
-  const lumi = g.glow.breathe
-    ? Math.sin(g.clock * BREATH_SPEED) * BREATH_AMOUNT + (g.glow.breathBase ?? BREATH_BASE)
-    : (g.glow.luminosity ?? 1);
-
-  const [r, gr, b] = g.rgb;
   const hidden = g.entity.modelObject?.OutOfView === true;
-  let bone: number | undefined;
-  let offset: GlowSprite['local'];
+  if (hidden && g.hidden && !g.pending) return;
+  const { glow, sprites, bones } = g;
+  const { cards } = glow;
+  const lumi = glow.breathe
+    ? Math.sin(g.clock * BREATH_SPEED) * BREATH_AMOUNT + (glow.breathBase ?? BREATH_BASE)
+    : (glow.luminosity ?? 1);
+  const [r, gr, b] = g.rgb;
   let colour: Color4 | undefined;
+  let bone: number | undefined;
+  let offset: MonsterGlow['local'];
 
-  for (const s of g.sprites) {
-    let sprite = s.sprite;
-
-    if (!sprite) {
-      const manager = managerFor(g.scene, s.tex, s.blend);
-      if (!manager) continue;
-
-      const { px } = GLOW_TEXTURES[s.tex];
-      sprite = new Sprite(`monsterGlow`, manager);
-      sprite.isPickable = false;
-      sprite.width = (px[0] * s.scale) / TILE_CM;
-      sprite.height = (px[1] * s.scale) / TILE_CM;
-      if (hidden) sprite.color.copyFrom(colour ??= spriteLevel(g.scene, tint.set(r * lumi, gr * lumi, b * lumi, 1)));
-      s.sprite = sprite;
+  // One lookup per card type while a sheet loads, regardless of the number
+  // of bones. Keep insertion order, including cards that share a manager.
+  const managers = g.pending;
+  if (managers) {
+    let ready = true;
+    for (let i = 0; i < cards.length; i++) {
+      const c = cards[i];
+      managers[i] ??= managerFor(g.scene, c.tex, c.blend ?? 'add');
+      if (!managers[i]) ready = false;
     }
-
-    sprite.isVisible = !hidden;
-    if (hidden) continue;
-
-    // Cards are emitted together by bone. Each offset and colour only
-    // needs transforming once per placement, never across animation frames.
-    const local = s.local ?? g.glow.local ?? origin;
-    if (s.bone !== bone || offset !== local) {
-      bone = s.bone;
-      offset = local;
-      tmpLocal.set(local[0], local[1], local[2]);
-      boneLocalPos(g.entity, bone, tmpLocal, tmpWorld);
-    }
-    sprite.position.copyFrom(tmpWorld);
-    sprite.color.copyFrom(colour ??= spriteLevel(g.scene, tint.set(r * lumi, gr * lumi, b * lumi, 1)));
+    if (ready) g.pending = null;
   }
+  for (let i = 0, k = 0; i < bones.length; i++) {
+    const local = glow.locals?.[i] ?? glow.local ?? origin;
+    for (let j = 0; j < cards.length; j++, k++) {
+      let sprite = sprites[k];
+      if (!sprite) {
+        const manager = managers?.[j];
+        if (!manager) continue;
+        const { tex, scale } = cards[j];
+        const { px } = GLOW_TEXTURES[tex];
+        sprites[k] = sprite = new Sprite('monsterGlow', manager);
+        sprite.isPickable = false;
+        sprite.width = (px[0] * scale) / TILE_CM;
+        sprite.height = (px[1] * scale) / TILE_CM;
+        sprite.isVisible = !hidden;
+      } else {
+        if (hidden !== g.hidden) sprite.isVisible = !hidden;
+        if (hidden) continue;
+      }
+      if (!hidden) {
+        if (bones[i] !== bone || offset !== local) {
+          bone = bones[i];
+          offset = local;
+          tmpLocal.set(local[0], local[1], local[2]);
+          boneLocalPos(g.entity, bone, tmpLocal, tmpWorld);
+        }
+        sprite.position.copyFrom(tmpWorld);
+      }
+      sprite.color.copyFrom(colour ??= spriteLevel(g.scene, tint.set(r * lumi, gr * lumi, b * lumi, 1)));
+    }
+  }
+  g.hidden = hidden;
 }
 
 function drop(g: LiveGlow): void {
-  for (const s of g.sprites) {
-    s.sprite?.dispose();
-    s.sprite = null;
-  }
+  for (const sprite of g.sprites) sprite?.dispose();
   g.sprites.length = 0;
+  g.pending = null;
 }
 
 /**
@@ -373,34 +377,24 @@ export function glowMonster(
   glow: MonsterGlow
 ): EffectHandle {
   const bones = bonesOf(glow, entity);
-  if (!bones.length) return DEAD_HANDLE;
-
-  const sprites: GlowSprite[] = [];
-  bones.forEach((bone, i) => {
-    for (const card of glow.cards) {
-      sprites.push({
-        bone,
-        local: glow.locals?.[i],
-        tex: card.tex,
-        scale: card.scale,
-        blend: card.blend ?? 'add',
-        sprite: null,
-      });
-    }
-  });
+  if (scene.isDisposed || !bones.length) return DEAD_HANDLE;
 
   const g: LiveGlow = {
     scene,
     entity,
     glow,
-    sprites,
+    bones,
+    sprites: new Array(bones.length * glow.cards.length),
+    pending: new Array(glow.cards.length),
+    hidden: false,
     rgb: glow.colour ?? RENDER_LIGHT_RGB,
     clock: 0,
     stopped: false,
   };
 
-  live.add(g);
+  // A first sheet load on a new scene clears the previous scene's live set.
   place(g);
+  live.add(g);
 
   return {
     get alive() {
@@ -414,7 +408,7 @@ export function glowMonster(
 
 function update(_map: number, dt: number): void {
   for (const g of live) {
-    if (g.stopped || entityGone(g.entity)) {
+    if (g.stopped || g.scene.isDisposed || entityGone(g.entity)) {
       drop(g);
       live.delete(g);
       continue;

@@ -53,6 +53,16 @@ class ModelTests(unittest.TestCase):
         index = self.dest / (path.parent.name + '.json')
         return json.loads(index.read_text()).get(path.name)
 
+    def test_growing_bundle_decodes_each_accepted_body_once(self):
+        self.second.unlink()
+        for i in range(6):
+            path = self.first if not i else self.first.with_name(f'tree{i}.glb')
+            path.write_bytes(glb(noise(0), label=str(i)))
+        with patch.object(gzip, 'decompress', wraps=gzip.decompress) as decode:
+            models.pack_models(self.client)
+        self.assertEqual(decode.call_count, 6)
+        self.assertEqual(len(list(self.dest.glob('*.bin'))), 1)
+
     def test_nested_item_and_effect_keep_distinct_names(self):
         files = {}
         for name in ('Item/a.glb', 'Item/Event/a.glb', 'Effect/Fire/a.glb', 'Skill/a.glb', 'Logo/a.glb'):

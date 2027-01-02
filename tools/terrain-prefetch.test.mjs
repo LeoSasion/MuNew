@@ -220,3 +220,16 @@ test('cancelling in a shared rejection handler cannot reinsert the failed read',
   await q.calls[1].finish();
   assert.equal((await retry).length, 1);
 });
+
+test('a timeout retry cannot inherit a read which has already stalled', async () => {
+  const q = setup();
+  const owner = new AbortController();
+  const name = list(1)[0];
+  q.consume(name, undefined, owner.signal);
+  owner.abort(new DOMException('terrain stalled', 'TimeoutError'));
+  const retry = q.consume(name);
+  assert.equal(q.calls.length, 2);
+  await q.calls[1].finish();
+  await retry;
+  await q.calls[0].finish(true);
+});

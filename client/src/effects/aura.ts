@@ -414,8 +414,8 @@ export interface AuraOptions {
 
 interface Part {
   /** `ramp` is the aura's 0…1 fade; `ticks` how many 25 Hz ticks elapsed this frame. */
-  update(dt: number, ramp: number, ticks: number): void;
-  release(): void;
+  update?(dt: number, ramp: number, ticks: number): void;
+  release?(): void;
 }
 
 const live = new LiveList();
@@ -438,6 +438,16 @@ function boneOf(o: AuraOptions, mu: number, out: Vector3): Vector3 {
   return out;
 }
 
+function stopAll(handles: EffectHandle[]): void {
+  for (const handle of handles) handle.stop();
+  handles.length = 0;
+}
+
+function releaseAll(scene: Scene, cards: Card[]): void {
+  for (const card of cards) releaseCard(scene, card);
+  cards.length = 0;
+}
+
 // ---- parts ----
 
 function spearJoints(scene: Scene, o: AuraOptions, p: SpearJoints, stopping: () => boolean): Part {
@@ -452,8 +462,9 @@ function spearJoints(scene: Scene, o: AuraOptions, p: SpearJoints, stopping: () 
       const a = (f + 55555) * KNOT_A;
       const b = f * KNOT_B;
       const c = (f + 11111) * KNOT_C;
-      const t0 = Math.sin(a) * Math.cos(b);
-      const t1 = Math.sin(a) * Math.sin(b);
+      const sa = Math.sin(a);
+      const t0 = sa * Math.cos(b);
+      const t1 = sa * Math.sin(b);
       const t2 = Math.cos(a);
       const sc = Math.sin(c);
       const cc = Math.cos(c);
@@ -478,40 +489,25 @@ function spearJoints(scene: Scene, o: AuraOptions, p: SpearJoints, stopping: () 
       })
     );
   }
-  return {
-    update() {},
-    release() {
-      for (const h of handles) h.stop();
-      handles.length = 0;
-    },
-  };
+  return { release: () => stopAll(handles) };
 }
 
 function handShiny(scene: Scene, o: AuraOptions, p: HandShiny): Part {
   const m = additiveMaterial(scene, TEX.shiny2, p.colour);
   const cards = p.bones.map(() => acquireCard(scene, m));
-  let acc = 0;
+  for (const card of cards) card.scaling.set(SHINY_W, SHINY_H, 1);
   let lum = SHINY_MIN;
   return {
     update(_dt, ramp, ticks) {
-      acc += ticks;
-      // The original rolls the luminosity once a tick.
-      if (acc >= 1) {
-        acc = 0;
-        lum = SHINY_MIN + Math.random() * SHINY_ROLL;
-      }
+      if (ticks) lum = SHINY_MIN + Math.random() * SHINY_ROLL;
       for (let i = 0; i < cards.length; i++) {
         const c = cards[i];
         boneOf(o, p.bones[i], tmp);
         c.position.copyFrom(tmp);
-        c.scaling.set(SHINY_W, SHINY_H, 1);
         c.visibility = lum * ramp;
       }
     },
-    release() {
-      for (const c of cards) releaseCard(scene, c);
-      cards.length = 0;
-    },
+    release: () => releaseAll(scene, cards),
   };
 }
 
@@ -536,8 +532,8 @@ function boneMotes(scene: Scene, o: AuraOptions, p: BoneMotes): Part {
       for (let t = 0; t < ticks; t++) {
         // Two a tick on a random upper bone and its mirror (`g_byUpperBoneLocation[i]`, `[6 - i]`).
         const i = Math.floor(Math.random() * n);
-        for (const bone of [p.bones[i], p.bones[n - 1 - i]]) {
-          if (motes.length >= n * MOTE_TICKS) break;
+        for (let j = 0; j < 2 && motes.length < n * MOTE_TICKS; j++) {
+          const bone = p.bones[j ? n - 1 - i : i];
           motes.push({ card: take(), bone, age: 0, lift: 0, rise: 0, size: MOTE_SIZE, light: 1 });
         }
         for (let k = motes.length - 1; k >= 0; k--) {
@@ -558,50 +554,41 @@ function boneMotes(scene: Scene, o: AuraOptions, p: BoneMotes): Part {
       for (const mote of motes) {
         boneOf(o, mote.bone, tmp);
         mote.card.position.set(tmp.x, tmp.y + mote.rise, tmp.z);
-        mote.card.scaling.setAll(mote.size);
+        if (ticks) mote.card.scaling.setAll(mote.size);
         mote.card.visibility = mote.light * ramp;
       }
     },
     release() {
       for (const mote of motes) releaseCard(scene, mote.card);
-      for (const c of pool) releaseCard(scene, c);
+      releaseAll(scene, pool);
       motes.length = 0;
-      pool.length = 0;
     },
   };
 }
 
 function boneGlow(scene: Scene, o: AuraOptions, p: BoneGlow): Part {
   const m = additiveMaterial(scene, p.texture, p.colour);
-  let cards: Card[] = [];
-  let bones: readonly number[] = p.bones === 'all' ? [] : p.bones;
-  const sizeOf = (i: number): number => (typeof p.size === 'number' ? p.size : (p.size[i] ?? p.size[0]));
+  const cards: Card[] = [];
   return {
     update(_dt, ramp) {
-      if (p.bones === 'all') {
-        // The skeleton may load after the buff arrived: size the set to it when it changes.
-        const count = o.boneCount?.() ?? 0;
-        if (count !== bones.length) {
-          for (const c of cards) releaseCard(scene, c);
-          bones = Array.from({ length: count }, (_, i) => i);
-          cards = bones.map(() => acquireCard(scene, m));
-        }
-      } else if (cards.length !== bones.length) {
-        cards = bones.map(() => acquireCard(scene, m));
+      // The skeleton can load after the buff. Keep its natural bone order
+      // without building a second array of sequential indices.
+      const count = p.bones === 'all' ? o.boneCount?.() ?? 0 : p.bones.length;
+      if (count !== cards.length) {
+        releaseAll(scene, cards);
+        for (let i = 0; i < count; i++) cards.push(acquireCard(scene, m));
       }
       const t = fxNow();
       for (let i = 0; i < cards.length; i++) {
-        const c = cards[i];
-        boneOf(o, bones[i], tmp);
-        c.position.copyFrom(tmp);
-        c.scaling.setAll(sizeOf(i));
-        c.visibility = p.breathe(t, i) * ramp;
+        const card = cards[i];
+        boneOf(o, p.bones === 'all' ? i : p.bones[i], tmp);
+        card.position.copyFrom(tmp);
+        const size = typeof p.size === 'number' ? p.size : p.size[i] ?? p.size[0];
+        if (card.scaling.x !== size) card.scaling.setAll(size);
+        card.visibility = p.breathe(t, i) * ramp;
       }
     },
-    release() {
-      for (const c of cards) releaseCard(scene, c);
-      cards = [];
-    },
+    release: () => releaseAll(scene, cards),
   };
 }
 
@@ -616,7 +603,6 @@ function pulse(p: Pulse): Part {
         p.fire();
       }
     },
-    release() {},
   };
 }
 
@@ -642,9 +628,12 @@ function pins(scene: Scene, o: AuraOptions, colour: RGB): Part {
       o.follow(anchor);
       for (let t = 0; t < ticks; t++) {
         if (Math.random() < PIN_CHANCE) {
+          const big = take(), small = take();
+          big.scaling.set(PIN_BIG[0], PIN_BIG[1], 1);
+          small.scaling.set(PIN_SMALL[0], PIN_SMALL[1], 1);
           alive.push({
-            big: take(),
-            small: take(),
+            big,
+            small,
             x: rand(-PIN_SPREAD, PIN_SPREAD),
             z: rand(-PIN_SPREAD, PIN_SPREAD),
             y: PIN_START_HEIGHT,
@@ -674,10 +663,8 @@ function pins(scene: Scene, o: AuraOptions, colour: RGB): Part {
         const y = anchor.y + pin.y;
         const z = anchor.z + pin.z;
         pin.big.position.set(x, y, z);
-        pin.big.scaling.set(PIN_BIG[0], PIN_BIG[1], 1);
         pin.big.visibility = pin.light * ramp;
         pin.small.position.set(x, y, z);
-        pin.small.scaling.set(PIN_SMALL[0], PIN_SMALL[1], 1);
         pin.small.visibility = pin.light * ramp;
       }
     },
@@ -686,9 +673,8 @@ function pins(scene: Scene, o: AuraOptions, colour: RGB): Part {
         releaseCard(scene, pin.big);
         releaseCard(scene, pin.small);
       }
-      for (const c of pool) releaseCard(scene, c);
+      releaseAll(scene, pool);
       alive.length = 0;
-      pool.length = 0;
     },
   };
 }
@@ -716,16 +702,14 @@ interface Drop {
 
 function boneSparks(scene: Scene, o: AuraOptions, p: NonNullable<AuraOptions['boneSparks']>): Part {
   const m = additiveMaterial(scene, TEX.shiny5, p.colour);
-  const mu = additiveMaterial(scene, TEX.flare, p.colour);
-  const mp = additiveMaterial(scene, TEX.pinLights, p.colour);
+  const mu = p.underlay && additiveMaterial(scene, TEX.flare, p.colour);
+  const mp = p.pins && additiveMaterial(scene, TEX.pinLights, p.colour);
   const alive: Spark[] = [];
   const drops: Drop[] = [];
   const pool: Card[] = [];
   const poolU: Card[] = [];
   const poolP: Card[] = [];
-  const take = (): Card => pool.pop() ?? acquireCard(scene, m);
-  const takeU = (): Card => poolU.pop() ?? acquireCard(scene, mu);
-  const takeP = (): Card => poolP.pop() ?? acquireCard(scene, mp);
+  let lastRamp = -1;
   const place = (c: Card, s: Spark, ramp: number): void => {
     c.position.set(s.x, s.y, s.z);
     c.scaling.setAll(s.size);
@@ -734,14 +718,18 @@ function boneSparks(scene: Scene, o: AuraOptions, p: NonNullable<AuraOptions['bo
   };
   return {
     update(_dt, ramp, ticks) {
-      const count = o.boneCount?.() ?? 0;
+      // Sparks detach at birth. Between ticks only a changing fade can
+      // affect their cards, even when the wearer moves.
+      if (!ticks && ramp === lastRamp) return;
+      lastRamp = ramp;
+      const count = ticks && (o.boneCount?.() ?? 0);
       for (let t = 0; t < ticks; t++) {
         if (count > 0 && Math.random() < SPARK_CHANCE) {
           // The particle stays where it was born; the original does not re-read the body.
           boneOf(o, Math.floor(Math.random() * count), tmp);
           alive.push({
-            card: take(),
-            under: p.underlay ? takeU() : null,
+            card: pool.pop() ?? acquireCard(scene, m),
+            under: mu ? poolU.pop() ?? acquireCard(scene, mu) : null,
             x: tmp.x,
             y: tmp.y - SPARK_DROP,
             z: tmp.z,
@@ -750,9 +738,9 @@ function boneSparks(scene: Scene, o: AuraOptions, p: NonNullable<AuraOptions['bo
             age: 0,
           });
         }
-        if (p.pins && count > 0 && Math.random() < SPARK_CHANCE) {
+        if (mp && count > 0 && Math.random() < SPARK_CHANCE) {
           boneOf(o, Math.floor(Math.random() * count), tmp);
-          drops.push({ card: takeP(), x: tmp.x, y: tmp.y - SPARK_DROP, z: tmp.z, scale: rand(DROP_SCALE[0], DROP_SCALE[1]), age: 0 });
+          drops.push({ card: poolP.pop() ?? acquireCard(scene, mp), x: tmp.x, y: tmp.y - SPARK_DROP, z: tmp.z, scale: rand(DROP_SCALE[0], DROP_SCALE[1]), age: 0 });
         }
         for (let k = alive.length - 1; k >= 0; k--) {
           const s = alive[k];
@@ -800,14 +788,11 @@ function boneSparks(scene: Scene, o: AuraOptions, p: NonNullable<AuraOptions['bo
         if (s.under) releaseCard(scene, s.under);
       }
       for (const d of drops) releaseCard(scene, d.card);
-      for (const c of pool) releaseCard(scene, c);
-      for (const c of poolU) releaseCard(scene, c);
-      for (const c of poolP) releaseCard(scene, c);
+      releaseAll(scene, pool);
+      releaseAll(scene, poolU);
+      releaseAll(scene, poolP);
       alive.length = 0;
       drops.length = 0;
-      pool.length = 0;
-      poolU.length = 0;
-      poolP.length = 0;
     },
   };
 }
@@ -819,6 +804,7 @@ function boneSparks(scene: Scene, o: AuraOptions, p: NonNullable<AuraOptions['bo
 function boneEmitter(scene: Scene, o: AuraOptions, recipe: ParticleRecipe, perTick: number, drop: number): Part {
   return {
     update(_dt, _ramp, ticks) {
+      if (!ticks) return;
       const count = o.boneCount?.() ?? 0;
       if (count <= 0) return;
       for (let t = 0; t < ticks; t++) {
@@ -830,7 +816,6 @@ function boneEmitter(scene: Scene, o: AuraOptions, recipe: ParticleRecipe, perTi
         }
       }
     },
-    release() {},
   };
 }
 
@@ -851,6 +836,7 @@ function iceShell(scene: Scene, o: AuraOptions): Part {
     shells.push(h);
   }
   const ember = acquireCard(scene, additiveMaterial(scene, TEX.fire3, [1, 1, 1]));
+  ember.scaling.setAll(EMBER_SIZE);
   let angle = 0;
   let frame = -1;
   return {
@@ -859,14 +845,12 @@ function iceShell(scene: Scene, o: AuraOptions): Part {
       const t = fxNow();
       o.follow(tmp);
       ember.position.set(tmp.x + Math.cos(angle) * EMBER_RADIUS, tmp.y + EMBER_HEIGHT + Math.sin(t) * EMBER_BOB, tmp.z + Math.sin(angle) * EMBER_RADIUS);
-      ember.scaling.setAll(EMBER_SIZE);
       const f = Math.floor(t * EMBER_FPS) % EMBER_CELLS.count;
       if (f !== frame && setCardCell(ember, EMBER_CELLS, f)) frame = f;
       ember.visibility = frame < 0 ? 0 : ramp;
     },
     release() {
-      for (const h of shells) h.stop();
-      shells.length = 0;
+      stopAll(shells);
       releaseCard(scene, ember);
     },
   };
@@ -874,7 +858,9 @@ function iceShell(scene: Scene, o: AuraOptions): Part {
 
 function skull(scene: Scene, o: AuraOptions, stopping: () => boolean): Part {
   const look = typeof o.skull === 'object' ? o.skull : {};
-  const cards = [0, 1, 2].map(() => acquireCard(scene, additiveMaterial(scene, TEX.skull, [1, 1, 1])));
+  const mat = additiveMaterial(scene, TEX.skull, [1, 1, 1]);
+  const cards = Array.from({ length: 3 }, () => acquireCard(scene, mat));
+  for (const card of cards) card.scaling.setAll(SKULL_SIZE);
   let lt = SKULL_LT;
   return {
     update(_dt, _ramp, ticks) {
@@ -888,14 +874,10 @@ function skull(scene: Scene, o: AuraOptions, stopping: () => boolean): Part {
         const r = 0.5 + 0.2 * Math.sin(i * 15.37 + ms * 0.0031);
         // MU (x, y) is the client's (x, z).
         cards[i].position.set(tmp.x + r * Math.sin(a), tmp.y + up, tmp.z + r * Math.cos(a));
-        cards[i].scaling.setAll(SKULL_SIZE);
         cards[i].visibility = shown;
       }
     },
-    release() {
-      for (const c of cards) releaseCard(scene, c);
-      cards.length = 0;
-    },
+    release: () => releaseAll(scene, cards),
   };
 }
 
@@ -924,13 +906,7 @@ function stun(scene: Scene, o: AuraOptions, stopping: () => boolean): Part {
       })
     );
   }
-  return {
-    update() {},
-    release() {
-      for (const h of handles) h.stop();
-      handles.length = 0;
-    },
-  };
+  return { release: () => stopAll(handles) };
 }
 
 function healingRings(scene: Scene, o: AuraOptions, stopping: () => boolean): Part {
@@ -977,10 +953,7 @@ function healingRings(scene: Scene, o: AuraOptions, stopping: () => boolean): Pa
       handles.push(h);
       for (let i = handles.length - 1; i >= 0; i--) if (!handles[i].alive) handles.splice(i, 1);
     },
-    release() {
-      for (const h of handles) h.stop();
-      handles.length = 0;
-    },
+    release: () => stopAll(handles),
   };
 }
 
@@ -1006,7 +979,11 @@ function berserk(scene: Scene, o: AuraOptions): Part {
   };
   start();
   const markMat = additiveMaterial(scene, TEX.lightMarks, red);
-  const marks = MARK_BONES.map(() => acquireCard(scene, markMat));
+  const marks = MARK_SCALES.map(scale => {
+    const card = acquireCard(scene, markMat);
+    card.scaling.setAll(px(MARK_PX, scale));
+    return card;
+  });
   return {
     update(_dt, ramp, ticks) {
       for (let t = 0; t < ticks; t++) {
@@ -1033,15 +1010,13 @@ function berserk(scene: Scene, o: AuraOptions): Part {
       for (let i = 0; i < marks.length; i++) {
         boneOf(o, MARK_BONES[i], tmp);
         marks[i].position.copyFrom(tmp);
-        marks[i].scaling.setAll(px(MARK_PX, MARK_SCALES[i]));
         marks[i].visibility = breathe * ramp;
       }
     },
     release() {
       for (const a of auroras) releaseCard(scene, a.card);
-      for (const c of marks) releaseCard(scene, c);
+      releaseAll(scene, marks);
       auroras.length = 0;
-      marks.length = 0;
     },
   };
 }
@@ -1082,11 +1057,11 @@ function spawn(scene: Scene, _at: Vector3, opts: AuraOptions): EffectHandle {
       tickAcc += dt;
       const ticks = Math.floor(tickAcc / TICK);
       tickAcc -= ticks * TICK;
-      for (const p of parts) p.update(dt, ramp, ticks);
+      for (const p of parts) p.update?.(dt, ramp, ticks);
       return true;
     },
     release() {
-      for (const p of parts) p.release();
+      for (const p of parts) p.release?.();
       parts.length = 0;
     },
   });

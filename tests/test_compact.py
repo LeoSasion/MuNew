@@ -13,6 +13,7 @@ from wsgiref.validate import validator
 
 import compact
 import compact_http
+import release
 from release import inventory
 from tests.test_models import glb
 
@@ -62,6 +63,55 @@ class CompactTests(unittest.TestCase):
             return result[0], result[1], b''.join(response)
         finally:
             response.close()
+
+    def test_stop_after_last_image_match_and_ignore_unrelated_view_sizes(self):
+        image = self.image
+        first = self.root / 'a.glb'
+        first.write_bytes(glb(image, buffers=(b'm' * 9000,)))
+        seen, hashes = [], []
+        scan, digest = release.model_views, release.hashlib.sha256
+
+        def track(root, name, *args, **kwargs):
+            seen.append(name)
+            yield from scan(root, name, *args, **kwargs)
+
+        def count(data=b''):
+            if isinstance(data, memoryview):
+                hashes.append(len(data))
+            return digest(data)
+
+        with patch.object(release, 'model_views', track), patch.object(release.hashlib, 'sha256', count):
+            self.build()
+        self.assertEqual(seen, ['a.glb'])
+        self.assertEqual(hashes, [len(image)])
+        self.assertEqual(self.assets['item.img'].path, self.assets['a.glb'].path)
+        compact.unpack(self.out, self.full)
+        self.assertEqual(inventory(self.full), inventory(self.root))
+
+    def test_compact_keeps_non_image_view_matches_and_literal_misses(self):
+        (self.root / 'a.glb').write_bytes(glb(buffers=(self.image,)))
+        (self.root / 'missing.img').write_bytes(b'q' * len(self.image))
+        self.build()
+        self.assertEqual(self.assets['item.img'].path, self.assets['a.glb'].path)
+        self.assertFalse(self.assets['missing.img'].section)
+
+    def test_one_physical_folder_for_many_distinct_assets(self):
+        folder = self.root / 'items'
+        folder.mkdir()
+        for i in range(32):
+            (folder / f'{i}.png').write_bytes(f'png {i}'.encode())
+        created = []
+        mkdir = Path.mkdir
+
+        def watch(path, *args, **kwargs):
+            if path == self.out / 'files/items':
+                created.append(path)
+            mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, 'mkdir', watch):
+            compact.pack(self.root, self.out)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(inventory(created[0]), inventory(folder))
 
     def test_roundtrip_preserves_payloads_empty_dirs_and_stale_sidecars(self):
         original = inventory(self.root)

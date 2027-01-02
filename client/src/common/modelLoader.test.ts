@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine';
-import { Scene } from '../libs/babylon/exports';
+import { Scene, SceneLoader } from '../libs/babylon/exports';
 import type { World } from '../ecs/world';
 import { evictContainers, loadBMD, warmGLTF } from './modelLoader';
 
@@ -12,7 +12,10 @@ vi.mock('./materialQuality', () => ({ isCharacterAsset: () => false }));
 vi.mock('./itemMaterial', () => ({}));
 vi.mock('./texturePacks', () => ({}));
 vi.mock('./pbrMaps', () => ({}));
-vi.mock('./compressedAssets', () => ({}));
+vi.mock('./compressedAssets', () => ({
+  fetchAsset: async () => ({ bytes: new Uint8Array(1), fromSidecar: false }),
+  sidecarsAvailable: () => false,
+}));
 vi.mock('./resolveUrlToDataFolder', () => ({ resolveUrlToDataFolder: (path: string) => path }));
 
 it('rejects all callers of a failed BMD request and retries the next request', async () => {
@@ -50,6 +53,24 @@ it('isolates scenes and discards only the late parse on eviction and replacement
     expect(other.dispose).not.toHaveBeenCalled();
     expect(rig).toHaveBeenCalledTimes(3);
   } finally {
+    engine.dispose();
+  }
+});
+
+it('preserves the folder in Babylon image keys even for GLBs with the same leaf name', async () => {
+  const engine = new NullEngine();
+  const scene = new Scene(engine);
+  const parse = vi.spyOn(SceneLoader, 'LoadAssetContainerAsync').mockRejectedValue(new Error('test file'));
+  try {
+    for (const folder of ['Object74', 'Object75']) {
+      await warmGLTF(`./game-assets/${folder}/Object98.glb`, { scene } as World);
+    }
+    expect(parse.mock.calls.map(([root, file]) => root + (file as File).name)).toEqual([
+      './game-assets/Object74/Object98.glb',
+      './game-assets/Object75/Object98.glb',
+    ]);
+  } finally {
+    parse.mockRestore();
     engine.dispose();
   }
 });

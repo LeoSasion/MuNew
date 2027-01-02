@@ -14,6 +14,7 @@ type Catalog = { files: Record<string, Tile>; grass?: [string, string]; layers?:
 const indexes = catalogCache<Catalog>(16);
 type Pack = { key: string; size: number; worlds: number; pending: Promise<Uint8Array>; ready: boolean };
 const packs = new Map<string, Pack>();
+const probes = new Map<string, Promise<Pack | undefined>>();
 
 function enabled() {
   return options.get('sharedTerrain') === '1' && !options.has('nogz') &&
@@ -64,7 +65,7 @@ function pack(key: string, size: number, worlds: number, saved?: Response) {
   if (hit) {
     packs.delete(key);
     packs.set(key, hit);
-    return hit.pending;
+    return hit;
   }
   const pending = saved ? decodeSized(saved, size, true) : read(key + '.bin').then(r => decodeSized(r, size, true));
   const item = { key, size, worlds, pending, ready: false };
@@ -73,7 +74,20 @@ function pack(key: string, size: number, worlds: number, saved?: Response) {
     item.ready = true;
     trimPacks(item);
   }, () => { if (packs.get(key) === item) packs.delete(key); });
-  return pending;
+  return item;
+}
+
+// Share the local lookup as well as the decode. A full request can still
+// start immediately while a partial request checks the worker cache.
+function localPack(key: string, size: number, worlds: number) {
+  let probe = probes.get(key);
+  if (!probe) {
+    probe = matchLocal(root + key + '.bin').then(saved =>
+      saved && assetResponse(saved) ? pack(key, size, worlds, saved) : packs.get(key)
+    ).finally(() => probes.delete(key));
+    probes.set(key, probe);
+  }
+  return probe;
 }
 
 async function unpack(world: string, file: string, requested: ReadonlySet<string>) {
@@ -88,17 +102,17 @@ async function unpack(world: string, file: string, requested: ReadonlySet<string
       worlds < 1 || size < 28 || total > limit || head < 0 || head + first > tail || tail + size - first > total) return;
   // A single-tile pack has no extra bytes to fetch, even when another
   // unrequested filename points to that same tile.
-  let saved: Response | undefined;
+  let cached: Pack | undefined;
   if (size < total && !packs.has(key)) {
     for (const name in files) {
       if (files[name][0] !== key || requested.has(world + '/' + name)) continue;
       if (!hasCacheWorker()) return;
-      saved = await matchLocal(root + key + '.bin');
-      if (!saved || !assetResponse(saved)) return;
+      cached = await localPack(key, total, worlds);
+      if (!cached) return;
       break;
     }
   }
-  const pending = pack(key, total, worlds, saved);
+  const { pending } = cached ?? pack(key, total, worlds);
   const data = await pending;
   if (data.length !== total) return;
   const out = new Uint8Array(size);
@@ -116,7 +130,7 @@ export function sharedTerrainImage(path: string, requested: ReadonlySet<string>)
 }
 
 export async function getGrassRamp(world: number) {
-  if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') ||
+  if (!Number.isSafeInteger(world) || world < 1 || options.has('nogz') || options.get('originalGrass') === '1' ||
       gameVersion.id !== 'season6' || gameVersion.data.assets !== './game-assets/') return;
   if (!enabled()) return localGrass(world);
   const grass = (await indexes.get('World' + world, downloadIndex))?.grass;

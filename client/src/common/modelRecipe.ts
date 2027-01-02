@@ -38,6 +38,10 @@ function validLabels(value: unknown, end: number): value is MapLabels {
   return true;
 }
 
+export function bodyKey(body: Recipe[1]) {
+  return typeof body === 'string' ? body : body[0];
+}
+
 export function bodySize(body: Recipe[1], size: number) {
   return typeof body === 'string' ? size : typeof body[2] === 'number' ? body[2] : body[1];
 }
@@ -62,7 +66,9 @@ export function valid(value: unknown): value is Recipe {
       !keyPattern.test(body[0]) || !Number.isSafeInteger(body[1]) || body[1] < 0 ||
       !Number.isSafeInteger(body[2]) || body[2] > maxBundle || size > maxBundle) return false;
 
-  const images = new Map<string, { total: number; slices: Map<number, number> }>();
+  // Whole images only need their length. A shared atlas can arrive in any
+  // order, but its distinct ranges must form one chain from zero to total.
+  const images = new Map<string, number | { total: number; slices: Map<number, number> }>();
   let end = 28, compact = size, firstImage = Infinity;
   for (const part of parts) {
     if (!Array.isArray(part) || (part.length !== 3 && part.length !== 5)) return false;
@@ -75,10 +81,17 @@ export function valid(value: unknown): value is Recipe {
       const start = part.length === 5 ? part[3] : 0;
       if (part.length === 5 && (!Number.isSafeInteger(start) || start < 0 ||
           !Number.isSafeInteger(total) || total > maxBundle || start + n > total)) return false;
-      const image = images.get(key) ?? { total, slices: new Map<number, number>() };
-      if (image.total !== total || (image.slices.has(start) && image.slices.get(start) !== n)) return false;
-      image.slices.set(start, n);
-      images.set(key, image);
+      const image = images.get(key);
+      if (n === total) {
+        if (image !== undefined && image !== n) return false;
+        images.set(key, n);
+      } else if (image === undefined) {
+        images.set(key, { total, slices: new Map([[start, n]]) });
+      } else {
+        if (typeof image === 'number' || image.total !== total ||
+            (image.slices.has(start) && image.slices.get(start) !== n)) return false;
+        image.slices.set(start, n);
+      }
     } else {
       if (part.length !== 3 || packed || typeof body === 'string' || !Number.isSafeInteger(key) || key < 0 || key + n > body[2])
         return false;
@@ -90,10 +103,13 @@ export function valid(value: unknown): value is Recipe {
   if (value.length === 5 && !validLabels(value[4], (parts[0]?.[0] ?? size) - 8)) return false;
   // Every consumer uses the whole image file. A malformed index must not
   // make a tiny GLB fetch an unrelated tail or overlapping image ranges.
-  for (const { total, slices } of images.values()) {
+  for (const image of images.values()) {
+    if (typeof image === 'number') continue;
+    const { total, slices } = image;
     let cursor = 0;
-    for (const [start, n] of [...slices].sort((a, b) => a[0] - b[0])) {
-      if (start !== cursor) return false;
+    for (let i = 0; i < slices.size; i++) {
+      const n = slices.get(cursor);
+      if (!n) return false;
       cursor += n;
     }
     if (cursor !== total) return false;
@@ -137,34 +153,33 @@ function restoreBody(
   tiles: readonly (Uint8Array | undefined)[]
 ): Uint8Array | undefined {
   if (source.length !== bodySize(body, size)) return;
-  function tile(i: number) {
-    const part = parts[i], image = tiles[i];
-    if (!image || image.length !== imageSize(part)) return;
-    return part.length === 5 ? image.subarray(part[3], part[3] + part[1]) : image;
-  }
-  if (typeof body !== 'string' && typeof body[2] !== 'number') {
-    const model = decodeModelBody(source, size, body[2] === 'pred' ? 'pred' : body[2] === 'xyz');
-    if (!model) return;
-    for (const [i, [at, n]] of parts.entries()) {
-      const image = tile(i);
-      if (image?.length !== n) return;
-      model.set(image, at);
-    }
-    return model;
-  }
-  // The caller may mutate or transfer the result. Never expose the shared buffer.
-  const model = new Uint8Array(size);
+  // A decoded body already includes the gaps. Standalone bodies have
+  // placeholders for the images, while bundles omit them entirely.
+  const packed = typeof body !== 'string' && typeof body[2] !== 'number';
+  const model = packed
+    ? decodeModelBody(source, size, body[2] === 'pred' ? 'pred' : body[2] === 'xyz')
+    : new Uint8Array(size);
+  if (!model) return;
   let cursor = typeof body === 'string' ? 0 : body[1];
   let end = 0;
-  for (const [i, [at, n, key]] of parts.entries()) {
-    model.set(source.subarray(cursor, cursor + at - end), end);
-    // Skip image placeholders in standalone bodies. Bundles omit them.
-    cursor += at - end + (typeof body === 'string' ? n : 0);
-    const image = typeof key === 'number' ? source.subarray(key, key + n) : tile(i);
-    if (image?.length !== n) return;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i], [at, n, key] = part;
+    if (!packed) {
+      if (at > end) model.set(source.subarray(cursor, cursor + at - end), end);
+      cursor += at - end + (typeof body === 'string' ? n : 0);
+    }
+    let image = tiles[i];
+    if (typeof key === 'number') {
+      if (packed) return;
+      image = source.subarray(key, key + n);
+    } else {
+      if (!image || image.length !== imageSize(part)) return;
+      if (part.length === 5) image = image.subarray(part[3], part[3] + n);
+    }
+    if (image.length !== n) return;
     model.set(image, at);
     end = at + n;
   }
-  model.set(source.subarray(cursor, cursor + size - end), end);
+  if (!packed && end < size) model.set(source.subarray(cursor, cursor + size - end), end);
   return model;
 }

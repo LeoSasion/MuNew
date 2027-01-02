@@ -1,4 +1,5 @@
 """Editing safety from source to production preflight, with a local S6 checkout."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -52,6 +53,47 @@ class Editing(unittest.TestCase):
             self.write(name, b'{"images":[{"uri":"iron.png"}]}')
         self.write(self.tex, b'iron')
         return self.install()
+
+    def test_model_links_and_digest_use_one_open_even_after_install(self):
+        path = self.write(self.a, b'{"images":[{"uri":"iron.png"}]}')
+        self.write(self.tex, b'iron')
+        self.write('src/deep/nested/play.ts', b"load('Item/iron%2Epng')")
+        expected = self.install()
+        self.assertEqual(expected['references'][self.tex], [self.a, 'src/deep/nested/play.ts'])
+        self.assertEqual(expected['files'][self.a], hashlib.sha256(path.read_bytes()).hexdigest())
+        reads, original = [], Path.open
+
+        def count(p, *args, **kwargs):
+            if p == path:
+                reads.append(p)
+            return original(p, *args, **kwargs)
+
+        with patch.object(Path, 'open', count):
+            self.assertEqual(assets.verify(self.client), expected)
+        self.assertEqual(reads, [path])
+
+    def test_model_replaced_during_preflight_cannot_publish_mixed_snapshot(self):
+        path = self.write(self.a, b'{"images":[]}')
+        previous = assets.asset_refs._document
+
+        def change(src, binary):
+            result = previous(src, binary)
+            path.write_bytes(b'{"images":[{"uri":"changed.png"}]}')
+            return result
+
+        with patch.object(assets.asset_refs, '_document', change), self.assertRaisesRegex(ValueError, 'changed'):
+            self.install()
+        self.assertFalse(self.state.exists())
+        self.assertIn(b'changed.png', path.read_bytes())
+
+    def test_reject_nested_source_and_asset_directory_links(self):
+        for name in ['src/deep/nested', 'public/game-assets/Item/deep']:
+            link = self.client / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(self.rules.parent, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                assets.inspect(self.client)
+            link.unlink()
 
     def test_texture_fork_and_stale_source_block_publication(self):
         state = self.shared()

@@ -2,9 +2,12 @@
 import base64
 from collections import defaultdict
 import hashlib
+from itertools import chain
 import json
+import posixpath
 from pathlib import Path
 import re
+import stat
 import struct
 from urllib.parse import unquote, unquote_to_bytes
 
@@ -14,6 +17,7 @@ MAX_SOURCE = 16 << 20
 MODEL = ('.glb', '.gltf')
 LEGACY = ('.ozt', '.ozj', '.ozb')
 TEXTURE = LEGACY + ('.png', '.webp', '.jpg', '.jpeg', '.tga', '.ktx2', '.dds', '.bmp', '.avif', '.basis')
+REFERENCED = MODEL + TEXTURE
 SCRIPT = ('.ts', '.tsx', '.js', '.jsx', '.mts', '.mjs', '.cts', '.cjs')
 SCHEME = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.-]*:')
 # Skip comments, preserve quoted URLs and ignore interpolated templates.
@@ -26,6 +30,21 @@ def _checked(path):
     if any(item.is_symlink() for item in (*reversed(path.parents), path)):
         raise ValueError(f'Refusing a symlink in asset scan: {path}')
     return path
+
+
+def source_path(client, name, extensions=None):
+    root, *parts = name.split('/')
+    if (root not in ('game-assets', 'Data') or not parts or
+            any(p in ('', '.', '..') for p in parts) or
+            any(c in name for c in ('\\', ':', '\0')) or
+            extensions is not None and posixpath.splitext(name)[1].lower() not in extensions):
+        raise ValueError(f'Invalid asset path or file type: {name}')
+    base = client / 'public' if root == 'game-assets' else client
+    return _checked(base / name)
+
+
+def version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _json(data):
@@ -73,22 +92,18 @@ def _document(src, binary):
 
 
 def _models(client, paths, visit):
-    for name in sorted(paths):
-        if not name.lower().endswith(MODEL):
-            continue
-        root, *rest = name.split('/')
-        if (root not in ('Data', 'game-assets') or not rest or '\\' in name or ':' in name
-                or any(p in ('', '.', '..') for p in rest)):
-            raise ValueError(f'Invalid model path: {name}')
-        path = _checked((client / 'public' if root == 'game-assets' else client) / name)
-        if not path.exists():
+    for name in sorted(p for p in paths if p.lower().endswith(MODEL)):
+        path = source_path(client, name)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
             continue  # A baseline can also contain removed models.
-        if not path.is_file():
+        if not stat.S_ISREG(mode):
             raise ValueError(f'Not a regular model file: {name}')
         try:
             with path.open('rb') as src:
-                doc, blob = _document(src, name.lower().endswith('.glb'))
-                visit(name, doc, src, blob)
+                data = visit(name, src)
+            yield name, data
         except (ValueError, OSError, struct.error, RecursionError) as exc:
             raise ValueError(f'Cannot scan {name}: {exc}') from exc
 
@@ -120,36 +135,42 @@ def _resolve(name, uri):
         return '/'.join(parts)
 
 
-def _scripts(directory):
-    if not _checked(directory).is_dir():
-        return
-    for file in sorted(directory.iterdir()):
-        if file.name.startswith('.') or file.name in ('__tests__', 'tests', 'node_modules'):
-            continue
-        if _checked(file).is_dir():
-            yield from _scripts(file)
-        elif (file.is_file() and file.suffix in SCRIPT and not file.name.endswith('.d.ts')
-              and not re.search(r'\.(?:spec|test)\.', file.name)):
-            yield file
+def files(root, prefix='', *, scripts=False):
+    """Check ancestors once at the root, then reject links before descending."""
+    def walk(folder, prefix):
+        for path in sorted(folder.iterdir()):
+            if scripts and (path.name.startswith('.') or path.name in ('__tests__', 'tests', 'node_modules')):
+                continue
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(f'Refusing a symlink: {path}')
+            name = prefix + path.name
+            if stat.S_ISDIR(info.st_mode):
+                yield from walk(path, name + '/')
+            else:
+                yield name, path, info
+    if _checked(root).exists():
+        yield from walk(root, prefix)
+
+
+def _script(name):
+    return (name.endswith(SCRIPT) and not name.endswith('.d.ts')
+            and not re.search(r'/(?:tests|__tests__|node_modules)/|\.(?:spec|test)\.', name))
 
 
 def _literals(source, paths, owner):
     for match in TOKEN.finditer(source):
         token = match[0]
-        if token.startswith('/') or '${' in token or '\\' in token or '*' in token:
+        if (('.' not in token and '%' not in token) or token.startswith('/')
+                or '${' in token or '\\' in token or '*' in token):
             continue
-        raw = token[1:-1]
-        if raw.startswith('/'):
-            raw = raw[1:]  # loadGLTF also accepts a leading slash.
-        if raw.startswith('./'):
-            raw = raw[2:]
-        if not raw or raw.startswith('/') or SCHEME.match(raw):
-            continue
+        # loadGLTF accepts a leading slash.
+        raw = token[1:-1].removeprefix('/').removeprefix('./')
         try:
             path = _relative(raw)
         except UnicodeError:
             continue
-        if not path or not path.lower().endswith(MODEL + TEXTURE):
+        if not path or not path.lower().endswith(REFERENCED):
             continue
         if any(p in ('', '.', '..') for p in path.split('/')):
             continue
@@ -182,27 +203,33 @@ def _sorted(groups):
     return {key: sorted(groups[key]) for key in sorted(groups)}
 
 
-def scan(client, paths, *, overlay=None):
+def links(owner, src):
+    doc, _ = _document(src, owner.lower().endswith('.glb'))
+    return tuple(target for field in ('images', 'buffers') for item in doc.get(field, [])
+                 if (target := _resolve(owner, item.get('uri'))))
+
+
+def scan(client, paths, *, overlay=None, indexed=None):
     """Return exact target -> remaining source owners, even for missing targets."""
-    client, paths = Path(client), set(paths)
+    client = Path(client)
+    if not isinstance(paths, set):
+        paths = set(paths)
     result = defaultdict(set)
 
-    def visit(owner, doc, src, blob):
-        for field in ('images', 'buffers'):
-            for item in doc.get(field, []):
-                name = _resolve(owner, item.get('uri'))
-                if name:
-                    result[name].add(owner)
-
-    _models(client, paths, visit)
-    scripts = {path.relative_to(client).as_posix(): path for path in _scripts(client / 'src')}
+    # Preflight has already scanned the models it just hashed. Standalone
+    # callers and names from older snapshots still get a full check.
+    models = indexed or {}
+    remaining = (p for p in paths if p not in models)
+    for owner, targets in chain(models.items(), _models(client, remaining, links)):
+        for target in targets:
+            result[target].add(owner)
+    scripts = {name: (path, info.st_size) for name, path, info in files(client / 'src', 'src/', scripts=True)
+               if stat.S_ISREG(info.st_mode) and _script(path.name)}
     # Preflight the proposed source overlay before modifying the checkout.
     for name, path in (overlay or {}).items():
-        if (name.startswith('src/') and name.endswith(SCRIPT) and not name.endswith('.d.ts')
-                and not re.search(r'/(?:tests|__tests__|node_modules)/|\.(?:spec|test)\.', name)):
-            scripts[name] = _checked(path)
-    for owner, path in sorted(scripts.items()):
-        size = path.stat().st_size
+        if name.startswith('src/') and _script(name):
+            scripts[name] = _checked(path), path.stat().st_size
+    for owner, (path, size) in sorted(scripts.items()):
         if size > MAX_SOURCE:
             raise ValueError(f'Source file too large: {path}')
         try:
@@ -217,48 +244,68 @@ def scan(client, paths, *, overlay=None):
     return _sorted(result)
 
 
+def image_hashes(src, binary, *, skipped=None):
+    """Yield hashes and bytes. Audits count each GLB slot but never decode URIs.
+    For repeated views, return just the hash rather than retaining the payload.
+    """
+    doc, blob = _document(src, binary)
+    views, seen, budget = doc.get('bufferViews', []), {}, MAX_MODEL
+    for image in doc.get('images', []):
+        uri = image.get('uri', '')
+        inline = uri[:5].lower() == 'data:'
+        if skipped is not None and 'uri' in image:
+            skipped['dataURI' if inline else 'externalURI'] += 1
+            continue
+        if inline:
+            header, sep, data = uri.partition(',')
+            if not sep:
+                raise ValueError('invalid image data URI')
+            raw = unquote_to_bytes(data)
+            if header.lower().endswith(';base64'):
+                raw = base64.b64decode(raw, validate=True)
+            yield hashlib.sha256(raw).hexdigest(), raw
+            continue
+        if skipped is None and (not blob or 'bufferView' not in image):
+            continue
+        i = image.get('bufferView')
+        if type(i) is not int or not isinstance(views, list) or not 0 <= i < len(views):
+            raise ValueError('invalid image bufferView')
+        view = views[i]
+        if not isinstance(view, dict) or (skipped is not None and type(view.get('buffer')) is not int):
+            raise ValueError('invalid image buffer')
+        if not blob or view.get('buffer') != 0:
+            if skipped is not None:
+                skipped['nonEmbeddedBuffer'] += 1
+            continue
+        offset, length = view.get('byteOffset', 0), view.get('byteLength')
+        key = offset, length
+        if (type(offset) is not int or type(length) is not int or
+                not 0 <= offset <= blob[1] - length or length <= 0):
+            raise ValueError('invalid embedded image bounds')
+        if skipped is None and key in seen:
+            continue
+        budget -= length
+        if budget < 0:
+            raise ValueError('too many overlapping image views')
+        if key in seen:
+            yield seen[key], None
+            continue
+        src.seek(blob[0] + offset)
+        raw = src.read(length)
+        if len(raw) != length:
+            raise ValueError('truncated embedded image')
+        seen[key] = hashlib.sha256(raw).hexdigest()
+        yield seen[key], raw
+
+
 def embedded(client, paths):
     """Return embedded image SHA-256 -> models, without inferring a file link."""
     result = defaultdict(set)
 
-    def visit(owner, doc, src, blob):
-        seen, budget = set(), MAX_MODEL
-        views = doc.get('bufferViews', [])
-        for image in doc.get('images', []):
-            uri = image.get('uri', '')
-            if uri[:5].lower() == 'data:':
-                header, sep, data = uri.partition(',')
-                if not sep:
-                    raise ValueError('invalid image data URI')
-                raw = unquote_to_bytes(data)
-                if header.lower().endswith(';base64'):
-                    raw = base64.b64decode(raw, validate=True)
-            elif blob and 'bufferView' in image:
-                i = image['bufferView']
-                if type(i) is not int or not isinstance(views, list) or not 0 <= i < len(views):
-                    raise ValueError('invalid image bufferView')
-                view = views[i]
-                if not isinstance(view, dict):
-                    raise ValueError('invalid image bufferView')
-                if view.get('buffer') != 0:
-                    continue
-                offset, length = view.get('byteOffset', 0), view.get('byteLength')
-                if (type(offset) is not int or type(length) is not int or
-                        not 0 <= offset <= blob[1] - length or length <= 0):
-                    raise ValueError('invalid embedded image bounds')
-                if (offset, length) in seen:
-                    continue
-                seen.add((offset, length))
-                budget -= length
-                if budget < 0:
-                    raise ValueError('too many overlapping image views')
-                src.seek(blob[0] + offset)
-                raw = src.read(length)
-                if len(raw) != length:
-                    raise ValueError('truncated embedded image')
-            else:
-                continue
-            result[hashlib.sha256(raw).hexdigest()].add(owner)
+    def hashes(owner, src):
+        return {key for key, _ in image_hashes(src, owner.lower().endswith('.glb'))}
 
-    _models(Path(client), set(paths), visit)
+    for owner, keys in _models(Path(client), set(paths), hashes):
+        for key in keys:
+            result[key].add(owner)
     return _sorted(result)

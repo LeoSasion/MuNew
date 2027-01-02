@@ -3,15 +3,17 @@ import base64
 from collections import Counter, defaultdict
 import gzip
 import hashlib
+from itertools import chain
 import json
 from pathlib import Path
 import re
-import struct
+import stat
 import sys
 import zlib
 from typing import NamedTuple, Union
 
 import model_codec
+from model_codec import compact
 from art import cache_paths, digest, finish_cache, publish, read_index
 
 # Keep small textures inline: a separate request can cost more than it saves.
@@ -28,39 +30,28 @@ TRIAL_LIMIT = MAX_EXTRA + 2048  # Allow some room for gzip to reuse shared heade
 CHUNK = re.compile(r"[0-9a-f]{32}\.(?:bin|img)")
 
 
-def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE):
+def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE, parsed=None):
     """Validate absolute, non-overlapping BIN ranges without rewriting glTF."""
-    if not 28 <= len(raw) <= MAX_MODEL:
+    if len(raw) > MAX_MODEL:
         return []
-    magic, version, size, length, kind = struct.unpack_from('<4sIII4s', raw)
-    end = 20 + length
-    if (magic != b'glTF' or version != 2 or size != len(raw) or kind != b'JSON'
-            or length % 4 or end + 8 > size):
+    parsed = parsed or model_codec.document(raw)
+    if not parsed:
         return []
-    binary, kind = struct.unpack_from('<I4s', raw, end)
-    start = end + 8
-    if kind != b'BIN\0' or binary + start != size:
-        return []
+    doc, start = parsed
     regions = set()
     try:
-        doc = json.loads(raw[20:end])
         views = doc.get('bufferViews', [])
-        if textures_only:
-            ids = []
-            for image in doc.get('images', []):
-                view_id = image.get('bufferView')
-                if view_id is None:
-                    continue
-                if type(view_id) is not int or view_id < 0:
-                    return []
-                ids.append(view_id)
-        else:
-            ids = range(len(views))
+        ids = ((image.get('bufferView') for image in doc.get('images', []))
+               if textures_only else range(len(views)))
         for view_id in ids:
+            if view_id is None:
+                continue
+            if type(view_id) is not int or view_id < 0:
+                return []
             view = views[view_id]
             offset, count = view.get('byteOffset', 0), view['byteLength']
             if (view.get('buffer') != 0 or type(offset) is not int or type(count) is not int
-                    or offset < 0 or count < 1 or offset + count > binary):
+                    or offset < 0 or count < 1 or start + offset + count > len(raw)):
                 return []
             if count >= minimum:
                 regions.add((start + offset, count))
@@ -68,12 +59,11 @@ def glb_ranges(raw, *, textures_only=True, minimum=MIN_TEXTURE):
                 return []
     except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
         return []
-    result = []
-    for offset, count in sorted(regions):
+    result = sorted(regions)
+    for offset, count in result:
         if offset < start:
             return []
         start = offset + count
-        result.append((offset, count))
     return result
 
 
@@ -104,7 +94,7 @@ def checked_model(path, sha):
     return raw
 
 
-def bundle(paths, candidates, uses, common, *, views=None, refining=False):
+def bundle(paths, candidates, uses, common, *, decoded, views=None, refining=False):
     """Pack gaps between shared parts, keeping their original GLB offsets."""
     if len(paths) > MAX_MEMBERS or sum(candidates[p].entry.size for p in paths) > MAX_BUNDLE:
         return
@@ -115,7 +105,9 @@ def bundle(paths, candidates, uses, common, *, views=None, refining=False):
     for path in paths:
         _, data, entry, _ = candidates[path]
         offsets[path] = len(payload)
-        body = gzip.decompress(data)
+        if path not in decoded:
+            decoded[path] = gzip.decompress(data)
+        body = decoded[path]
         start = 0
         parts[path] = sorted(entry.parts + views[path]) if views else entry.parts
         if len(parts[path]) > MAX_IMAGES:
@@ -161,7 +153,7 @@ def bundle(paths, candidates, uses, common, *, views=None, refining=False):
             # Check the geometry codec for newly bundled models. A refinement
             # competes with its already selected group, so don't re-encode.
             source = raw if path == paths[0] else checked_model(path, sha)
-            better = packed_model(path, source, candidates[path])
+            better = packed_model(path, source, candidates[path], masked=decoded[path])
             if better:
                 _, single, packed = better
                 overhead = entry_cost(path, packed)
@@ -194,22 +186,24 @@ def catalog_key(path):
 
 
 def entry_cost(path, entry):
-    return len(json.dumps({catalog_key(path)[1]: entry}, separators=(',', ':')))
+    return len(compact({catalog_key(path)[1]: entry}))
 
 
-def refine_bundle(paths, candidates, uses, common, best=None):
+def binary_views(raw, entry, minimum):
+    """Validate every view before skipping small ones and external image slots."""
+    slots = {at for at, _, _ in entry.parts}
+    data = memoryview(raw)
+    return [(at, n, digest(data[at:at+n]))
+            for at, n in glb_ranges(raw, textures_only=False, minimum=1)
+            if n >= minimum and at not in slots]
+
+
+def refine_bundle(paths, candidates, uses, common, best=None, *, decoded):
     """Pool repeated views beyond Deflate's 32 KiB window without another URL."""
     spans = {}
     shared = None
     for path in paths:
-        candidate = candidates[path]
-        raw = gzip.decompress(candidate.data)
-        slots = {at for at, _, _ in candidate.entry.parts}
-        # Validate all views, even the tiny ones we won't use. Skip the
-        # placeholder ranges of images already shared via separate files.
-        spans[path] = [(at, n, digest(raw[at:at+n]))
-                       for at, n in glb_ranges(raw, textures_only=False, minimum=1)
-                       if n >= 128 and at not in slots]
+        spans[path] = binary_views(decoded[path], candidates[path].entry, 128)
         keys = {k for _, _, k in spans[path]}
         shared = keys if shared is None else shared & keys
         if not shared:
@@ -218,7 +212,7 @@ def refine_bundle(paths, candidates, uses, common, best=None):
     if best and all(len(views[p]) + len(candidates[p].entry.parts) == len(best[2][p].parts)
                     for p in paths):
         return best
-    result = bundle(paths, candidates, uses, common, views=views, refining=best is not None)
+    result = bundle(paths, candidates, uses, common, views=views, refining=best is not None, decoded=decoded)
     if not result or not best:
         return result or best
 
@@ -236,24 +230,23 @@ def small_bundles(related):
             paths = neighbors[i:i+MAX_MEMBERS]
             if sum(p.stat().st_size for p in paths) > MAX_BUNDLE:
                 continue
-            candidates = {}
+            candidates, decoded = {}, {}
             for path in paths:
-                raw = path.read_bytes()
+                raw = decoded[path] = path.read_bytes()
                 data = gzip.compress(raw, compresslevel=9, mtime=0)
                 entry = Recipe(digest(raw), digest(data)[:32], len(raw), [])
                 candidates[path] = Candidate(len(data), data, entry, 0)
             if len({c.entry.sha for c in candidates.values()}) != len(paths):
                 continue
-            result = refine_bundle(paths, candidates, {}, set())
+            result = refine_bundle(paths, candidates, {}, set(), decoded=decoded)
             if result:
                 yield sum(c.old for c in candidates.values()), result
 
 
-def groups(candidates, uses):
+def groups(candidates, uses, bodies):
     """Try small groups within a map, starting with matching texture sets."""
     keys = {}
     related = defaultdict(set)
-    bodies = Counter(c.entry.body for c in candidates.values())
     for path, (_, data, entry, _) in candidates.items():
         # Already identical bodies share their content-addressed URL.
         if len(data) > TRIAL_LIMIT or entry.size > MAX_BUNDLE or bodies[entry.body] > 1:
@@ -267,7 +260,8 @@ def groups(candidates, uses):
         if path in used:
             continue
         neighbors = set().union(*(related[path.parent, k] for k in keys[path])) - used - {path}
-        batch = [path]
+        # Reuse only the active trial's bodies (at most MAX_BUNDLE bytes).
+        batch, decoded = [path], {}
         common = keys[path]
         best = None
         order = sorted(neighbors, key=lambda p: (keys[path] != keys[p], -len(keys[path] & keys[p]), p))
@@ -280,14 +274,16 @@ def groups(candidates, uses):
             # Cheap estimate before trying gzip. Allow 2 KiB for shared headers.
             if sum(sizes) - min(sizes) > TRIAL_LIMIT:
                 continue
-            result = bundle(trial, candidates, uses, shared)
-            if result:
-                best, batch, common = result, trial, shared
-                if len(batch) == MAX_MEMBERS:
-                    break
+            result = bundle(trial, candidates, uses, shared, decoded=decoded)
+            if not result:
+                decoded.pop(other, None)
+                continue
+            best, batch, common = result, trial, shared
+            if len(batch) == MAX_MEMBERS:
+                break
         if best:
             used.update(batch)
-            yield refine_bundle(batch, candidates, uses, common, best)
+            yield refine_bundle(batch, candidates, uses, common, best, decoded=decoded)
 
     # Do not steal members from viable small bundles or identical bodies.
     for key, data, entries in shared_views(candidates, uses, used, bodies):
@@ -305,12 +301,8 @@ def shared_views(candidates, uses, used, bodies):
     for path, (_, data, entry, _) in candidates.items():
         if path in used or bodies[entry.body] > 1 or entry.size > MAX_BUNDLE:
             continue
-        # Validate against all slots, including the smaller image views.
-        body = gzip.decompress(data)
-        slots = {at for at, _, _ in entry.parts}
-        spans = [(at, n, digest(body[at:at+n]))
-                 for at, n in glb_ranges(body, textures_only=False, minimum=1)
-                 if n >= 4096 and at not in slots]
+        current = gzip.decompress(data)
+        spans = binary_views(current, entry, 4096)
         if not spans:
             continue
         # Pair by largest remaining view instead of trying every pair.
@@ -327,29 +319,31 @@ def shared_views(candidates, uses, used, bodies):
         views = {other: [v for v in previous if v[2] in shared], path: [v for v in spans if v[2] in shared]}
         if any(len(v) + len(candidates[p].entry.parts) > MAX_IMAGES for p, v in views.items()):
             continue
-        result = bundle((other, path), candidates, uses, keys, views=views)
+        decoded = {path: current}
+        result = bundle((other, path), candidates, uses, keys, views=views, decoded=decoded)
         if result:
-            yield refine_bundle((other, path), candidates, uses, keys, result)
+            yield refine_bundle((other, path), candidates, uses, keys, result, decoded=decoded)
 
 
 def encode_catalog(entries):
     """Keep a single JSON URL on static hosts, including hosts without HTTP gzip."""
-    raw = json.dumps(entries, separators=(',', ':')).encode()
+    raw = compact(entries)
     if not 1024 <= len(raw) <= 1024 * 1024:
         return raw
     data = base64.b64encode(gzip.compress(raw, compresslevel=9, mtime=0)).decode('ascii')
-    packed = json.dumps({'size': len(raw), 'gzip': data}, separators=(',', ':')).encode()
+    packed = compact({'size': len(raw), 'gzip': data})
     return min(raw, packed, key=len)
 
 
-def packed_model(path, raw, previous=None):
+def packed_model(path, raw, previous=None, *, parsed=None, masked=None):
     """Keep a transformed body only when it also pays for its catalog entry."""
-    spans = model_codec.inspect(raw)
+    spans = model_codec.inspect(raw, parsed)
     if not spans:
         return
     # Preserve the existing texture slots and their exact offsets.
-    body = gzip.decompress(previous.data) if previous else raw
-    result = model_codec.encode(body, spans, versioned=True, predictive=True)
+    if masked is None:
+        masked = gzip.decompress(previous.data) if previous else raw
+    result = model_codec.encode(masked, spans, versioned=True, predictive=True)
     if not result:
         return
     data, length, layout = result
@@ -358,7 +352,7 @@ def packed_model(path, raw, previous=None):
     key = [digest(data)[:32], length]
     if layout:
         key.append('pred' if layout == 'pred' else 'xyz')
-    entry = Recipe(digest(raw), key, len(raw), previous.entry.parts if previous else [])
+    entry = previous.entry._replace(body=key) if previous else Recipe(digest(raw), key, len(raw), [])
     if len(data) + entry_cost(path, entry) + 128 < old:
         return old, data, entry
 
@@ -378,10 +372,9 @@ def image_sets(files):
 
 def external_groups(sources):
     """Only split tiny images that share a request or pay off across maps."""
-    sizes = {key: n for files in sources.values() for regions in files.values()
-             for _, n, key in regions}
+    sizes = {key: n for regions in sources.values() for _, n, key in regions}
     eligible = set()
-    for paths, keys in image_sets(item for files in sources.values() for item in files.items()).items():
+    for paths, keys in image_sets(sources.items()).items():
         if len(paths) < 2:
             continue
         total = sum(sizes[k] for k in keys)
@@ -426,24 +419,20 @@ def publish_images(dest, selected, chunks, gear_textures):
 def map_labels(path, raw):
     """Fingerprint a complete GLB with only the map digits in its labels masked."""
     match = re.fullmatch(r'Object([0-9]{1,4})', path.parent.name)
-    if not match or len(raw) < 28:
-        return
-    magic, version, size, length, kind = struct.unpack_from('<4sIII4s', raw)
-    if (magic != b'glTF' or version != 2 or size != len(raw) or kind != b'JSON'
-            or length % 4 or length > model_codec.MAX_HEADER or length + 28 > size
-            or struct.unpack_from('<I4s', raw, length + 20) != (size - length - 28, b'BIN\0')):
+    start = model_codec.binary_offset(raw) if match else None
+    if not start or start - 28 > model_codec.MAX_HEADER:
         return
     prefix = b'"name":"Object'
     digits = match[1].encode()
     label = prefix + digits + b'/'
-    header = raw[20:20+length]
+    header = raw[20:start-8]
     if not 1 <= header.count(label) <= MAX_IMAGES:
         return
     offsets = tuple(m.start() + 20 + len(prefix) for m in re.finditer(label, header))
     # The binary chunk is included verbatim. Even a single changed vertex,
     # animation key, UV, padding byte or embedded pixel splits the group.
     masked = hashlib.sha256(header.replace(label, prefix + b'#' * len(digits) + b'/'))
-    masked.update(memoryview(raw)[20+length:])
+    masked.update(memoryview(raw)[start-8:])
     return (masked.digest(), offsets), match[1]
 
 
@@ -491,6 +480,14 @@ def share_map_body(key, data, entries, labels, seen, edits):
     return source_key, None, shared
 
 
+def model_file(path, limit=MAX_MODEL):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size <= limit
+
+
 def model_files(folder):
     yield from sorted(folder.glob('*.glb'))
     if folder.name in ('Item', 'Effect'):
@@ -505,48 +502,40 @@ def grouped_models(dest, folders, gear_textures):
     sources = {}
     labels, seen, edits = {}, {}, {}
     small = defaultdict(list)
-    paths = []
-    for folder, files in folders.items():
-        sources[folder] = {}
-        for path in files:
-            paths.append(path)
-            raw = path.read_bytes()
-            info = map_labels(path, raw)
-            if info:
-                labels[path] = info
-            regions = images(raw, minimum=128)
-            if regions:
-                sources[folder][path] = regions
+    for path in chain.from_iterable(folders.values()):
+        raw = path.read_bytes()
+        info = map_labels(path, raw)
+        if info:
+            labels[path] = info
+        regions = images(raw, minimum=128)
+        if regions:
+            sources[path] = regions
 
     eligible = external_groups(sources)
-
-    manifests = {}
+    manifests = {folder + '.json': {} for folder in folders}
     # Allocate the cost of each image only among models that actually
     # reference it in the final cache. Remove unprofitable candidates until
     # stable: dropping one model can leave another paying for a whole image.
     candidates = {}
-    for folder, files in sources.items():
-        manifests[folder + '.json'] = {}
-        for path, regions in files.items():
-            shared = [(i, n, key) for i, n, key in regions if key in eligible]
-            if not shared:
-                # Retain local bundle candidates when no external request pays.
-                _, n, key = max(regions, key=lambda r: r[1])
-                if n < MIN_TEXTURE and path.stat().st_size <= MAX_BUNDLE // 2:
-                    small[path.parent, key].append(path)
-                continue
-            raw = path.read_bytes()
-            body = bytearray(raw)
-            for i, n, key in shared:
-                if digest(raw[i:i+n])[:32] != key:
-                    raise ValueError(f'Model changed during preparation: {path}')
-                body[i:i+n] = bytes(n)
-            # Keep GLB offsets, padding and unknown attributes intact.
-            data = gzip.compress(body, compresslevel=9, mtime=0)
-            old = len(gzip.compress(raw, compresslevel=9, mtime=0))
-            entry = Recipe(digest(raw), digest(data)[:32], len(raw), shared)
-            candidates[path] = Candidate(old, data, entry, entry_cost(path, entry))
-
+    for path, regions in sources.items():
+        shared = [(i, n, key) for i, n, key in regions if key in eligible]
+        if not shared:
+            # Retain local bundle candidates when no external request pays.
+            _, n, key = max(regions, key=lambda r: r[1])
+            if n < MIN_TEXTURE and path.stat().st_size <= MAX_BUNDLE // 2:
+                small[path.parent, key].append(path)
+            continue
+        raw = path.read_bytes()
+        body = bytearray(raw)
+        for i, n, key in shared:
+            if digest(raw[i:i+n])[:32] != key:
+                raise ValueError(f'Model changed during preparation: {path}')
+            body[i:i+n] = bytes(n)
+        # Keep GLB offsets, padding and unknown attributes intact.
+        data = gzip.compress(body, compresslevel=9, mtime=0)
+        old = len(gzip.compress(raw, compresslevel=9, mtime=0))
+        entry = Recipe(digest(raw), digest(data)[:32], len(raw), shared)
+        candidates[path] = Candidate(old, data, entry, entry_cost(path, entry))
     uses = Counter()
     while candidates:
         uses = Counter(key for c in candidates.values() for _, _, key in c.entry.parts)
@@ -569,16 +558,11 @@ def grouped_models(dest, folders, gear_textures):
         chunks.add(key + '.bin')
         return entries
 
-    def catalog_slot(path):
-        folder, name = catalog_key(path)
-        return manifests[folder + '.json'], name
-
     def record(path, entry):
-        result = [*entry, edits[path]] if path in edits else entry
-        catalog, name = catalog_slot(path)
-        catalog[name] = result
+        folder, name = catalog_key(path)
+        manifests[folder + '.json'][name] = [*entry, edits[path]] if path in edits else entry
 
-    for key, data, entries in groups(candidates, uses):
+    for key, data, entries in groups(candidates, uses, bodies):
         # Do not break up bundles or bodies already shared across files.
         if len(entries) == 1 and bodies[key] == 1:
             path = next(iter(entries))
@@ -598,9 +582,9 @@ def grouped_models(dest, folders, gear_textures):
             record(path, entry)
 
     # Geometry and animation reuse also work without shared images.
-    for path in paths:
-        catalog, name = catalog_slot(path)
-        if name in catalog:
+    for path in chain.from_iterable(folders.values()):
+        folder, name = catalog_key(path)
+        if name in manifests[folder + '.json']:
             continue
         result = packed_model(path, path.read_bytes())
         if result:
@@ -611,17 +595,25 @@ def grouped_models(dest, folders, gear_textures):
     return manifests, chunks, baseline
 
 
-def isolated_model(raw, sha):
+def isolated_model(raw, sha, trials=None):
     """One source determines its own recipe, even after the last peer leaves."""
     # A fixed filename allowance makes encoding independent of the source path.
     estimate = Path('model.glb')
     parts = []
-    for start, size, key in images(raw):
-        # Keep compressible data in the body. Already-compressed images can
-        # be shared by content alone, without looking for a second consumer.
-        image = raw[start:start+size]
-        if len(gzip.compress(image, compresslevel=9, mtime=0)) + min(512, size // 20) >= size:
-            parts.append((start, size, key))
+    parsed = model_codec.document(raw) if len(raw) <= MAX_MODEL else None
+    if not parsed:
+        return
+    if trials is None:
+        trials = {}
+    for start, size in glb_ranges(raw, parsed=parsed):
+        # Compression depends only on these exact bytes. Share the decision
+        # within one build without retaining images or consulting other owners.
+        image = memoryview(raw)[start:start+size]
+        key = digest(image)
+        if key not in trials:
+            trials[key] = len(gzip.compress(image, compresslevel=9, mtime=0)) + min(512, size // 20) >= size
+        if trials[key]:
+            parts.append((start, size, key[:32]))
     if parts:
         masked = bytearray(raw)
         for start, size, _ in parts:
@@ -630,14 +622,14 @@ def isolated_model(raw, sha):
         data = model_codec.pack_stream(masked)
         entry = Recipe(sha, digest(data)[:32], len(raw), parts)
         candidate = Candidate(old, data, entry, entry_cost(estimate, entry))
-        better = packed_model(estimate, raw, candidate)
+        better = packed_model(estimate, raw, candidate, parsed=parsed, masked=masked)
         if better:
             _, data, entry = better
         # Bound the single-owner payload penalty even with many small slots.
         image_bytes = sum({key: n for _, n, key in parts}.values())
         if len(data) + image_bytes <= old + min(MAX_EXTRA, old // 10):
             return old, data, entry
-    return packed_model(estimate, raw)
+    return packed_model(estimate, raw, parsed=parsed)
 
 
 def isolated_models(dest, folders, state):
@@ -652,11 +644,11 @@ def isolated_models(dest, folders, state):
             saved = read_index(state)
             records = saved.get('records')
             if (isinstance(records, dict) and saved.get('version') == version and
-                    saved.get('digest') == digest(model_codec.compact(records))):
+                    saved.get('digest') == digest(compact(records))):
                 prior = records
         except (ValueError, RecursionError):
             pass  # A damaged private cache can always be rebuilt from originals.
-    current, verified, manifests = {}, {}, {}
+    current, verified, manifests, trials = {}, {}, {}, {}
     baseline = 0
 
     def reusable(sha, size):
@@ -700,27 +692,28 @@ def isolated_models(dest, folders, state):
             if verified.get(name) == expected:
                 continue
             target = dest / name
-            if (target.is_symlink() or not target.is_file() or target.stat().st_size > MAX_MODEL + 65536
-                    or digest(target.read_bytes()) != expected):
+            if not model_file(target, MAX_MODEL + 65536) or digest(target.read_bytes()) != expected:
                 return
         return record
 
     def build(raw, sha):
-        result = isolated_model(raw, sha)
+        result = isolated_model(raw, sha, trials)
         if not result:
             return [0, None, {}]
         old, data, entry = result
         files = {}
 
-        def emit(name, payload):
+        def emit(extension, payload):
             fingerprint = digest(payload)
+            name = fingerprint[:32] + extension
             if verified.get(name) != fingerprint:
                 publish(dest / name, payload)
             files[name] = fingerprint
 
-        emit(digest(data)[:32] + '.bin', data)
+        emit('.bin', data)
         for start, size, key in entry.parts:
-            emit(key + '.img', raw[start:start+size])
+            if key + '.img' not in files:
+                emit('.img', memoryview(raw)[start:start+size])
         return [old, entry, files]
 
     for folder, paths in folders.items():
@@ -736,8 +729,8 @@ def isolated_models(dest, folders, state):
                 entries[catalog_key(path)[1]] = entry
                 baseline += old
     if state.parent.is_dir():
-        publish(state, model_codec.compact({'version': version, 'records': current,
-                                            'digest': digest(model_codec.compact(current))}))
+        publish(state, compact({'version': version, 'records': current,
+                                 'digest': digest(compact(current))}))
     return manifests, set(verified), baseline
 
 
@@ -750,8 +743,7 @@ def pack_models(client, *, gear_textures=frozenset(), scene=True, core=False,
         if not selected or folder.is_symlink() or not folder.is_dir():
             continue
         folders[folder.name] = [path for path in model_files(folder)
-                                if not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_MODEL
-                                and path.relative_to(public).as_posix() not in exclude]
+                                if model_file(path) and path.relative_to(public).as_posix() not in exclude]
 
     if isolated:
         cache = Path(client) / '.git/munew-model-cache.json'

@@ -1,7 +1,7 @@
 """Losslessly ship a built client. Restore its complete static tree before serving."""
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import gzip
 import hashlib
 from io import BytesIO
@@ -66,15 +66,19 @@ def safe(name):
 def stream(source, size, output=None, exact=True):
     """Hash and optionally copy exactly the declared range without buffering a whole GLB."""
     sha = hashlib.sha256()
+    transfer(source, size, sha, output)
+    check(not exact or not source.read(1), 'Unexpected trailing data')
+    return sha.hexdigest()
+
+
+def transfer(source, size, sha, output, message='Truncated file'):
     while size:
         chunk = source.read(min(size, 1024 * 1024))
-        check(chunk, 'Truncated file')
+        check(chunk, message)
         size -= len(chunk)
         sha.update(chunk)
         if output is not None:
             output.write(chunk)
-    check(not exact or not source.read(1), 'Unexpected trailing data')
-    return sha.hexdigest()
 
 
 def read_blocks(src, size):
@@ -126,6 +130,10 @@ def read_catalog(path, limit):
     """Read a plain or compressed cache table bounded by the caller's budget."""
     with path.open('rb') as src:
         raw = src.read(limit + 1)
+    return decode_catalog(raw, limit)
+
+
+def decode_catalog(raw, limit):
     check(len(raw) <= limit, 'Large cache index')
     data = json.loads(raw)
     if isinstance(data, dict) and isinstance(data.get('gzip'), str):
@@ -219,14 +227,15 @@ def split_rows(root, rows, blocks):
             row.append(keys)
 
 
-def model_views(root, name, size, sha, *, textures_only):
+def model_views(root, name, size, sha, *, textures_only, sizes=None):
     from models import glb_ranges
 
     raw = (root / name).read_bytes()
     check(len(raw) == size and hashlib.sha256(raw).hexdigest() == sha,
           f'Model changed during packing: {name}')
     for at, length in glb_ranges(raw, textures_only=textures_only, minimum=512):
-        yield at, length, hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
+        if sizes is None or length in sizes:
+            yield at, length, hashlib.sha256(memoryview(raw)[at:at+length]).hexdigest()
 
 
 def share_model_ranges(root, rows):
@@ -234,8 +243,8 @@ def share_model_ranges(root, rows):
     # Keep release.py usable alone for both unpacking and ordinary packing.
     if not Path(__file__).with_name('models.py').is_file():
         return False
-    raw_models = any(len(row) == 3 and row[0].lower().endswith('.glb') and row[1] >= 512 for row in rows)
-    if not raw_models and not any(len(row) == 3 and row[0].lower().endswith('.img') for row in rows):
+    raw_models = any(len(row) == 3 and row[1] >= 512 and row[0].lower().endswith('.glb') for row in rows)
+    if not raw_models and not any(len(r) == 3 and r[1] >= 512 and r[0].lower().endswith('.img') for r in rows):
         return False
     from models import MAX_MODEL
 
@@ -266,19 +275,26 @@ def share_model_ranges(root, rows):
     return changed
 
 
-def share_base_images(root, files, changed, rows):
-    """Only scan unchanged GLBs if a delta still contains literal model images."""
+def share_images(root, rows, base_models=None):
+    """Compact stores and unchanged delta sources can supply images, never other GLB slices."""
+    prefix = 'munew-models/' if base_models is not None else ''
     wanted = {r[2]: r for r in rows if len(r) == 3 and r[1] >= 512 and
-              r[0].startswith('munew-models/') and r[0].endswith('.img')}
+              r[0].startswith(prefix) and r[0].endswith('.img')}
     if not wanted or not Path(__file__).with_name('models.py').is_file():
         return False
     from models import MAX_MODEL
 
+    # Keep the release planner's view selection and first-source order.
+    sizes = {r[1] for r in wanted.values()}
+    textures = base_models is not None or not any(
+        len(r) == 3 and r[1] >= 512 and r[0].lower().endswith('.glb') for r in rows)
+    sources = base_models if base_models is not None else (
+        r[:3] for r in rows if r[0].lower().endswith('.glb'))
     matched = False
-    for name, (size, sha) in files.items():
-        if name in changed or not name.endswith('.glb') or not 512 <= size <= MAX_MODEL:
+    for name, size, sha in sources:
+        if not 512 <= size <= MAX_MODEL:
             continue
-        for at, length, key in model_views(root, name, size, sha, textures_only=True):
+        for at, length, key in model_views(root, name, size, sha, textures_only=textures, sizes=sizes):
             row = wanted.get(key)
             if row is None or row[1] != length:
                 continue
@@ -292,62 +308,58 @@ def share_base_images(root, files, changed, rows):
     return matched
 
 
+class PriorReader(ExitStack):
+    """Retain only the latest source, including across literal gaps."""
+    path = None
+
+    def at(self, path, offset):
+        if self.path != path:
+            self.close()
+            self.src = self.enter_context(path.open('rb'))
+            self.path = path
+        self.src.seek(offset)
+        return self.src
+
+
 def copy_ranges(payload, dst, size, spans, restored, target):
     check(isinstance(spans, list) and 0 < len(spans) <= MAX_SLICES, 'Invalid slice count')
     pos = 0
     sha = hashlib.sha256()
 
-    def copy(src, left):
-        while left:
-            part = src.read(min(left, 1024 * 1024))
-            check(part, 'Truncated model or payload')
-            dst.write(part)
-            sha.update(part)
-            left -= len(part)
-
-    for span in spans:
-        check(isinstance(span, list) and len(span) == 4, 'Invalid model slice')
-        at, length, prior, start = span
-        check(type(at) is int and type(length) is int and type(start) is int and
-              pos <= at and length > 0 and at + length <= size and start >= 0, 'Invalid model range')
-        check(safe(prior) in restored and prior.lower().endswith('.glb') and
-              start + length <= restored[prior][0], 'Invalid model source')
-        copy(payload, at - pos)
-        with (target / prior).open('rb') as src:
-            src.seek(start)
-            copy(src, length)
-        pos = at + length
-    copy(payload, size - pos)
+    with PriorReader() as previous:
+        for span in spans:
+            check(isinstance(span, list) and len(span) == 4, 'Invalid model slice')
+            at, length, prior, start = span
+            check(type(at) is int and type(length) is int and type(start) is int and
+                  pos <= at and length > 0 and at + length <= size and start >= 0, 'Invalid model range')
+            check(safe(prior) in restored and prior.lower().endswith('.glb') and
+                  start + length <= restored[prior][0], 'Invalid model source')
+            transfer(payload, at - pos, sha, dst)
+            transfer(previous.at(target / prior, start), length, sha, dst)
+            pos = at + length
+    transfer(payload, size - pos, sha, dst)
     return sha.hexdigest()
 
 
 def write_row(root, row, payload):
+    # Hash the complete source while streaming only literals to the archive.
     name, size, expected = row[:3]
-    if len(row) == 5:
-        if row[4] == SLICES:
-            raw = (root / name).read_bytes()
-            check(len(raw) == size and hashlib.sha256(raw).hexdigest() == expected,
-                  f'Source changed: {name}')
-            pos = 0
-            for at, length, _, _ in row[3]:
-                payload.write(memoryview(raw)[pos:at])
-                pos = at + length
-            payload.write(memoryview(raw)[pos:])
-        elif row[4] == REPLAY:
-            with (root / name).open('rb') as src:
-                check(stream(src, size) == expected, f'Source changed: {name}')
-        return  # Rebuilt from another target file.
+    skip = ()
+    if len(row) == 4:
+        skip = ((i * BLOCK, min(BLOCK, size - i * BLOCK)) for i, key in enumerate(row[3]) if key is not None)
+    elif len(row) == 5:
+        if row[4] not in (SLICES, REPLAY):
+            return  # Rebuilt from another target file.
+        skip = row[3] if row[4] == SLICES else ((0, size),)
     with (root / name).open('rb') as src:
-        if len(row) == 3:
-            actual = stream(src, size, payload)
-        else:
-            sha = hashlib.sha256()
-            for offset, part in read_blocks(src, size):
-                sha.update(part)
-                if row[3][offset // BLOCK] is None:
-                    payload.write(part)
-            actual = sha.hexdigest()
-        check(actual == expected, f'Source changed: {name}')
+        message = f'Source changed: {name}'
+        sha, pos = hashlib.sha256(), 0
+        for at, length, *_ in skip:
+            transfer(src, at - pos, sha, payload, message)
+            transfer(src, length, sha, None, message)
+            pos = at + length
+        transfer(src, size - pos, sha, payload, message)
+        check(not src.read(1) and sha.hexdigest() == expected, message)
 
 
 def replay_api():
@@ -399,8 +411,11 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
     if share_model_ranges(root, rows):
         manifest[0] = RANGE_FORMAT if base is None else RANGE_DELTA
     # An unchanged GLB in the base is available before any delta rows.
-    if model_replay and base is not None and share_base_images(root, files, changed, rows):
-        manifest[0] = RANGE_DELTA
+    if model_replay and base is not None:
+        unchanged = ((name, size, sha) for name, (size, sha) in files.items()
+                     if name not in changed and name.endswith('.glb'))
+        if share_images(root, rows, unchanged):
+            manifest[0] = RANGE_DELTA
     if model_replay and replay_api().apply_replays(root, files, rows):
         manifest[0] = REPLAY_FORMAT if base is None else REPLAY_DELTA
     index = json.dumps(manifest, separators=(',', ':')).encode()
@@ -428,21 +443,20 @@ def pack(root, archive, base=None, *, selection=None, model_replay=False):
 def restore_blocks(payload, dst, size, keys, blocks):
     check(isinstance(keys, list) and len(keys) == (size + BLOCK - 1) // BLOCK, 'Invalid block count')
     sha = hashlib.sha256()
-    for i, key in enumerate(keys):
-        length = min(size - i * BLOCK, BLOCK)
-        if key is None:
-            part = payload.read(length)
-        else:
-            check(isinstance(key, str) and key in blocks, 'Unknown block')
-            path, offset, n = blocks[key]
-            check(n == length, 'Invalid block length')
-            with path.open('rb') as src:
-                src.seek(offset)
-                part = src.read(n)
-            check(hashlib.sha256(part).hexdigest() == key, 'Base block changed')
-        check(len(part) == length, 'Truncated block')
-        sha.update(part)
-        dst.write(part)
+    with PriorReader() as previous:
+        for i, key in enumerate(keys):
+            length = min(size - i * BLOCK, BLOCK)
+            if key is None:
+                part = payload.read(length)
+            else:
+                check(isinstance(key, str) and key in blocks, 'Unknown block')
+                path, offset, n = blocks[key]
+                check(n == length, 'Invalid block length')
+                part = previous.at(path, offset).read(n)
+                check(hashlib.sha256(part).hexdigest() == key, 'Base block changed')
+            check(len(part) == length, 'Truncated block')
+            sha.update(part)
+            dst.write(part)
     return sha.hexdigest()
 
 
@@ -470,20 +484,15 @@ def delta_plan(manifest, base, target):
     return dirs, rows, kept, blocks, after
 
 
-def replay_body(row, restored, target):
-    def read(source, expected):
-        check(safe(source) in restored and source.endswith('.glb') and
-              type(expected) is int and expected == restored[source][0], 'Invalid replay source')
-        with (target / source).open('rb') as src:
-            raw = src.read(expected + 1)
-        check(len(raw) == expected and hashlib.sha256(raw).hexdigest() == restored[source][1],
-              'Replay source changed')
+def replay_reader(root, files, suffix=''):
+    def read(name, size):
+        check(safe(name) in files and name.endswith(suffix) and
+              type(size) is int and size == files[name][0], 'Invalid replay source')
+        with (root / name).open('rb') as src:
+            raw = src.read(size + 1)
+        check(len(raw) == size and hashlib.sha256(raw).hexdigest() == files[name][1], 'Replay source changed')
         return raw
-
-    name, size, sha, spec, _ = row
-    data = replay_api().rebuild(name, size, sha, spec, read)
-    check(len(data) == size, 'Wrong replay body size')
-    return data
+    return read
 
 
 def unpack(archive, target, base=None):
@@ -516,6 +525,7 @@ def unpack(archive, target, base=None):
                     check(stream(src, size, dst) == sha, f'Base changed: {name}')
                 restored[name] = size, sha
                 total += size
+            read_model = replay_reader(target, restored, '.glb') if replay else None
             with bundle.open('data') as payload:
                 for row in rows:
                     check(isinstance(row, list) and len(row) in (3, 4, 5), 'Invalid file record')
@@ -531,7 +541,8 @@ def unpack(archive, target, base=None):
                         elif ranges and type(row[4]) is int and row[4] == SLICES:
                             actual = copy_ranges(payload, dst, size, row[3], restored, target)
                         elif replay and type(row[4]) is int and row[4] == REPLAY:
-                            data = replay_body(row, restored, target)
+                            data = replay_api().rebuild(name, size, sha, row[3], read_model)
+                            check(len(data) == size, 'Wrong replay body size')
                             dst.write(data)
                             actual = hashlib.sha256(data).hexdigest()
                         else:

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import assets as guard
 from gear import pack_gear
-from grass import bake_grass
+from grass import SUPPLEMENTS, bake_grass
 from rig import pack_rig
 from art import pack_art, publish
 from models import pack_models
@@ -26,7 +26,7 @@ REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
 PBR_MANIFEST = "Data/PBR/manifest.json"
 DARK_SOUL = "src/common/munew-dark-soul"
-PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui")
+PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui", "online", "graphics", "lifetime")
 BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
 
@@ -133,6 +133,7 @@ def checkout_patterns(assets, full_data):
                      "/Data/Local/**/*.[Bb][Mm][Dd]", "/Data/Local/**/*.[Tt][Xx][Tt]"]
         patterns += [f"/Data/{folder}/**/*.[Oo][Zz][JjTt]"
                      for folder in ("Interface", "Effect", "Logo", "Local")]
+        patterns += ['/Data/' + path for path in sorted(SUPPLEMENTS)]
         # world55/56 and some Object folders use lower-case names on disk.
         patterns += [
             "/Data/[Ww]orld[0-9]*/mini_map.OZT",
@@ -174,7 +175,8 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
     had_full = old.get("full_data", old.get("assets", False))
     full_data = had_full or full_data
     decoder = WORK / "public/js/basisTranscoder/1/basis_transcoder.wasm"
-    if not old or assets != old["assets"] or full_data != had_full or (not assets and not decoder.is_file()):
+    expand_grass = assets and not full_data and not old.get("grass_sources")
+    if not old or assets != old["assets"] or full_data != had_full or expand_grass or (not assets and not decoder.is_file()):
         patterns = checkout_patterns(assets, full_data)
         git("sparse-checkout", "set", "--no-cone", "--stdin", stdin="\n".join(patterns) + "\n")
         if not old:
@@ -242,7 +244,7 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
     shared_core = assets and shared_core
     if isolate_assets is None:
         isolate_assets = old.get("isolate_assets", True)
-    settings = dict(assets=assets, full_data=full_data, files=hashes, isolate_assets=isolate_assets,
+    settings = dict(assets=assets, full_data=full_data, files=hashes, grass_sources=assets, isolate_assets=isolate_assets,
                     shared_models=shared_models, shared_terrain=shared_terrain,
                     shared_gear=shared_gear, shared_core=shared_core)
     if assets:

@@ -23,7 +23,7 @@ import { storeRef } from '../storeRef';
 import { turnAngle, createAngleDeg } from '../turnAngle';
 import {
   ticks, cm, TICK, repeat, ring, after, atCaster, seq, ENHANCED_TIER, DEG, sprite, groundAt, explosion, stones,
-  particles, scorch, randInt, FIRE_BLEND_MESH, forwardOf, model, muForward, magicScrew, type SkillVisual,
+  particles, scorch, lightOn, skillFlash, randInt, FIRE_BLEND_MESH, forwardOf, model, muForward, magicScrew, type SkillVisual,
   type SkillContext, type Step,
 } from './shared';
 
@@ -66,8 +66,8 @@ const MONSTER_ASSASSIN = 21;
  * draws it as one quad from its last tick to its head. At LT 1 a Shiny02 sparkle flashes on the body.
  */
 function healingStreak(c: SkillContext, centre: Vector3, colour: RGB, look: StreakLook = HEALING_LOOK): void {
-  const el = (Math.floor(Math.random() * 90) * Math.PI) / 180;
-  const az = (Math.floor(Math.random() * 360) * Math.PI) / 180;
+  const el = (randInt(90) * Math.PI) / 180;
+  const az = (randInt(360) * Math.PI) / 180;
   const pos = new Vector3(
     centre.x + HEALING_RADIUS * Math.cos(el) * Math.sin(az),
     centre.y + HEALING_RADIUS * Math.sin(el),
@@ -114,7 +114,7 @@ function healingStreak(c: SkillContext, centre: Vector3, colour: RGB, look: Stre
   });
   // CreateSprite(BITMAP_SHINY+1, body + 120, (8..15) * 0.2, Light, ...) on LT 1, for that one tick.
   delay(ticks(HEALING_MOVES - 2), () => {
-    const scale = (8 + Math.floor(Math.random() * 8)) * 0.2;
+    const scale = (8 + randInt(8)) * 0.2;
     effects.spawn('sprite', c.scene, entityPos(c.caster, HEALING_HEIGHT, new Vector3()), {
       texture: TEX.shiny2,
       colour: [colour[0] * 1.1, colour[1] * 1.1, colour[2] * 1.1],
@@ -210,20 +210,6 @@ const ARRIVAL_SPARKS: ParticleRecipe = {
   capacity: 64,
 };
 
-/** An `effectLight` at `at`, riding `follow` when given. */
-function summonLight(scene: Scene, colour: RGB, extent: number, seconds: number, at: Vector3, follow?: PointSource, extra?: Partial<LightRecipe>): void {
-  const scratch = at.clone();
-  const ride = follow
-    ? (out: { x: number; y: number; z: number }): void => {
-        follow(scratch);
-        out.x = scratch.x;
-        out.y = scratch.y;
-        out.z = scratch.z;
-      }
-    : undefined;
-  lighting.flash(scene, effectLight(colour, extent, seconds, extra), { position: { x: at.x, y: at.y, z: at.z }, follow: ride });
-}
-
 /**
  * The circle's secondary detail at the caster's feet: a warm pool on the ground that opens with the
  * decal, embers lifting off it, and its light; a second light on the chest where the streaks meet (from
@@ -236,10 +222,10 @@ const summonGrace: Step = (feet, c) => {
   effects.spawn('particles', c.scene, feet, { recipe: SUMMON_EMBERS, rate: 40, seconds: ticks(20), height: 0.05 });
   delay(ticks(9), () => {
     if (entityGone(c.caster)) return;
-    summonLight(c.scene, SUMMON_TINT, 0.7, ticks(24), chest(new Vector3()), chest, { attack: ticks(4), release: ticks(10), gain: 0.6 });
+    skillFlash(c.scene, SUMMON_TINT, 0.7, ticks(24), chest(new Vector3()), chest, { attack: ticks(4), release: ticks(10), gain: 0.6 });
   });
   // The decal is 2.85 tiles across at its widest: its light grows with it and dims over the last ticks.
-  summonLight(c.scene, SUMMON_TINT, 1.45, ticks(20), feet, undefined, { attack: ticks(10), release: ticks(6), heightOffset: 0.4, floorGain: 0.4 });
+  skillFlash(c.scene, SUMMON_TINT, 1.45, ticks(20), feet, undefined, { attack: ticks(10), release: ticks(6), heightOffset: 0.4, floorGain: 0.4 });
 };
 
 const elfSummonGraded: Step = after(SUMMON_DELAY, atCaster(seq(summonDecal, createHealing(SUMMON_STREAK_TINT, 20, SUMMON_GRACE_STREAK), summonGrace), 0));
@@ -294,7 +280,7 @@ export function playSummonArrival(scene: Scene, monster: Entity): void {
     summonArrivalGrace(scene, monster, feet);
     // lightning2 at its widest is 3.84 tiles across, dimming as LT / 10 over its 20 ticks.
     const chest = followEntity(monster, cm(80));
-    summonLight(scene, ARRIVAL_TINT, 1.9, ticks(20), chest(new Vector3()), chest, { release: ticks(18) });
+    skillFlash(scene, ARRIVAL_TINT, 1.9, ticks(20), chest(new Vector3()), chest, { release: ticks(18) });
   } else {
     const glow = new Vector3();
     lighting.flash(scene, SUMMON_ARRIVAL_LIGHT, {
@@ -331,11 +317,7 @@ const BOSS_LASER_TINT: RGB = [0.5, 0.7, 1];
 function rideLight(scene: Scene, recipe: LightRecipe, where: Vector3): void {
   lighting.flash(scene, recipe, {
     position: { x: where.x, y: where.y, z: where.z },
-    follow: out => {
-      out.x = where.x;
-      out.y = where.y;
-      out.z = where.z;
-    },
+    follow: lightOn(where),
   });
 }
 
@@ -401,12 +383,7 @@ function rideLightFor(c: SkillContext, recipe: LightRecipe, source: PointSource)
   source(scratch);
   lighting.flash(c.scene, recipe, {
     position: { x: scratch.x, y: scratch.y, z: scratch.z },
-    follow: out => {
-      source(scratch);
-      out.x = scratch.x;
-      out.y = scratch.y;
-      out.z = scratch.z;
-    },
+    follow: lightOn(scratch, source),
   });
 }
 
@@ -660,55 +637,49 @@ const darkPhoenix = (n: number, feet: Vector3, c: SkillContext, graded = false):
   }
 };
 
-/**
- * Hydra, tick 1 (ZzzCharacter.cpp:1903-1929): 9 BITMAP_BOSS_LASER sub0 from +50 cm at yaw + 60, + 100 ... + 380, a
- * full ring. Each is a row of 20 Spark03 cards of Scale 16 (5.12 tiles) 50 cm apart along its heading, for 20
- * ticks, and lights the ground under every card (ZzzEffect.cpp:978-996, :8967-9003).
- */
-const hydra = (n: number, feet: Vector3, c: SkillContext, graded = false): void => {
-  if (n !== 1) return;
-  if (graded) {
-    hydraGraded(feet, c);
-    return;
-  }
-  const yaw = entityYaw(c.caster);
-  for (let i = 1; i <= 9; i++) {
-    const f = forwardOf(yaw + (20 + 40 * i) * DEG);
-    for (let k = 0; k < 20; k++) {
-      const p = new Vector3(feet.x + f.x * cm(50) * k, feet.y + cm(50), feet.z + f.z * cm(50) * k);
-      effects.spawn('sprite', c.scene, p, { texture: TEX.spark3, colour: BOSS_LASER_TINT, size: cm(32) * 16, seconds: ticks(20), fadeTail: 0 });
-    }
-    for (const k of [5, 15]) lighting.flash(c.scene, BOSS_LASER_LIGHT, { position: { x: feet.x + f.x * cm(50) * k, y: feet.y, z: feet.z + f.z * cm(50) * k } });
-  }
-};
-
 /** A laser's light: along the middle of its 9.5 tiles, reaching both ends, for its 20 ticks. */
 const HYDRA_BEAM_LIGHT = effectLight(BOSS_LASER_TINT, 3, ticks(20), { release: ticks(6) });
 
 /**
+ * Hydra, tick 1 (ZzzCharacter.cpp:1903-1929): 9 BITMAP_BOSS_LASER sub0 from +50 cm at yaw + 60, + 100 ... + 380, a
+ * full ring. Each is a row of 20 Spark03 cards of Scale 16 (5.12 tiles) 50 cm apart along its heading, for 20
+ * ticks, and lights the ground under every card (ZzzEffect.cpp:978-996, :8967-9003).
+ *
  * Graded Hydra: the same nine lasers of 20 Spark03 cards, but each card 3 tiles and at 0.22 of the tint so the
  * ring reads as nine beams instead of one white disc (180 5-tile cards clip under the bloom), a straight
  * JointLaser core down each, a flash where they leave the body, and one light per beam.
  */
-function hydraGraded(feet: Vector3, c: SkillContext): void {
+const hydra = (n: number, feet: Vector3, c: SkillContext, graded = false): void => {
+  if (n !== 1) return;
+  const card = {
+    texture: TEX.spark3,
+    colour: graded ? scaleRGB(BOSS_LASER_TINT, 0.22) : BOSS_LASER_TINT,
+    size: graded ? 3 : cm(32) * 16,
+    seconds: ticks(20),
+    fadeTail: graded ? 0.3 : 0,
+  };
   const yaw = entityYaw(c.caster);
-  const halo = scaleRGB(BOSS_LASER_TINT, 0.22);
   for (let i = 1; i <= 9; i++) {
     const f = forwardOf(yaw + (20 + 40 * i) * DEG);
     for (let k = 0; k < 20; k++) {
       const p = new Vector3(feet.x + f.x * cm(50) * k, feet.y + cm(50), feet.z + f.z * cm(50) * k);
-      effects.spawn('sprite', c.scene, p, { texture: TEX.spark3, colour: halo, size: 3, seconds: ticks(20), fadeTail: 0.3 });
+      effects.spawn('sprite', c.scene, p, card);
+    }
+    if (!graded) {
+      for (const k of [5, 15]) lighting.flash(c.scene, BOSS_LASER_LIGHT, { position: { x: feet.x + f.x * cm(50) * k, y: feet.y, z: feet.z + f.z * cm(50) * k } });
+      continue;
     }
     const root = new Vector3(feet.x + f.x * cm(40), feet.y + cm(50), feet.z + f.z * cm(40));
     const tip = new Vector3(feet.x + f.x * cm(50) * 19, feet.y + cm(50), feet.z + f.z * cm(50) * 19);
     effects.spawn('joint', c.scene, root, { to: tip, jitter: 0, segments: 2, width: 0.7, colour: [0.6, 0.8, 1], texture: TEX.jointLaser, seconds: ticks(20), fadeTail: 0.3 });
     effects.spawn('sprite', c.scene, tip, { texture: TEX.flareBlue, colour: [0.4, 0.6, 1], size: 1.4, seconds: ticks(20), fadeTail: 0.3 });
-    lightHere(HYDRA_BEAM_LIGHT)(new Vector3(feet.x + f.x * cm(50) * 10, feet.y, feet.z + f.z * cm(50) * 10), c);
+    lighting.flash(c.scene, HYDRA_BEAM_LIGHT, { position: { x: feet.x + f.x * cm(50) * 10, y: feet.y, z: feet.z + f.z * cm(50) * 10 } });
   }
+  if (!graded) return;
   const core = new Vector3(feet.x, feet.y + cm(50), feet.z);
   effects.spawn('sprite', c.scene, core, { texture: TEX.flareBlue, colour: [0.45, 0.65, 1], size: 2.2, growFrom: 0.4, seconds: ticks(20), fadeTail: 0.5 });
   effects.spawn('particles', c.scene, core, { recipe: BLUE_SPARKS, count: 20 });
-}
+};
 
 /**
  * Death Gorgon, tick 1 (ZzzCharacter.cpp:1956-1970): 18 MODEL_FIRE sub1 at Angle (0, 0, i * 20) and SOUND_METEORITE01.

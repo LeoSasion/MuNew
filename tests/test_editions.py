@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import editions
 import release
@@ -219,6 +220,41 @@ class Editions(unittest.TestCase):
         editions.pack(self.source, second)
         changed = {p.name for p in self.packs.iterdir() if p.read_bytes() != (second / p.name).read_bytes()}
         self.assertEqual(changed, {'editions.json', 's6-Fre.mu', 's6-index.mu'})
+
+    def test_filter_reads_each_original_once_even_with_gzip(self):
+        self.hd_fixtures()
+        watched = ['index.html', 'assets-index.json', 'packs/index.json']
+        for name in watched[:2]:
+            self.write(name + '.gz', gzip.compress((self.source / name).read_bytes(), mtime=0))
+        editions.pack(self.source, self.packs)
+        reads = []
+        read = Path.read_bytes
+
+        def track(path):
+            if path.is_relative_to(self.target):
+                reads.append(path.relative_to(self.target).as_posix())
+            return read(path)
+
+        with patch.object(Path, 'read_bytes', track):
+            editions.unpack(self.packs, self.target, edition='s6', languages=['Eng'], hd='original')
+        self.assertCountEqual(reads, watched)
+        for name in watched:
+            raw = (self.target / name).read_bytes()
+            self.assertEqual(gzip.decompress((self.target / (name + '.gz')).read_bytes()), raw)
+
+    def test_owner_only_routes_exact_catalog_names_and_language_components(self):
+        packs = {'s6-Chi', 'v097d-Fre', 'hd-index', 'hd-512'}
+        for key, suffix in editions.SUFFIX.items():
+            for ext in ['', '.br', '.gz']:
+                name = f'assets-index{suffix}.json{ext}'
+                self.assertEqual(editions.owner(name, packs), key + '-index')
+                self.assertEqual(editions.owner(name + '/file', packs), 'common')
+            self.assertEqual(editions.owner(f'game-assets{suffix}/Object1/a.glb', packs), key)
+        self.assertEqual(editions.owner('Data/Local/Chi/x/y', packs), 's6-Chi')
+        self.assertEqual(editions.owner('Data/Local/Chin/x', packs), 's6')
+        self.assertEqual(editions.owner('Data-v097d/Local/Chi/a.txt', packs), 'v097d')
+        self.assertEqual(editions.owner('packs/upscaled-512/x', packs), 'hd-512')
+        self.assertEqual(editions.owner('packs/upscaled-1024/x', packs), 's6')
 
     def test_english_only_regenerates_matching_sidecars_for_both_editions(self):
         for name in ['index.html', 'assets-index.json']:

@@ -87,6 +87,7 @@ export type PointLightEmitter = {
 
 const emitters = new Set<PointLightEmitter>();
 let settled = false;
+let idle = true;
 
 const pool: PointLight[] = [];
 
@@ -133,7 +134,8 @@ function retirePool(scene: Scene): void {
   if (poolScene !== scene) return;
   poolScene = null;
   emitters.clear();
-  ranked.length = incoming.length = distances.length = 0;
+  incoming.length = distances.length = 0;
+  idle = true;
   settled = false;
   slots.length = groundLights.length = pool.length = 0;
   heldTerrain.clear();
@@ -160,7 +162,7 @@ export function initPointLightPool(scene: Scene): void {
     light.range = LIGHT_RANGE;
     light.specular = Color3.Black();
     pool.push(light);
-    slots.push({ emitter: null, fade: 0, wx: 0, wy: 0, wz: 0 });
+    slots.push({ emitter: null, keep: false, fade: 0, wx: 0, wy: 0, wz: 0 });
     groundLights.push({ x: 0, z: 0, range: 0, falloff: 1, r: 0, g: 0, b: 0 });
   }
 }
@@ -193,6 +195,7 @@ const WANDER_CHASE = 6;
 
 type Slot = {
   emitter: PointLightEmitter | null;
+  keep: boolean;
   fade: number;
   wx: number;
   wy: number;
@@ -204,20 +207,21 @@ const slots: Slot[] = [];
 let lastElapsedMs = 0;
 
 // At most eight slots. Insert only contenders, preserving registration order on ties.
-const ranked: PointLightEmitter[] = [];
 const distances: number[] = [];
 const incoming: PointLightEmitter[] = [];
 
 function rankLights(focus: Vector3): void {
-  ranked.length = incoming.length = 0;
+  const ranked = incoming;
+  ranked.length = 0;
   for (const emitter of emitters) {
+    const priority = emitter.priority ?? 0;
+    let i = ranked.length;
+    if (i === pool.length && priority < (ranked[i - 1].priority ?? 0)) continue;
     const { x, y, z } = emitter.position;
     const dx = x - focus.x;
     const dy = y - focus.y;
     const dz = z - focus.z;
     const d = dx * dx + dy * dy + dz * dz;
-    const priority = emitter.priority ?? 0;
-    let i = ranked.length;
     while (i > 0) {
       const prev = ranked[i - 1];
       const order = (prev.priority ?? 0) - priority || d - distances[i - 1];
@@ -234,12 +238,19 @@ function rankLights(focus: Vector3): void {
     }
   }
 
+  // Record held slots during selection. Compact the remaining candidates
+  // in place, preserving rank order for lights waiting on a fade-out.
+  for (const slot of slots) slot.keep = false;
+  let n = 0;
   nextEmitter: for (const emitter of ranked) {
     for (const slot of slots) {
-      if (slot.emitter === emitter) continue nextEmitter;
+      if (slot.emitter !== emitter) continue;
+      slot.keep = true;
+      continue nextEmitter;
     }
-    incoming.push(emitter);
+    incoming[n++] = emitter;
   }
+  incoming.length = n;
 }
 
 export function updatePointLightPool(elapsedMs: number, camera: Camera): void {
@@ -248,11 +259,13 @@ export function updatePointLightPool(elapsedMs: number, camera: Camera): void {
   const dt = Math.min(Math.max((elapsedMs - lastElapsedMs) / 1000, 0), 0.25);
   lastElapsedMs = elapsedMs;
 
+  const inactive = !GameOptions.dynamicLights || emitters.size === 0;
+  if (inactive && idle) return;
+  idle = inactive;
   heldTerrain.clear();
-
-  if (!GameOptions.dynamicLights || emitters.size === 0) {
+  if (idle) {
     settled = false;
-    ranked.length = incoming.length = 0;
+    incoming.length = 0;
     for (const light of pool) light.intensity = 0;
     for (const slot of slots) {
       slot.emitter = null;
@@ -270,28 +283,23 @@ export function updatePointLightPool(elapsedMs: number, camera: Camera): void {
   }
 
   const step = dt / FADE_SECONDS;
+  const chase = Math.min(1, dt * WANDER_CHASE);
   const gain = dynamicLightGain();
   const key = keyGain();
   const direct = directLightGain();
   const specular = pbrMaterialsOn() ? specularLightScale() : 0;
 
-  // `incoming` is in rank order (priority, then distance), so a freeing slot
-  // takes the best emitter still waiting. Popping the *end* of it handed the
-  // slot to the worst one instead, which is the emitter that had just been
-  // pushed out.
   let next = 0;
 
   for (let i = 0; i < pool.length; i++) {
     const light = pool[i];
     const slot = slots[i];
 
-    const keep = slot.emitter !== null && ranked.includes(slot.emitter);
-
-    slot.fade = keep
+    slot.fade = slot.keep
       ? Math.min(1, slot.fade + step)
       : Math.max(0, slot.fade - step);
 
-    if (!keep) {
+    if (!slot.keep) {
       const waiting = incoming[next] ?? null;
 
       // A slot changes hands when it has faded out - except for an event
@@ -345,8 +353,6 @@ export function updatePointLightPool(elapsedMs: number, camera: Camera): void {
     const wander = emitter.wander ?? 0;
 
     if (wander > 0) {
-      const chase = Math.min(1, dt * WANDER_CHASE);
-
       slot.wx += ((Math.random() * 2 - 1) * wander - slot.wx) * chase;
       slot.wy += ((Math.random() * 2 - 1) * wander - slot.wy) * chase;
       slot.wz += ((Math.random() * 2 - 1) * wander - slot.wz) * chase;
@@ -354,11 +360,8 @@ export function updatePointLightPool(elapsedMs: number, camera: Camera): void {
       slot.wx = slot.wy = slot.wz = 0;
     }
 
-    light.position.set(
-      emitter.position.x + slot.wx,
-      emitter.position.y + (emitter.heightOffset ?? HEIGHT_OFFSET) + slot.wy,
-      emitter.position.z + slot.wz
-    );
+    const { x, y, z } = emitter.position;
+    light.position.set(x + slot.wx, y + (emitter.heightOffset ?? HEIGHT_OFFSET) + slot.wy, z + slot.wz);
 
     // On magnitude: a negative source (the fire around Tantallos and Death
     // Beam Knight, `lighting/characters.ts`) keeps its sign in the colour

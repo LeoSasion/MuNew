@@ -61,6 +61,33 @@ test('foreground starts eight nearest first and reprioritises on teleport', () =
   assert.deepEqual(pump(0), []);
 });
 
+test('a cancelled waiting type never starts and removing the last type releases the scene hold', () => {
+  const { regions, pump } = setup();
+  regions.add('cancel', 0, 1);
+  regions.finish('cancel');
+  assert.equal(regions.blocking, false);
+  for (let i = 0; i < 10; i++) regions.add(i, 0, 1);
+  assert.deepEqual(pump(1), [0, 1, 2, 3, 4, 5, 6, 7]);
+  regions.finish(8);
+  regions.finish(0);
+  assert.deepEqual(pump(1), [9]);
+  for (let i = 0; i < 10; i++) regions.finish(i);
+  assert.equal(regions.active, 0);
+  assert.equal(regions.blocking, false);
+});
+
+test('shared cells are measured once per ranking and refreshed when crossing the map', t => {
+  const { regions, pump } = setup();
+  for (let i = 0; i < 80; i++) regions.add(i, 63, 1);
+  const max = t.mock.method(Math, 'max');
+  const distant = pump(0);
+  const measured = max.mock.callCount();
+  max.mock.restore();
+  assert.deepEqual(distant, []);
+  assert.equal(measured, 2);
+  assert.deepEqual(pump(248, 248), [0, 1, 2, 3, 4, 5, 6, 7]);
+});
+
 test('background cap is two, never blocks entry and respects the data saver', () => {
   const { regions: r, pump } = setup();
   for (let i = 0; i < 4; i++) r.add(i, 16, 1);
@@ -231,4 +258,25 @@ test('heading leaves the near queue and its distance order alone', t => {
   step(16);
   assert.deepEqual(pump(124, 128), ['near west', 'near east']);
   assert.equal(regions.blocking, true);
+});
+
+test('busy slots defer sorting until dispatch and honour movement while blocked', () => {
+  const { regions, pump } = setup();
+  for (let i = 0; i < 8; i++) regions.add(i, 0, 1);
+  regions.add('near', 0, 1);
+  regions.add('east', 2, 1);
+  regions.add('background', 3, 1);
+  regions.add('second', 3, 1);
+  assert.deepEqual(pump(0), [0, 1, 2, 3, 4, 5, 6, 7]);
+  const sort = Array.prototype.sort;
+  let calls = 0;
+  try {
+    Array.prototype.sort = function (cmp) { calls++; return sort.call(this, cmp); };
+    for (let x = 1; x <= 60; x++) pump(x);
+  } finally {
+    Array.prototype.sort = sort;
+  }
+  assert.equal(calls, 0);
+  regions.finish(0);
+  assert.deepEqual(pump(60), ['east']);
 });

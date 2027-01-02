@@ -34,7 +34,7 @@ import {
   SPIRIT_COUNT, SPIRIT_REACH, SPIRIT_ORBIT_MIN, SPIRIT_ORBIT_MAX, SPIRIT_ORBIT_TURN, SPIRIT_ORBIT_SPEED,
   SPIRIT_SPEED, SPIRIT_SMOKE, SPIRIT_SWARM, SPIRIT_WAVE_GAP, SHROUD_OWN, SHROUD_OTHERS, bodyFire,
   HELLFIRE_TOUCHDOWN, after, model, stones, particles, TICK, perTick, FIRE_BLEND_MESH, explosion, toward, sprite,
-  ring, hitSparks, forwardOf, rad, deg, humTurn, groundAt, lightFollow, repeat, lightAt, CAST_HEIGHT,
+  ring, hitSparks, forwardOf, rad, deg, humTurn, groundAt, randInt, lightOn, lightFollow, repeat, repeatTicks, lightAt, CAST_HEIGHT,
   type SkillVisual, type Step, type SkillContext,
 } from './shared';
 
@@ -70,7 +70,7 @@ function perTickRoll(min: number, steps: number, step: number): (t: number) => n
     const n = Math.floor(t / TICK);
     if (n !== tick) {
       tick = n;
-      v = min + Math.floor(Math.random() * steps) * step;
+      v = min + randInt(steps) * step;
     }
     return v;
   };
@@ -122,11 +122,7 @@ function fireBallFlight(
   hitTest?: (p: Vector3) => boolean
 ): void {
   const head = from.clone();
-  const light = lighting.skillLand(c.scene, skill, from, out => {
-    out.x = head.x;
-    out.y = head.y;
-    out.z = head.z;
-  });
+  const light = lighting.skillLand(c.scene, skill, from, lightOn(head));
   let hit = false;
   let flying = true;
   let handle: EffectHandle | null = null;
@@ -392,13 +388,7 @@ const energyBall = (look?: EnergyBallLook): Step => (_at, c) => {
       const d = Math.min(fxNow() - t0, ticks(ENERGY_BALL_TICKS)) * speed;
       return out.set(from.x + f.x * d, from.y, from.z + f.z * d);
     };
-    const head = from.clone();
-    const light = lighting.skillLand(c.scene, 17, from, out => {
-      flight(head);
-      out.x = head.x;
-      out.y = head.y;
-      out.z = head.z;
-    });
+    const light = lighting.skillLand(c.scene, 17, from, lightFollow(flight));
     const feet = new Vector3();
     let seen = -1;
     let over = false;
@@ -467,7 +457,7 @@ interface LanceFrame {
  */
 function lanceStar(c: SkillContext, target: Entity, sub: number, look?: LanceLook): void {
   // Heading and pitch in degrees, as humTurn steps them.
-  const spread = 10 + Math.floor(Math.random() * 80);
+  const spread = 10 + randInt(80);
   let head = deg(entityYaw(c.caster)) + (sub - 1) * spread;
   let pitch = 0;
   let speed = 5;
@@ -512,7 +502,7 @@ function lanceStar(c: SkillContext, target: Entity, sub: number, look?: LanceLoo
       }
       turn += 1.5;
       move();
-      spin = 30 + Math.floor(Math.random() * 30);
+      spin = 30 + randInt(30);
       if (speed < 50) speed += 8;
     } else {
       spin += 10;
@@ -567,13 +557,7 @@ function lanceStar(c: SkillContext, target: Entity, sub: number, look?: LanceLoo
     shine: { mesh: 0, colour: LANCE_TINT },
   });
   if (look) effects.spawn('particles', c.scene, a.p, { recipe: look.sparks, rate: LANCE_SPARK_RATE, seconds: ticks(LANCE_TICKS - 10), follow: source });
-  const lit = new Vector3();
-  lighting.skillLand(c.scene, 45, a.p, out => {
-    source(lit);
-    out.x = lit.x;
-    out.y = lit.y;
-    out.z = lit.z;
-  });
+  lighting.skillLand(c.scene, 45, a.p, lightFollow(source));
 }
 
 /**
@@ -728,7 +712,7 @@ const twisterWith = (extra?: TwisterExtra): Step => (_at, c) => {
   dw2Sfx('Sound/sTornado', at);
   extra?.base(storm, c);
   const p = new Vector3();
-  repeat(TWISTER_TICKS, TICK, () => {
+  repeatTicks(TWISTER_TICKS, () => {
     storm(p);
     let struck = false;
     for (const side of [-TWISTER_BOLT_SIDE, TWISTER_BOLT_SIDE]) {
@@ -739,7 +723,7 @@ const twisterWith = (extra?: TwisterExtra): Step => (_at, c) => {
     }
     if (struck) extra?.bolt(top, c);
     if (Math.random() < 0.25) effects.spawn('debris', c.scene, p, { model: Math.random() < 0.5 ? MODEL.stone : MODEL.stone2, colour: RGBS.white });
-  })(at, c);
+  });
 };
 const twister = twisterWith();
 
@@ -793,11 +777,7 @@ const cometLanding = (p: Vector3, c: SkillContext): void => {
   explosion(RGBS.white)(up, c);
   // BITMAP_EXPLOTION plays SOUND_EXPLOTION01 as it is made (ZzzEffectParticle.cpp:2476-2481).
   dw2Sfx('Sound/eExplosion', up);
-  lighting.skillSpot(c.scene, 13, 'blast', out => {
-    out.x = p.x;
-    out.y = p.y;
-    out.z = p.z;
-  });
+  lighting.skillSpot(c.scene, 13, 'blast', lightOn(p));
 };
 
 /** What the graded tiers add to a comet: over its flight (its head and how long it falls), and where it lands. */
@@ -808,22 +788,22 @@ interface CometExtra {
 
 /** One MODEL_SKILL_BLAST: the blue ring2 comet with its JOINT_ENERGY tail and blue light, falling on its tilt to the ground. */
 const cometWith = (extra?: CometExtra): Step => (at, c) => {
-  const up = cm(300 + Math.floor(Math.random() * 500));
-  const start = new Vector3(at.x + cm(200 + Math.floor(Math.random() * 100)), at.y + up, at.z + cm(Math.floor(Math.random() * 100) - 50));
+  const up = cm(300 + randInt(500));
+  const start = new Vector3(at.x + cm(200 + randInt(100)), at.y + up, at.z + cm(randInt(100) - 50));
   // Its path leans toward -x; it lands where the lean meets the ground.
   const land = new Vector3(start.x - up * Math.tan(COMET_TILT), 0, start.z);
   land.y = groundAt(land.x, land.z, at.y);
   const head = start.clone();
   const headAt: PointSource = out => out.copyFrom(head);
   let landed = false;
-  const light = lighting.skillSpot(c.scene, 13, 'comet', lightFollow(headAt));
+  const light = lighting.skillSpot(c.scene, 13, 'comet', lightOn(head));
   effects.spawn('joint', c.scene, start, { head: headAt, maxTails: 10, width: 1, colour: COMET_TRAIL_TINT, texture: TEX.jointLaser, seconds: ticks(30), fadeTail: 0.01, until: () => landed });
-  const speed = perTick(50 + Math.floor(Math.random() * 50));
+  const speed = perTick(50 + randInt(50));
   extra?.flight(headAt, Vector3.Distance(start, land) / speed, c);
   effects.spawn('projectile', c.scene, start, {
     to: land,
     speed,
-    model: { model: MODEL.blast, colour: RGBS.white, scale: 1 + Math.floor(Math.random() * 8) * 0.1, blendMesh: 0, alongPath: true },
+    model: { model: MODEL.blast, colour: RGBS.white, scale: 1 + randInt(8) * 0.1, blendMesh: 0, alongPath: true },
     trace: p => head.copyFrom(p),
     onArrive: p => {
       landed = true;
@@ -1090,7 +1070,7 @@ const decayLanding = (p: Vector3, c: SkillContext, smoke: ParticleRecipe, lift: 
   });
   const puff = new Vector3();
   for (let i = 0; i < DECAY_SMOKE_COUNT; i++) {
-    puff.set(p.x + cm(Math.floor(Math.random() * 160) - 80), p.y + cm(50), p.z + cm(Math.floor(Math.random() * 160) - 100));
+    puff.set(p.x + cm(randInt(160) - 80), p.y + cm(50), p.z + cm(randInt(160) - 100));
     particles({ recipe: smoke, count: 1, height: lift })(puff, c);
   }
   for (let j = 0; j < 6; j++) effects.spawn('debris', c.scene, p, { model: dw2Stone(), colour: DECAY_TINT });
@@ -1108,15 +1088,15 @@ const decayLanding = (p: Vector3, c: SkillContext, smoke: ParticleRecipe, lift: 
  * green light, with a white Flare.jpg ribbon riding it.
  */
 const decayCometWith = (extra?: CometExtra, smoke = DECAY_SMOKE, lift = LANDING_SMOKE_LIFT): Step => (at, c) => {
-  const up = cm(500 + Math.floor(Math.random() * 300));
-  const start = new Vector3(at.x + cm(200 + Math.floor(Math.random() * 100)), at.y + up, at.z + cm(Math.floor(Math.random() * 100) - 50));
+  const up = cm(500 + randInt(300));
+  const start = new Vector3(at.x + cm(200 + randInt(100)), at.y + up, at.z + cm(randInt(100) - 50));
   const land = new Vector3(start.x - up * Math.tan(COMET_TILT), 0, start.z);
   land.y = groundAt(land.x, land.z, at.y);
-  const speed = perTick(50 + Math.floor(Math.random() * 50));
+  const speed = perTick(50 + randInt(50));
   const seconds = Vector3.Distance(start, land) / speed;
   const head = start.clone();
   const headAt: PointSource = out => out.copyFrom(head);
-  const light = lighting.skillSpot(c.scene, 38, 'comet', lightFollow(headAt));
+  const light = lighting.skillSpot(c.scene, 38, 'comet', lightOn(head));
   const rider = { seconds, follow: headAt, fadeTail: 0.01 };
   effects.spawn('sprite', c.scene, start, { ...rider, texture: TEX.flare, colour: [0.5, 0.5, 1], size: cm(64 * 3) });
   effects.spawn('sprite', c.scene, start, { ...rider, texture: TEX.shiny2, colour: RGBS.white, size: cm(32 * 3), aspect: 2, blend: 'subtract', reroll: { every: TICK } });
@@ -1200,12 +1180,12 @@ interface IceExtra {
  * moves it: +-10 cm shake round a start that drifts -10 cm a tick in x, falling by a Gravity that grows 0-4 cm a
  * tick. It lands when it passes below the terrain, or dies in the air when its LT runs out first.
  */
-const iceShard = (i: number, extra?: IceExtra): Step => (at, c) => {
-  const lifeTicks = 15 + Math.floor(Math.random() * 15);
-  let sx = at.x + cm(Math.floor(Math.random() * 300) - 150 + 100);
-  const sz = at.z + cm(Math.floor(Math.random() * 300) - 150);
-  let y = at.y + cm(600 + Math.floor(Math.random() * 50) * i);
-  let gravity = -20 - (Math.floor(Math.random() * 30) + 10);
+function iceShard(at: Vector3, c: SkillContext, i: number, extra?: IceExtra): void {
+  const lifeTicks = 15 + randInt(15);
+  let sx = at.x + cm(randInt(300) - 150 + 100);
+  const sz = at.z + cm(randInt(300) - 150);
+  let y = at.y + cm(600 + randInt(50) * i);
+  let gravity = -20 - (randInt(30) + 10);
   const path = new Float32Array((lifeTicks + 1) * 3);
   path[0] = sx;
   path[1] = y;
@@ -1214,10 +1194,10 @@ const iceShard = (i: number, extra?: IceExtra): Step => (at, c) => {
   let landed = false;
   while (n < lifeTicks && !landed) {
     n++;
-    const x = sx + Math.sin(Math.floor(Math.random() * 1000) * 0.01) * cm(10);
-    const z = sz + Math.sin(Math.floor(Math.random() * 1000) * 0.01) * cm(10);
+    const x = sx + Math.sin(randInt(1000) * 0.01) * cm(10);
+    const z = sz + Math.sin(randInt(1000) * 0.01) * cm(10);
     y += cm(gravity);
-    gravity -= Math.floor(Math.random() * 5);
+    gravity -= randInt(5);
     sx -= cm(10);
     path[n * 3] = x;
     path[n * 3 + 1] = y;
@@ -1227,12 +1207,21 @@ const iceShard = (i: number, extra?: IceExtra): Step => (at, c) => {
   const last = n;
   const seconds = last * TICK;
   const t0 = fxNow();
+  // The model, three particle streams, two sprites and graded extras share
+  // this trajectory. Cache numbers only: each caller owns its output vector.
+  let sample = NaN, px = 0, py = 0, pz = 0;
   const shard: PointSource = out => {
-    const k = Math.min(last, (fxNow() - t0) / TICK);
-    const a = Math.floor(k);
-    const b = Math.min(last, a + 1);
-    const f = k - a;
-    return out.set(lerp(path[a * 3], path[b * 3], f), lerp(path[a * 3 + 1], path[b * 3 + 1], f), lerp(path[a * 3 + 2], path[b * 3 + 2], f));
+    const now = fxNow();
+    if (now !== sample) {
+      sample = now;
+      const k = Math.min(last, (now - t0) / TICK);
+      const frame = Math.floor(k);
+      const a = frame * 3, b = Math.min(last, frame + 1) * 3, f = k - frame;
+      px = lerp(path[a], path[b], f);
+      py = lerp(path[a + 1], path[b + 1], f);
+      pz = lerp(path[a + 2], path[b + 2], f);
+    }
+    return out.set(px, py, pz);
   };
   const from = new Vector3(path[0], path[1], path[2]);
   const yaw = entityYaw(c.caster);
@@ -1256,11 +1245,11 @@ const iceShard = (i: number, extra?: IceExtra): Step => (at, c) => {
     if (i === 0) delay(ticks(2), () => dw2Sfx('Sound/eSuddenIce_2', p));
     extra?.land(p, c);
   });
-};
+}
 
 /** Ice Storm at AttackTime 15 on the cast point: ten shards and SOUND_SUDDEN_ICE1 (ZzzCharacter.cpp:4456-4477). No light. */
 const iceStormWith = (extra?: IceExtra): Step => (at, c) => {
-  for (let i = 0; i < ICE_SHARDS; i++) iceShard(i, extra)(at, c);
+  for (let i = 0; i < ICE_SHARDS; i++) iceShard(at, c, i, extra);
   dw2Sfx('Sound/eSuddenIce_1', at);
   extra?.storm(at, c);
 };
@@ -1561,12 +1550,12 @@ const GHOST_PITCH_RATE = (3 * Math.PI) / 180 / TICK;
  * off the bearing (an inward spiral), pitch easing 3 degrees a tick, circling within 60 cm. The original
  * starts at absolute z 200-299; here that is 2-3 tiles over the caster's feet, so it reads on any ground.
  */
-const swellGhost: Step = (_at, c) => {
+function swellGhost(c: SkillContext): void {
   const centre = entityPos(c.caster, 0, new Vector3());
   const a = Math.random() * Math.PI * 2;
-  const pos = new Vector3(centre.x + Math.cos(a) * cm(300), centre.y + cm(200 + Math.floor(Math.random() * 100)), centre.z + Math.sin(a) * cm(300));
-  const targetY = pos.y + cm(1 + Math.floor(Math.random() * 100)) * (Math.random() < 0.5 ? 1 : -1);
-  const speed = cm(20 + Math.floor(Math.random() * 10)) / TICK;
+  const pos = new Vector3(centre.x + Math.cos(a) * cm(300), centre.y + cm(200 + randInt(100)), centre.z + Math.sin(a) * cm(300));
+  const targetY = pos.y + cm(1 + randInt(100)) * (Math.random() < 0.5 ? 1 : -1);
+  const speed = cm(20 + randInt(10)) / TICK;
   let pitch = 0;
   let last = fxNow();
   const head: PointSource = out => {
@@ -1582,9 +1571,9 @@ const swellGhost: Step = (_at, c) => {
         const step = GHOST_PITCH_RATE * dt;
         pitch += Math.max(-step, Math.min(step, Math.atan2(targetY - pos.y, dist) - pitch));
       }
-      const d = speed * dt;
-      pos.x += Math.cos(heading) * Math.cos(pitch) * d;
-      pos.z += Math.sin(heading) * Math.cos(pitch) * d;
+      const d = speed * dt, flat = Math.cos(pitch);
+      pos.x += Math.cos(heading) * flat * d;
+      pos.z += Math.sin(heading) * flat * d;
       pos.y += Math.sin(pitch) * d;
     }
     return out.copyFrom(pos);
@@ -1592,13 +1581,13 @@ const swellGhost: Step = (_at, c) => {
   effects.spawn('joint', c.scene, pos, {
     head,
     maxTails: 15,
-    width: cm(20 + Math.floor(Math.random() * 10)),
+    width: cm(20 + randInt(10)),
     colour: SWELL_GHOST,
-    seconds: ticks(25 + Math.floor(Math.random() * 10)),
+    seconds: ticks(25 + randInt(10)),
     texture: TEX.twoLineGhost,
     fadeTail: 0,
   });
-};
+}
 
 /** The violet flare on every bone from tick 25, LT x 0.05 going 1 -> 0.05 (ZzzEffect.cpp:8176-8187). */
 const swellBoneLights = (colour: RGB): Step => (_at, c) => {
@@ -1628,7 +1617,7 @@ const swellWith = (body: RGB, boneLight: RGB): Step => (at, c) => {
   });
   repeat(3, ticks(10), swellDecals)(at, c);
   handRunes(c.scene, c.caster);
-  repeat(16, TICK, seq(swellGhost, swellGhost))(at, c);
+  repeatTicks(16, () => { swellGhost(c); swellGhost(c); });
   after(ticks(SWELL_TICKS - 20), swellBoneLights(boneLight))(at, c);
 };
 const swellOfMagic = swellWith([0.7, 0.4, 0.9], SWELL_BONE_LIGHT);
@@ -1651,14 +1640,16 @@ const NOVA_ORIGIN = cm(100);
 const NOVA_DRAWN_WAVES = 4;
 /** Angle[0] = -10: the heads leave 10 degrees above level. */
 const NOVA_PITCH = (10 * Math.PI) / 180;
-const NOVA_HEAD_TICKS = 20;
+const NOVA_HORIZONTAL = Math.cos(NOVA_PITCH);
+const NOVA_VERTICAL = Math.sin(NOVA_PITCH);
+const NOVA_LIFE = ticks(20);
 /** Velocity 50 (sub6) or 10 (sub7) cm a tick, +5 after every move (ZzzEffectJoint.cpp:3946): tiles out after t seconds. */
 const novaReach = (v0: number, t: number): number => ((v0 - 2.5) / 4) * t + 15.625 * t * t;
 /** The head's BITMAP_LIGHT, Scale 4 + (20 - LifeTime) / 5 of 64 cm (ZzzEffectJoint.cpp:3940). */
-const novaCardSize = (t: number): number => 4 + t / TICK / 5;
+const novaCardSize = (p: number): number => 4 + (p * NOVA_LIFE) / TICK / 5;
 /** Its Light x1/1.2 a tick below LifeTime 10 (ZzzEffectJoint.cpp:3922-3926). */
-const novaCardLight = (t: number): number => {
-  const n = t / TICK;
+const novaCardLight = (p: number): number => {
+  const n = (p * NOVA_LIFE) / TICK;
   return n <= 10 ? 1 : Math.pow(1 / 1.2, n - 10);
 };
 
@@ -1669,21 +1660,19 @@ const novaCardLight = (t: number): number => {
  */
 function novaHead(scene: Scene, start: Vector3, yaw: number, v0: number, ribbon: boolean, colour: RGB = NOVA_BLUE): void {
   const head = novaPath(start, yaw, v0);
-  const seconds = ticks(NOVA_HEAD_TICKS);
-  effects.spawn('sprite', scene, start, { texture: TEX.flare, colour, size: cm(64), sizeAt: p => novaCardSize(p * seconds), intensity: p => novaCardLight(p * seconds), seconds, follow: head, fadeTail: 0 });
+  const seconds = NOVA_LIFE;
+  effects.spawn('sprite', scene, start, { texture: TEX.flare, colour, size: cm(64), sizeAt: novaCardSize, intensity: novaCardLight, seconds, follow: head, fadeTail: 0 });
   if (ribbon) effects.spawn('joint', scene, start, { head, maxTails: 4, width: cm(60), colour, texture: TEX.jointSpirit, seconds, fadeTail: 0.5 });
 }
 
 /** Where a head leaving `start` at `yaw`, pitched 10 degrees up, is now. */
 function novaPath(start: Vector3, yaw: number, v0: number): PointSource {
-  const f = forwardOf(yaw);
-  const dx = f.x * Math.cos(NOVA_PITCH);
-  const dy = Math.sin(NOVA_PITCH);
-  const dz = f.z * Math.cos(NOVA_PITCH);
+  const dx = Math.sin(yaw) * NOVA_HORIZONTAL;
+  const dz = -Math.cos(yaw) * NOVA_HORIZONTAL;
   const t0 = fxNow();
   return out => {
     const d = novaReach(v0, fxNow() - t0);
-    return out.set(start.x + dx * d, start.y + dy * d, start.z + dz * d);
+    return out.set(start.x + dx * d, start.y + NOVA_VERTICAL * d, start.z + dz * d);
   };
 }
 
@@ -1707,7 +1696,7 @@ const novaBurstWith = (colour: RGB, extra?: (c: SkillContext, start: Vector3) =>
       const last = w === count;
       const wave = () => {
         for (let i = 0; i < NOVA_HEADS; i++) {
-          novaHead(c.scene, start, (i * (10 + Math.floor(Math.random() * 10)) * Math.PI) / 180, 50, Math.random() < 0.2, colour);
+          novaHead(c.scene, start, (i * (10 + randInt(10)) * Math.PI) / 180, 50, Math.random() < 0.2, colour);
           if (last) novaHead(c.scene, start, (i * 10 * Math.PI) / 180, 10, false, colour);
         }
       };
@@ -1756,10 +1745,11 @@ function novaChargeRecipe(count: number, graded = false): ParticleRecipe {
 /** CreateForce's JOINT_HEALING sub8 (ZzzEffect.cpp:90-104, ZzzEffectJoint.cpp:510-518, 3632-3662). */
 const FORCE_RADIUS = cm(500);
 const FORCE_TICKS = 17;
+const FORCE_LIFE = ticks(FORCE_TICKS);
 const FORCE_TURN = (10 * Math.PI) / 180;
 /** Its Light x1/1.8 a tick over the last 6 ticks, which also dims the head's card. */
-const forceLight = (t: number): number => {
-  const n = t / TICK;
+const forceLight = (p: number): number => {
+  const n = (p * FORCE_LIFE) / TICK;
   return n <= 11 ? 1 : Math.pow(1 / 1.8, n - 11);
 };
 
@@ -1770,8 +1760,9 @@ const forceLight = (t: number): number => {
  */
 function forceComet(scene: Scene, feet: Vector3, ribbon: boolean, graded = false): void {
   const yaw = Math.random() * Math.PI * 2;
-  const elev = (Math.floor(Math.random() * 90) * Math.PI) / 180;
-  const pos = new Vector3(feet.x + Math.cos(yaw) * Math.cos(elev) * FORCE_RADIUS, feet.y + Math.sin(elev) * FORCE_RADIUS + cm(120), feet.z + Math.sin(yaw) * Math.cos(elev) * FORCE_RADIUS);
+  const elev = (randInt(90) * Math.PI) / 180;
+  const horizontal = Math.cos(elev);
+  const pos = new Vector3(feet.x + Math.cos(yaw) * horizontal * FORCE_RADIUS, feet.y + Math.sin(elev) * FORCE_RADIUS + cm(120), feet.z + Math.sin(yaw) * horizontal * FORCE_RADIUS);
   const prev = pos.clone();
   const tx = feet.x;
   const ty = feet.y + cm(100);
@@ -1784,10 +1775,10 @@ function forceComet(scene: Scene, feet: Vector3, ribbon: boolean, graded = false
   const t0 = fxNow();
   const tick = () => {
     prev.copyFrom(pos);
-    const d = cm(vel);
-    pos.x += Math.cos(heading) * Math.cos(pitch) * d;
+    const d = cm(vel), flat = Math.cos(pitch);
+    pos.x += Math.cos(heading) * flat * d;
     pos.y += Math.sin(pitch) * d;
-    pos.z += Math.sin(heading) * Math.cos(pitch) * d;
+    pos.z += Math.sin(heading) * flat * d;
     vel += 4;
     if (n < FORCE_TICKS - 10) {
       const turn = Math.atan2(tz - pos.z, tx - pos.x) - heading;
@@ -1806,11 +1797,11 @@ function forceComet(scene: Scene, feet: Vector3, ribbon: boolean, graded = false
     const k = Math.min(1, Math.max(0, (now - t0) / TICK - (n - 1)));
     return Vector3.LerpToRef(prev, pos, k, out);
   };
-  const blue = Math.floor(Math.random() * 128) / 255;
+  const blue = randInt(128) / 255;
   const colour: RGB = graded ? [0.3, 0.45, 0.6 + blue] : [0.5, 0.5, 0.5 + blue];
-  const seconds = ticks(FORCE_TICKS);
+  const seconds = FORCE_LIFE;
   if (ribbon) effects.spawn('joint', scene, pos, { head, maxTails: 2, width: cm(10), colour, texture: TEX.jointEnergy, seconds, fadeTail: 6 / FORCE_TICKS, onTop: true });
-  effects.spawn('sprite', scene, pos, { texture: TEX.flare, colour, size: cm(64), intensity: p => forceLight(p * seconds), seconds, follow: head, fadeTail: 0 });
+  effects.spawn('sprite', scene, pos, { texture: TEX.flare, colour, size: cm(64), intensity: forceLight, seconds, follow: head, fadeTail: 0 });
 }
 
 /** When each caster's charge last ticked: a second 58 while one runs must not double it. */
@@ -1880,7 +1871,7 @@ const earthPrisonWith = (onStone?: (p: Vector3, c: SkillContext) => void): Step 
     effects.spawn('model', c.scene, p, {
       model: second ? MODEL.groundStone2 : MODEL.groundStone,
       seconds: ticks(40),
-      scale: (second ? 1 : 1.2) + Math.floor(Math.random() * 30) / 100,
+      scale: (second ? 1 : 1.2) + randInt(30) / 100,
       yaw: Math.random() * Math.PI * 2,
       colour: RGBS.white,
       blendMesh: -1,
@@ -1983,12 +1974,7 @@ const novaChargeEnhanced: Step = novaChargeWith(true, c => {
   const feet = followEntity(e, 0);
   const chest = followEntity(e, 1);
   effects.spawn('particles', c.scene, chest(new Vector3()), { recipe: NOVA_CRACKLE, rate: 12, seconds: 10, follow: chest, until: done, rateScale: () => 1 + stage() / 2 });
-  const light = lighting.skillHold(c.scene, 58, out => {
-    chest(chargeLightAt);
-    out.x = chargeLightAt.x;
-    out.y = chargeLightAt.y;
-    out.z = chargeLightAt.z;
-  });
+  const light = lighting.skillHold(c.scene, 58, lightOn(chargeLightAt, chest));
   const pool = () => {
     if (done()) {
       light?.stop();
@@ -2038,13 +2024,7 @@ const novaBurstEnhanced: Step = novaBurstWith(NOVA_GRADED, (c, start) => {
   const yaw = entityYaw(c.caster);
   for (let i = 0; i < NOVA_LIT_HEADS; i++) {
     const head = novaPath(start, yaw + (i * 2 * Math.PI) / NOVA_LIT_HEADS, 50);
-    const at = new Vector3();
-    lighting.skillTrail(c.scene, 40, out => {
-      head(at);
-      out.x = at.x;
-      out.y = at.y;
-      out.z = at.z;
-    });
+    lighting.skillTrail(c.scene, 40, lightFollow(head));
   }
 });
 

@@ -382,12 +382,15 @@ export function darkCardGain(_scene: Scene): number {
  * lands where a card lands through `lightCardGain`. The decode itself is the
  * sprite shader's (libs/babylon/spriteLinear.ts), as it is a material's, so
  * the texel and the colour go linear together and the tone pass can take the
- * product back out (effects_composite §2). Classic: the colour as given. In
- * place, returns `c`.
+ * product back out (effects_composite §2). Classic: the colour as given.
  */
+export function spriteGain(scene: Scene): number {
+  return linearBufferActive(scene) ? mapKey() : 1;
+}
+
 export function spriteLevel(scene: Scene, c: Color4): Color4 {
-  if (!linearBufferActive(scene)) return c;
-  const k = mapKey();
+  const k = spriteGain(scene);
+  if (k === 1) return c;
   c.r *= k;
   c.g *= k;
   c.b *= k;

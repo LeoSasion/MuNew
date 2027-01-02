@@ -28,10 +28,11 @@ export type FlareSpec = {
   readonly pulse?: { speed: number; amount: number; base: number };
 };
 
-const repaints = new Set<() => void>();
+const repaints = new Set<(level: number) => void>();
 let watched: LookDirector | null = null;
 function repaintAll(): void {
-  for (const repaint of repaints) repaint();
+  const level = flareLevel();
+  for (const repaint of repaints) repaint(level);
 }
 
 /**
@@ -54,7 +55,8 @@ function watchLook(director: LookDirector | null): void {
   director?.onChange.add(repaintAll);
 }
 
-const pulses = new Set<(dt: number) => void>();
+type Pulse = (dt: number, level: number) => void;
+const pulses = new Set<Pulse>();
 let tick: Observer<Scene> | null = null;
 
 function stopTick(): void {
@@ -92,37 +94,38 @@ async function createFlare(
   const [r, g, b] = color;
   sprite.color = new Color4(r, g, b, 1);
   let lumi = 1;
-  const repaint = () => {
-    const level = flareLevel();
+  const repaint = (level: number) => {
     sprite.color.set(r * lumi * level, g * lumi * level, b * lumi * level, 1);
   };
-  const setLuminosity = (value: number) => {
-    lumi = value;
-    repaint();
-  };
-  repaint();
+  repaint(flareLevel());
   repaints.add(repaint);
   watchLook(lookDirector());
 
-  let animate: ((dt: number) => void) | undefined;
+  let animate: Pulse | undefined;
   if (pulse) {
     let elapsed = 0;
-    animate = dt => {
+    animate = (dt, level) => {
       elapsed += dt;
-      setLuminosity((Math.sin(elapsed * pulse.speed) + 1) * pulse.amount + pulse.base);
+      lumi = (Math.sin(elapsed * pulse.speed) + 1) * pulse.amount + pulse.base;
+      repaint(level);
     };
     pulses.add(animate);
     tick ??= scene.onBeforeRenderObservable.add(() => {
       const dt = scene.getEngine().getDeltaTime();
-      for (const update of pulses) update(dt);
+      const level = flareLevel();
+      for (const update of pulses) update(dt, level);
     });
   }
 
   return {
     moveTo: (x, y, z) => sprite.position.set(x, y, z),
-    setLuminosity,
+    setLuminosity(value) {
+      lumi = value;
+      repaint(flareLevel());
+    },
     dispose() {
       if (!repaints.delete(repaint)) return;
+      if (!repaints.size) watchLook(null);
       if (animate && pulses.delete(animate) && !pulses.size) stopTick();
       sprite.dispose();
     },

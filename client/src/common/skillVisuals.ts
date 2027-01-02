@@ -20,7 +20,7 @@ import {
   after, atCaster, offset, sprite, particles, CAST_HEIGHT, flash, spiralRibbons, flashDrop, spiritBurst,
   addCritical, fireHit, shockRing, summonCircle, FIVE_SPREAD, multiShotVolley, slash, explosion, flying, perTick,
   arcHit, scatter, streamerFan, venomHit, holyCircle, TICK, ring, forTier, ARROW_SPEED, wizardCast, bolt, bomb,
-  weaponsOf, type SkillVisual, type Step, type SkillContext,
+  weaponsOf, lightOn, type SkillVisual, type Step, type SkillContext,
 } from './skillVisuals/shared';
 import { summonerSkills } from './skillVisuals/summoner';
 import { setBuffVisual, wizardSkills } from './skillVisuals/wizard';
@@ -375,24 +375,23 @@ export const SKILL_VISUALS: Partial<Record<number, SkillVisual>> = {
  */
 function shoot(scene: Scene, from: Vector3, skill: number, opts: ProjectileOptions): void {
   const model = opts.model?.model;
-  const head = from.clone();
-  const light = model
-    ? lighting.arrow(scene, skill, model, out => {
-        out.x = head.x;
-        out.y = head.y;
-        out.z = head.z;
-      })
-    : null;
-
+  const head = model ? from.clone() : null;
+  const light = model && head ? lighting.arrow(scene, skill, model, lightOn(head)) : null;
+  // Unlit projectiles already own their arrival/loss handlers. Skip the
+  // extra callbacks and the per-tick position copy when no light reads it.
+  if (!light || !head) {
+    effects.spawn('projectile', scene, from, opts);
+    return;
+  }
   effects.spawn('projectile', scene, from, {
     ...opts,
     trace: p => head.copyFrom(p),
     onArrive: at => {
-      light?.stop();
+      light.stop();
       opts.onArrive?.(at);
     },
     onLost: () => {
-      light?.stop();
+      light.stop();
       opts.onLost?.();
     },
   });
@@ -409,17 +408,21 @@ function fanArrows(at: Vector3, c: SkillContext, n: number, m: string, colour: R
   const dz = at.z - from.z;
   const dist = Math.hypot(dx, dz) || 1;
   const base = Math.atan2(dx, dz);
-  const own = SKILL_VISUALS[c.skill];
+  const own = SKILL_VISUALS[c.base];
   const impact = (own && forTier(own).impact) ?? steelHit;
+  // Resolve the launcher once for the whole volley. Phoenix Shot also
+  // uses this fan but always carries its own model, even on a bow user.
+  const shot = c.base === 24 || c.base === 235 || c.base === 52 ? launcherArrow(c.caster) : undefined;
+  const model = {
+    model: shot?.model ?? m,
+    colour: shot && c.base !== 52 ? shot.colour : colour,
+    scale,
+  };
+  const onArrive = (hit: Vector3) => impact(hit, c);
   for (let i = 0; i < n; i++) {
     const a = base + (typeof spread === 'number' ? (i - (n - 1) / 2) * spread : spread[i] ?? 0);
     const to = new Vector3(from.x + Math.sin(a) * dist, at.y + IMPACT_HEIGHT * 0.5, from.z + Math.cos(a) * dist);
-    shoot(c.scene, from, c.base, {
-      to,
-      speed: ARROW_SPEED,
-      model: { model: m, colour, scale },
-      onArrive: hit => impact(hit, c),
-    });
+    shoot(c.scene, from, c.base, { to, speed: ARROW_SPEED, model, onArrive });
   }
 }
 
@@ -524,8 +527,14 @@ function runTravel(row: SkillVisual, ctx: SkillContext, target: Entity): void {
   } else {
     // Leave from just in front of the hands, like the original's offset along the facing.
     const to = entityPos(target, IMPACT_HEIGHT, new Vector3());
-    const dir = to.subtract(from).normalize();
+    const dir = to.subtractInPlace(from).normalize();
     from.addInPlace(dir.scaleInPlace(0.4));
+  }
+  // Keep the skill's elemental tint, motes, timing and arrival callback.
+  // Never mutate the shared travel recipe when two archers cast together.
+  if (travel.model && (ctx.base === 46 || ctx.base === 51 || ctx.base === 427 || ctx.base === 434)) {
+    const shot = launcherArrow(ctx.caster);
+    if (shot) travel.model = { ...travel.model, model: shot.model };
   }
   shoot(ctx.scene, from, ctx.base, {
     ...travel,
@@ -629,9 +638,18 @@ const LAUNCHER_ARROWS: Partial<Record<number, { model: string; colour: RGB }>> =
 /** `ArrowPos`: the shot leaves 135 cm up and 60 cm ahead of the shooter. */
 const BOW_MUZZLE_HEIGHT = cm(135);
 const BOW_MUZZLE_FORWARD = cm(60);
+const PLAIN_ARROW = { model: MODEL.arrow, colour: RGBS.steel };
 
 /** The Aquagold Crossbow's bolt bursts where it lands (`CreateBomb`). */
 const ARROW_BURST = bomb(RGBS.fire);
+
+const originalArrows = new URLSearchParams(globalThis.location?.search).get('originalArrows') === '1';
+
+function launcherArrow(shooter: Entity) {
+  if (originalArrows) return;
+  const launcher = combat.equippedLauncher(weaponsOf(shooter));
+  return launcher && LAUNCHER_ARROWS[launcher.num];
+}
 
 /**
  * The arrow a plain bow / crossbow attack throws. The original fires it from
@@ -648,19 +666,17 @@ export function playBowShotVisual(scene: Scene, shooter: Entity, target: Entity)
   const launcher = combat.equippedLauncher(weaponsOf(shooter));
   if (!launcher || entityGone(shooter) || entityGone(target)) return;
 
-  const shot = LAUNCHER_ARROWS[launcher.num] ?? { model: MODEL.arrow, colour: RGBS.steel };
+  const shot = LAUNCHER_ARROWS[launcher.num] ?? PLAIN_ARROW;
   const from = entityPos(shooter, BOW_MUZZLE_HEIGHT, new Vector3());
   const to = entityPos(target, IMPACT_HEIGHT, new Vector3());
-  from.addInPlace(to.subtract(from).normalize().scaleInPlace(BOW_MUZZLE_FORWARD));
+  from.addInPlace(to.subtractInPlace(from).normalize().scaleInPlace(BOW_MUZZLE_FORWARD));
 
-  const ctx = contextFor(scene, shooter, target);
+  const ctx = shot.model === MODEL.arrowBomb ? contextFor(scene, shooter, target) : null;
 
   shoot(scene, from, 0, {
     ...arrow(shot.model, shot.colour),
     to: followEntity(target, IMPACT_HEIGHT),
-    ...(shot.model === MODEL.arrowBomb
-      ? { onArrive: (at: Vector3) => ARROW_BURST(at, ctx) }
-      : {}),
+    ...(ctx && { onArrive: (at: Vector3) => ARROW_BURST(at, ctx) }),
   });
 }
 

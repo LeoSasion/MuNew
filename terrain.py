@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from art import Image, cache_paths, digest, finish_cache, publish, read_index
-from grass import SLOTS, grass_ramp
+from grass import grass_ramp, independent_card
 
 TILE = re.compile(r'(?:TerrainLight|Tile(?:Grass0[12]|Ground0[123]|Water0[12]|Wood01|Rock0[1-7]))\.OZJ')
 PACK_LIMIT = 2 * 1024 * 1024
@@ -124,7 +124,7 @@ def pack_terrain(client, *, isolated=False, exclude=frozenset()):
         prefix = folder.relative_to(public).as_posix() + '/'
         # All card columns form one runtime texture. An excluded input
         # requires this world to load the original cards together.
-        skip_ramp = any(prefix + f'TileGrass0{i+1}.OZT' in exclude for i in range(SLOTS))
+        skip_ramp = independent_card(folder, exclude)
         ramp = None if skip_ramp else grass_ramp(folder)
         entry = {'files': {}}
         if ramp is not None:

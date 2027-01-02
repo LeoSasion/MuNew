@@ -831,10 +831,11 @@ index 114fbaa6..1838ae27 100644
 
        Store.enterGateRequest(gate.index);
 diff --git a/src/ecs/systems/headTrackingSystem.ts b/src/ecs/systems/headTrackingSystem.ts
-index 1597fc38..1cefa7fc 100644
+index 1597fc38..0eb075b2 100644
 --- a/src/ecs/systems/headTrackingSystem.ts
 +++ b/src/ecs/systems/headTrackingSystem.ts
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,9 @@
++import { applyHeadOffset } from './headPose';
 +import { screenProjectionToRef } from '../../common/screenProjection';
  import {
    Matrix,
@@ -843,14 +844,14 @@ index 1597fc38..1cefa7fc 100644
 +  Viewport,
    type Observer,
    type Scene,
-@@ -8,5 +10,5 @@ import {
+@@ -8,5 +11,5 @@ import {
  import { PlayerAction, ServerPlayerActionType } from '../../common/objects/enum';
  import {
 -  approachAngle,
 +  REFERENCE_TICK,
    rotationByteOf,
    signedAngleDelta,
-@@ -101,4 +103,7 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+@@ -101,4 +104,7 @@ export const HeadTrackingSystem: ISystemFactory = world => {
    const sX = new Vector3();
    const sZ = new Vector3();
 +  const viewport = new Viewport(0, 0, 1, 1);
@@ -858,7 +859,19 @@ index 1597fc38..1cefa7fc 100644
 +  const cursor: CursorInfo = { yaw: 0, mouseY: 0, canvasH: 0 };
 
    /** World yaw from the hero towards the cursor, or null when degenerate. */
-@@ -125,9 +130,9 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+@@ -109,4 +115,5 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+     const renderW = engine.getRenderWidth(true);
+     const renderH = engine.getRenderHeight(true);
++    if (!(renderW > 0 && renderH > 0)) return null;
+     const canvas = engine.getRenderingCanvas();
+     const cssW = canvas?.clientWidth || renderW;
+@@ -114,4 +121,5 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+     const mouseX = (scene.pointerX * renderW) / cssW;
+     const mouseY = (scene.pointerY * renderH) / cssH;
++    if (!Number.isFinite(mouseX) || !Number.isFinite(mouseY)) return null;
+
+     const t = e.transform!;
+@@ -125,9 +133,9 @@ export const HeadTrackingSystem: ISystemFactory = world => {
      wZ.copyFrom(wHero).addInPlaceFromFloats(0, 0, 1);
 
 -    const viewport = camera.viewport.toGlobal(renderW, renderH);
@@ -873,10 +886,11 @@ index 1597fc38..1cefa7fc 100644
 +    Vector3.TransformCoordinatesToRef(wZ, projection, sZ);
 
      // Screen basis of the world X/Z axes at the hero; solve a·ex + b·ez = m.
-@@ -143,9 +148,16 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+@@ -143,9 +151,17 @@ export const HeadTrackingSystem: ISystemFactory = world => {
      const b = (exx * my - exy * mx) / det;
 
 -    return { yaw: yawOf(a, b), mouseY, canvasH: renderH };
++    if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
 +    cursor.yaw = yawOf(a, b);
 +    cursor.mouseY = mouseY;
 +    cursor.canvasH = renderH;
@@ -889,10 +903,10 @@ index 1597fc38..1cefa7fc 100644
 +    for (let i = bodies.length - 1; i >= 0; i--) {
 +      const e = bodies[i];
 +      const h = heads.get(e);
-+      if (!h || (h.yaw === 0 && h.pitch === 0)) continue;
++      if (!h) continue;
        const model = e.modelObject;
        const bone = model.gltf?.skeleton?.bones[HEAD_BONE + 1];
-@@ -153,7 +165,4 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+@@ -153,11 +169,9 @@ export const HeadTrackingSystem: ISystemFactory = world => {
        if (!node || !node.rotationQuaternion) continue;
 
 -      const h = heads.get(e);
@@ -900,7 +914,18 @@ index 1597fc38..1cefa7fc 100644
 -
        // BMD::Animation: head bone X -= HeadAngle[0] (yaw), Z -= HeadAngle[1]
        // (pitch), applied on top of the clip's pose.
-@@ -172,5 +181,10 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+-      Quaternion.FromEulerAnglesToRef(-h.yaw, 0, -h.pitch, tmpQ);
+-      node.rotationQuaternion.multiplyInPlace(tmpQ);
++      const turning = h.yaw !== 0 || h.pitch !== 0;
++      if (turning) Quaternion.FromEulerAnglesToRef(-h.yaw, 0, -h.pitch, tmpQ);
++      applyHeadOffset(node, node.rotationQuaternion, turning ? tmpQ : null);
+     }
+   }
+@@ -169,8 +183,14 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+       }
+
++      if (!Number.isFinite(dt) || dt < 0) return;
+       const hero = world.playerEntity;
        const ticks = dt * 25;
 
 -      for (const e of players) {
@@ -912,8 +937,14 @@ index 1597fc38..1cefa7fc 100644
 +        const e = bodies[i];
          const h = headOf(e);
          const action = e.playerAnimation.action;
-@@ -237,6 +251,10 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+@@ -236,7 +256,16 @@ export const HeadTrackingSystem: ISystemFactory = world => {
+         }
 
++        // A transient invalid angle must not poison the smoothing state.
++        if (!Number.isFinite(h.targetYaw)) h.targetYaw = 0;
++        if (!Number.isFinite(h.targetPitch)) h.targetPitch = 0;
++        if (!Number.isFinite(h.yaw)) h.yaw = 0;
++        if (!Number.isFinite(h.pitch)) h.pitch = 0;
          h.targetYaw = Math.max(-HEAD_YAW_LIMIT, Math.min(HEAD_YAW_LIMIT, h.targetYaw));
 -        h.yaw = signedAngleDelta(0, approachAngle(h.yaw, h.targetYaw, HEAD_TURN_FRACTION, dt));
 -        h.pitch = signedAngleDelta(0, approachAngle(h.pitch, h.targetPitch, HEAD_TURN_FRACTION, dt));
@@ -926,17 +957,37 @@ index 1597fc38..1cefa7fc 100644
        }
      },
 diff --git a/src/ecs/systems/itemGlowSystem.ts b/src/ecs/systems/itemGlowSystem.ts
-index 738aeb5d..cc4e4bf7 100644
+index 738aeb5d..8103fea9 100644
 --- a/src/ecs/systems/itemGlowSystem.ts
 +++ b/src/ecs/systems/itemGlowSystem.ts
-@@ -25,5 +25,5 @@ import { bonePos, entityGone, entityPos, entityYaw, followEntity, tmpA } from '.
+@@ -10,4 +10,5 @@ import {
+   itemEffectSignature,
+ } from '../../common/itemEffectMode';
++import { gearSparkleRange, showGearSparkle } from '../../common/gearSparkles';
+ import type { PlayerObject } from '../../common/playerObject';
+ import { shownGear, type Gear } from '../../common/chaosCastleUnit';
+@@ -25,5 +26,5 @@ import { bonePos, entityGone, entityPos, entityYaw, followEntity, tmpA } from '.
  import type { Vector3 } from '../../libs/babylon/exports';
  import { requestGlowProbe } from '../../scenes/sceneLook';
 -import { EventBus } from '../../libs/eventBus';
 +import { onWorldEvent } from '../worldEvents';
  import { itemSelfLight, lightItem, type ItemLampKind } from '../../lighting/items';
  import type { LightSource } from '../../lighting/lightSource';
-@@ -272,5 +272,5 @@ export const ItemGlowSystem: ISystemFactory = world => {
+@@ -168,4 +169,5 @@ function stampPlayer(player: PlayerObject, app: Gear): void {
+
+ export const ItemGlowSystem: ISystemFactory = world => {
++  const glintRange = gearSparkleRange();
+   const players = world.with('charAppearance', 'modelObject', 'transform');
+   const drops = world.with('droppedItem', 'modelObject', 'transform');
+@@ -240,5 +242,6 @@ export const ItemGlowSystem: ISystemFactory = world => {
+   /** Keeps exactly one live sparkle while wanted (a map reset ends the old one). */
+   function keepSparkle(e: Entity, state: Tracked, kind: ItemSparkleKind): void {
+-    if (state.sparkleWanted) {
++    if (state.sparkleWanted && (!glintRange || kind === 'drop' ||
++        showGearSparkle(glintRange, world.playerEntity, e, !!state.sparkle?.alive))) {
+       if (!state.sparkle?.alive) state.sparkle = spawnSparkle(e, kind);
+     } else if (state.sparkle) {
+@@ -272,5 +275,5 @@ export const ItemGlowSystem: ISystemFactory = world => {
    // crackle vanishing across a gate was never this - see itemCrackle.ts's
    // `disposeCrackleMaterial`, which is the actual cause and the actual fix.
 -  EventBus.on('warpCompleted', ({ map }) => {
@@ -1412,14 +1463,42 @@ index 60a1cc1d..cd4b01ce 100644
    }
 
 diff --git a/src/ecs/systems/pointerInputSystem.ts b/src/ecs/systems/pointerInputSystem.ts
-index 8628ab8c..d314567a 100644
+index 8628ab8c..a61993c5 100644
 --- a/src/ecs/systems/pointerInputSystem.ts
 +++ b/src/ecs/systems/pointerInputSystem.ts
-@@ -1,2 +1,3 @@
+@@ -1,2 +1,5 @@
++import { HoverBounds } from './hoverBounds';
++import { devQuery } from '../../common/devSeams';
 +import { inputListeners } from '../worldEvents';
  import {
    Color3,
-@@ -273,13 +274,14 @@ export const PointerInputSystem: ISystemFactory = world => {
+@@ -47,4 +50,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+   type Selectable = EntityTypeFromQuery<typeof query>;
+
++  const hoverBounds = devQuery('hoverBounds') === '0' ? undefined : new HoverBounds();
+   const paddedMin = new Vector3();
+   const paddedMax = new Vector3();
+@@ -82,5 +86,6 @@ export const PointerInputSystem: ISystemFactory = world => {
+    * top of it and turn an attack into a walk-to-pick-up under its blows.
+    */
+-  function resolveTarget(): Selectable | null {
++  function resolveTarget(bounds?: HoverBounds): Selectable | null {
++    const now = bounds ? performance.now() : 0;
+     let best: Selectable | null = null;
+     let bestDistance = Number.MAX_VALUE;
+@@ -96,4 +101,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       if (e.dying) continue; // corpses are neither selectable nor show a name/HP bar
+
++      if (bounds?.skip(e, tmpCameraRay, now)) continue;
+       modelObject.UpdateBoundings();
+       const bb = modelObject.BoundingBoxLocal;
+@@ -118,4 +124,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       }
+
++      bounds?.measure(e, paddedMin, paddedMax, now);
+       if (!tmpCameraRay.intersectsBoxMinMax(paddedMin, paddedMax)) continue;
+
+@@ -273,13 +280,14 @@ export const PointerInputSystem: ISystemFactory = world => {
    });
 
 +  const listeners = inputListeners(world);
@@ -1436,8 +1515,15 @@ index 8628ab8c..d314567a 100644
 +    ?.addEventListener('contextmenu', e => e.preventDefault(), listeners);
 
    let delay = 0;
+@@ -301,5 +309,5 @@ export const PointerInputSystem: ISystemFactory = world => {
+       // from where it used to stand hovers whatever used to be there.
+       aimRay();
+-      applyTarget(resolveTarget());
++      applyTarget(resolveTarget(world.pointerPressed || world.rightPointerPressed ? undefined : hoverBounds));
+     },
+   };
 diff --git a/src/ecs/systems/sceneReadySystem.ts b/src/ecs/systems/sceneReadySystem.ts
-index 01af7e4a..b07964cb 100644
+index 01af7e4a..41bc359c 100644
 --- a/src/ecs/systems/sceneReadySystem.ts
 +++ b/src/ecs/systems/sceneReadySystem.ts
 @@ -1,5 +1,5 @@
@@ -1447,18 +1533,44 @@ index 01af7e4a..b07964cb 100644
 +import { onWorldEvent } from '../worldEvents';
  import { isStaged, sceneHeld } from '../../common/sceneGate';
  import { packRepaintsPending } from '../../common/texturePacks';
-@@ -47,9 +47,9 @@ export const SceneReadySystem: ISystemFactory = world => {
+@@ -47,9 +47,13 @@ export const SceneReadySystem: ISystemFactory = world => {
    };
 
 -  EventBus.on('warpCompleted', () => {
-+  onWorldEvent(world, 'warpCompleted', () => {
++  onWorldEvent(world, 'warpCompleted', ({ map }) => {
++    if (map !== world.mapIndex) return;
      mapLoaded = true;
++    // Credit time already shown towards the minimum, without spending
++    // the actor staging budget on downloading the map.
++    waited = Math.min(waited, MIN_SHOW_SECONDS);
    });
 
 -  EventBus.on('requestWarp', () => {
 +  onWorldEvent(world, 'requestWarp', () => {
      mapLoaded = false;
      waited = 0;
+@@ -95,4 +99,11 @@ export const SceneReadySystem: ISystemFactory = world => {
+       waited += deltaTime;
+
++      // Only the loader can finish or retry a map. The old terrain can
++      // still exist during preparation, even after the visual timeout.
++      if (!mapLoaded || !world.terrain) {
++        report(MAP_SHARE * (1 - Math.exp(-waited * MAP_CREEP_PER_SECOND)));
++        return;
++      }
++
+       if (waited > MAX_WAIT_SECONDS) {
+         const stuck: string[] = [];
+@@ -119,9 +130,4 @@ export const SceneReadySystem: ISystemFactory = world => {
+       }
+
+-      if (!mapLoaded || !world.terrain) {
+-        report(MAP_SHARE * (1 - Math.exp(-waited * MAP_CREEP_PER_SECOND)));
+-        return;
+-      }
+-
+       let loaded = 0;
+       let expected = 0;
 diff --git a/src/ecs/systems/targetCycleSystem.ts b/src/ecs/systems/targetCycleSystem.ts
 index fbc34e98..5151597a 100644
 --- a/src/ecs/systems/targetCycleSystem.ts

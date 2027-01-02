@@ -12,6 +12,7 @@ export const blockCount = (size: number) => Math.max(1, Math.ceil(size / BLOCK))
 type Revision = {
   size: number;
   hashes: Uint8Array;
+  offset: number;
   plain?: Revision;
 };
 
@@ -36,7 +37,9 @@ export async function readUpdates(
       if (!Number.isSafeInteger(length) || length < 0) throw Error('Invalid asset size');
       const end = pos + blockCount(length) * DIGEST;
       if (end > size) throw Error('Truncated asset update index');
-      const entry = { size: length, hashes: bytes.subarray(pos, end), plain };
+      // Share the authenticated table instead of retaining one typed array
+      // view for every file and sidecar through the entire download.
+      const entry = { size: length, hashes: bytes, offset: pos, plain };
       revisions.set(path, entry);
       pos = end;
       return entry;
@@ -54,7 +57,7 @@ export async function readUpdates(
 }
 
 async function matches(blob: Blob, rev: Revision, i: number) {
-  const start = i * DIGEST;
+  const start = rev.offset + i * DIGEST;
   const sha = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
   for (let n = 0; n < DIGEST; n++) if (sha[n] !== rev.hashes[start + n]) return false;
   return true;
@@ -119,7 +122,7 @@ async function patch(
       return;
     }
     const part = await res.blob();
-    const sub = { size: end - start, hashes: rev.hashes.subarray(start / BLOCK * DIGEST) };
+    const sub = { size: end - start, hashes: rev.hashes, offset: rev.offset + start / BLOCK * DIGEST };
     if (!await valid(part, sub, signal)) return;
     pieces.push(old.slice(offset, start), part);
     offset = end;

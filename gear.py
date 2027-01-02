@@ -1,11 +1,11 @@
 """Build optional S6 equipment sets. Never quantize a vertex or modify a GLB."""
 from collections import defaultdict
 import gzip
-import json
 import re
 import struct
 
 from art import cache_paths, digest, finish_cache, publish, read_index
+from model_codec import compact, dictionary, document
 
 SLOTS = ('Helm', 'Armor', 'Pant', 'Glove', 'Boot')
 NAME = re.compile(r'((?:CW_|HDK_)?)(Helm|Armor|Pant|Glove|Boot)(Class|Male|ElfC?|Monk)([0-9]{2,3})\.glb')
@@ -19,24 +19,17 @@ def compress(data):
 
 def sections(raw):
     """Split along bufferViews. Keep the JSON, alignment and unused gaps verbatim."""
-    if len(raw) < 28:
+    parsed = document(raw)
+    if not parsed:
         return
-    magic, version, size, length, kind = struct.unpack_from('<4sIII4s', raw)
-    start = 28 + length
-    if (magic != b'glTF' or version != 2 or size != len(raw) or kind != b'JSON'
-            or length % 4 or start > size):
-        return
-    binary, kind = struct.unpack_from('<I4s', raw, start - 8)
-    if binary + start != size or kind != b'BIN\0':
-        return
+    doc, start = parsed
     try:
-        doc = json.loads(raw[20:start-8])
         images = {image.get('bufferView') for image in doc.get('images', [])}
         spans = []
         for i, view in enumerate(doc['bufferViews']):
             at, n, stride = view.get('byteOffset', 0), view['byteLength'], view.get('byteStride', 0)
             if (view.get('buffer') != 0 or any(type(x) is not int for x in (at, n, stride))
-                    or n < 1 or at < 0 or at + n > binary or len(spans) >= 64):
+                    or n < 1 or at < 0 or start + at + n > len(raw) or len(spans) >= 64):
                 return
             if i in images or not 24 <= stride <= 64 or n % stride:
                 stride = 0
@@ -52,7 +45,7 @@ def sections(raw):
             result.append((1, 0, raw[cursor:at]))
         result.append((kind, stride, raw[at:at+n]))
         cursor = at + n
-    if cursor < size:
+    if cursor < len(raw):
         result.append((1, 0, raw[cursor:]))
     return result
 
@@ -70,21 +63,11 @@ def split_header(header):
 
 def vertices(data, stride, relative=False):
     """Index identical rows, then group corresponding byte ranges for gzip."""
-    rows = {}
-    indices = []
-    for i in range(0, len(data), stride):
-        row = data[i:i+stride]
-        next_id = len(rows)
-        index = rows.setdefault(row, next_id)
-        # Zero introduces a row. Repeated rows tend to be nearby, even on
-        # meshes with thousands of distinct vertices.
-        indices.append(next_id - index if relative else index)
-    width = 1 if len(rows) <= (255 if relative else 256) else 2
-    if len(rows) * stride + len(indices) * width >= len(data):
+    result = dictionary((data[i:i+stride] for i in range(0, len(data), stride)), relative)
+    if not result or len(result[0]) * stride + len(result[1]) >= len(data):
         return len(data), data
-    packed = bytearray(struct.pack(f'<{len(indices)}{"B" if width == 1 else "H"}', *indices))
-    if relative and width == 2:
-        packed = packed[::2] + packed[1::2]
+    rows, ids = result
+    packed = bytearray(ids)
     # Group normal padding with the following attributes on S6 meshes.
     # Cuts are byte ranges only, so arbitrary layouts also round-trip.
     tail = 23 if relative else 24
@@ -96,14 +79,10 @@ def vertices(data, stride, relative=False):
     return spec, packed
 
 
-def encode(files, blocks, indexed, relative=False):
-    layout, payload = [], bytearray()
-    for _, stride, data in blocks:
-        spec, encoded = vertices(data, stride, relative) if indexed and stride else (len(data), data)
-        layout.append(spec)
-        payload.extend(encoded)
-    header = json.dumps([layout, files], separators=(',', ':')).encode()
-    raw = LENGTH.pack(len(header)) + header + payload
+def encode(files, parts):
+    layout, payload = zip(*parts)
+    header = compact([layout, files])
+    raw = LENGTH.pack(len(header)) + header + b''.join(payload)
     if len(raw) <= LIMIT:
         return compress(raw), len(raw)
 
@@ -117,15 +96,20 @@ def candidates(originals, relative):
             return
         recipes[name] = size, sha, pieces
         blocks.update(dict.fromkeys(pieces))
-    if len(blocks) > 256:
+    if not blocks or len(blocks) > 256:
         return
     ordered = sorted(blocks, key=lambda p: p[0])
     ids = {block: i for i, block in enumerate(ordered)}
     files = {name: [size, sha, [ids[p] for p in pieces]]
              for name, (size, sha, pieces) in recipes.items()}
     if not relative:
-        yield encode(files, ordered, False)
-    yield encode(files, ordered, True, relative)
+        yield encode(files, [(len(data), data) for _, _, data in ordered])
+    indexed = [vertices(data, stride, relative) if stride else (len(data), data)
+               for _, stride, data in ordered]
+    # If every row remained literal the first trial was already identical.
+    # Relative mode has its own split header, so always test that candidate.
+    if relative or any(isinstance(layout, list) for layout, _ in indexed):
+        yield encode(files, indexed)
 
 
 def build_group(paths):
@@ -141,18 +125,18 @@ def build_group(paths):
         costs[slot] = len(compress(raw))
         originals[path.name] = (len(raw), digest(raw), pieces)
     # Always include both old layouts. A new layout must beat their gzip cost.
-    choices = [trial for relative in (False, True) for trial in candidates(originals, relative) if trial]
-    if choices:
-        data, size = min(choices, key=lambda choice: len(choice[0]))
-        if len(data) + 512 < sum(costs):
-            # Report only complete WebP blocks present in a published pack.
-            images = {digest(block)[:32] for _, _, pieces in originals.values()
-                      for kind, _, block in pieces if kind == 3 and 2048 <= len(block) <= 256 * 1024
-                      and block[:4] == b'RIFF' and block[8:12] == b'WEBP'
-                      and block[12:16] in (b'VP8 ', b'VP8L', b'VP8X')
-                      and LENGTH.unpack_from(block, 16)[0] <= len(block) - 20
-                      and LENGTH.unpack_from(block, 4)[0] == len(block) - 8}
-            return data, size, costs, images
+    choices = (trial for relative in (False, True) for trial in candidates(originals, relative) if trial)
+    selected = min(choices, key=lambda choice: len(choice[0]), default=None)
+    if not selected or len(selected[0]) + 512 >= sum(costs):
+        return
+    # Report only complete WebP blocks present in a published pack.
+    images = {digest(block)[:32] for _, _, pieces in originals.values()
+              for kind, _, block in pieces if kind == 3 and 2048 <= len(block) <= 256 * 1024
+              and block[:4] == b'RIFF' and block[8:12] == b'WEBP'
+              and block[12:16] in (b'VP8 ', b'VP8L', b'VP8X')
+              and LENGTH.unpack_from(block, 16)[0] <= len(block) - 20
+              and LENGTH.unpack_from(block, 4)[0] == len(block) - 8}
+    return (*selected, costs, images)
 
 
 def pack_gear(client, *, isolated=False, exclude=frozenset()):
@@ -189,7 +173,7 @@ def pack_gear(client, *, isolated=False, exclude=frozenset()):
         if re.fullmatch(r'(?:CW_|HDK_)?(?:Class|Male|ElfC?|Monk)\.json', name):
             indexes.setdefault(name[:-5], {})
     for family, index in indexes.items():
-        data = json.dumps(index, separators=(',', ':')).encode()
+        data = compact(index)
         name = family + '.json'
         publish(dest / name, data)
         active[name] = 1

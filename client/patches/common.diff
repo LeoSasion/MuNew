@@ -1068,25 +1068,26 @@ index 70f24ef5..9a90ab82 100644
  }
 
 diff --git a/src/common/modelLoader.ts b/src/common/modelLoader.ts
-index 351fae0b..691d185e 100644
+index 351fae0b..50474ac2 100644
 --- a/src/common/modelLoader.ts
 +++ b/src/common/modelLoader.ts
-@@ -14,4 +14,8 @@ import {
+@@ -14,4 +14,9 @@ import {
    type Node,
  } from '../libs/babylon/exports';
++import { ActorCache } from './actorCache';
 +import { rememberModel } from './downloadProfiles';
 +import { sharedGear } from './sharedGear';
 +import { sharedModel, sharedModelsEnabled } from './sharedModels';
 +import { loadRig, attachRig } from './playerRig';
  import type { World } from '../ecs/world';
  import { BMD, BMDReader } from './BMD';
-@@ -21,4 +25,5 @@ import {
+@@ -21,4 +26,5 @@ import {
    plainBytes,
    sidecarFailed,
 +  sidecarsAvailable,
  } from './compressedAssets';
  import { resolveUrlToDataFolder } from './resolveUrlToDataFolder';
-@@ -61,14 +66,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
+@@ -61,14 +67,12 @@ export async function loadBMD(filePath: string): Promise<BMD> {
    const dir = filePath.split('/').slice(0, -1).join('/') + '/';
 
 -  cache[filePath] = new Promise(async r => {
@@ -1108,13 +1109,14 @@ index 351fae0b..691d185e 100644
 +  return pending;
  }
 
-@@ -85,8 +88,31 @@ type MaterialArgs = readonly [
+@@ -85,8 +89,33 @@ type MaterialArgs = readonly [
  ];
 
 -const materialsCache: Map<string, ItemMaterial> = new Map();
 +// Babylon resources and pending parses belong to their creating scene.
 +// The prefix keeps scroll variants distinct without a second material cache.
 +class ModelResources {
++  readonly actors = new ActorCache();
 +  readonly materials = new Map<string, ItemMaterial>();
 +  readonly textures = new Map<string, Map<string, Texture>>();
 +  readonly containers = new Map<string, Promise<AssetContainer>>();
@@ -1129,6 +1131,7 @@ index 351fae0b..691d185e 100644
 +    resources.set(scene, entry);
 +    scene.onDisposeObservable.addOnce(() => {
 +      resources.delete(scene);
++      entry!.actors.clear();
 +      entry!.containers.clear();
 +      entry!.textures.clear();
 +      entry!.materials.clear();
@@ -1142,7 +1145,7 @@ index 351fae0b..691d185e 100644
 +const materialArgs = new WeakMap<ItemMaterial, MaterialArgs>();
 
  /** Babylon `Material.MATERIAL_ALPHATESTANDBLEND`. */
-@@ -115,5 +141,7 @@ export function getMaterial(
+@@ -115,5 +144,7 @@ export function getMaterial(
    }${flatLit ? '_flat' : ''}${pbr ? '_pbr' : ''}`;
 
 -  if (materialsCache.has(name)) return materialsCache.get(name)!;
@@ -1151,21 +1154,21 @@ index 351fae0b..691d185e 100644
 +  if (cached) return cached;
 
    let material: ItemMaterial;
-@@ -186,5 +214,5 @@ export function getMaterial(
+@@ -186,5 +217,5 @@ export function getMaterial(
 
  /**
 - * The scrolling variants, kept in their own cache and deliberately **not**
 + * The scrolling variants, keyed separately and deliberately **not**
   * shared with `getMaterial`.
   *
-@@ -198,6 +226,4 @@ export function getMaterial(
+@@ -198,6 +229,4 @@ export function getMaterial(
   * what it was.
   */
 -const scrollMaterialsCache: Map<string, ItemMaterial> = new Map();
 -
  export function getScrollMaterial(
    scene: Scene,
-@@ -212,5 +238,6 @@ export function getScrollMaterial(
+@@ -212,5 +241,6 @@ export function getScrollMaterial(
    }${flatLit ? '_flat' : ''}`;
 
 -  const cached = scrollMaterialsCache.get(name);
@@ -1173,14 +1176,20 @@ index 351fae0b..691d185e 100644
 +  const cached = materialsCache.get(name);
    if (cached) return cached;
 
-@@ -245,5 +272,5 @@ export function getScrollMaterial(
+@@ -245,5 +275,5 @@ export function getScrollMaterial(
    material.freeze();
 
 -  scrollMaterialsCache.set(name, material);
 +  materialsCache.set(name, material);
 
    // Deliberately not in `materialArgs`: a quality flip must not re-resolve
-@@ -363,15 +390,7 @@ export function syncMaterialQuality(scene: Scene): void {
+@@ -360,18 +390,13 @@ export function syncMaterialQuality(scene: Scene): void {
+       mesh.metadata?.characterAsset === true
+     );
++    // Replacing the material invalidates its draw cache in Babylon. Retained
++    // frozen materials still need a fresh skinning effect on a tier change.
+     if (mesh.material !== material) mesh.material = material;
++    else if (mesh.skeleton) mesh.resetDrawCache();
    }
 
 -  syncTextureFiltering();
@@ -1197,7 +1206,7 @@ index 351fae0b..691d185e 100644
 -
  /**
   * The model textures' samplers follow the lighting tier (`textureFiltering`).
-@@ -386,11 +405,12 @@ function applyTextureFiltering(texture: Texture): void {
+@@ -386,11 +411,12 @@ function applyTextureFiltering(texture: Texture): void {
  }
 
 -function syncTextureFiltering(): void {
@@ -1213,7 +1222,7 @@ index 351fae0b..691d185e 100644
 +  const texturesCache = resourcesFor(scene).textures;
    let byName = texturesCache.get(filePath);
 
-@@ -422,7 +442,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
+@@ -422,7 +448,7 @@ function getTexture(filePath: string, key: string, fallback: Texture) {
   * being rebuilt.
   */
 -export async function syncTexturePack(): Promise<void> {
@@ -1223,7 +1232,7 @@ index 351fae0b..691d185e 100644
 +  for (const byName of resourcesFor(scene).textures.values()) {
      for (const texture of byName.values()) all.push(texture);
    }
-@@ -437,26 +457,4 @@ export type LoadedModel = {
+@@ -437,26 +463,4 @@ export type LoadedModel = {
  };
 
 -/**
@@ -1250,22 +1259,38 @@ index 351fae0b..691d185e 100644
 -
  /**
   * Per-file preparation: everything that used to run inside the per-instance
-@@ -497,4 +495,5 @@ function prepareMeshes(
+@@ -497,4 +501,5 @@ function prepareMeshes(
      if (m && !!m._albedoTexture) {
        const cached = getTexture(
 +        scene,
          filePath,
          m._albedoTexture.name,
-@@ -579,4 +578,8 @@ async function loadContainerBytes(
+@@ -570,7 +575,7 @@ function prepareMeshes(
+  * The bytes of one GLB, taken through the asset transport so the build's gzip
+  * sidecar is used when there is one (`common/compressedAssets.ts`), then
+- * handed to Babylon as a file rather than a URL. These GLBs carry their own
+- * textures, so nothing is resolved against the root URL and the loader only
+- * needs the name for its `.glb` extension.
++ * handed to Babylon as a file. Even embedded textures use the root URL
++ * as part of the image cache key. Keep it across all transports so two
++ * maps with an Object98.glb cannot pick up each other's artwork.
+  */
+ async function loadContainerBytes(
+@@ -579,7 +584,12 @@ async function loadContainerBytes(
    scene: Scene
  ): Promise<AssetContainer> {
 +  if (fileName === 'player.glb') {
 +    const template = await loadRig(filePath, scene);
 +    if (template) return template;
 +  }
++  const directory = filePath.substring(0, filePath.length - fileName.length);
    const parse = (bytes: Uint8Array) =>
      SceneLoader.LoadAssetContainerAsync(
-@@ -588,4 +591,17 @@ async function loadContainerBytes(
+-      '',
++      directory,
+       new File([bytes as BlobPart], fileName, { type: 'model/gltf-binary' }),
+       scene,
+@@ -588,4 +598,17 @@ async function loadContainerBytes(
      );
 
 +  const packed = sharedGear(filePath) ??
@@ -1283,13 +1308,17 @@ index 351fae0b..691d185e 100644
 +  }
    const { bytes, fromSidecar } = await fetchAsset(filePath);
 
-@@ -609,4 +625,5 @@ function loadContainer(
+@@ -609,33 +632,52 @@ function loadContainer(
    characterAsset: boolean
  ): Promise<AssetContainer> {
-+  const { containers: containersCache, textures } = resourcesFor(scene);
++  const { containers: containersCache, textures, actors } = resourcesFor(scene);
    const cached = containersCache.get(filePath);
-   if (cached) return cached;
-@@ -614,28 +631,42 @@ function loadContainer(
+-  if (cached) return cached;
++  if (cached) {
++    actors.touch(filePath);
++    return cached;
++  }
+
    const pending = loadContainerBytes(filePath, fileName, scene)
      .then(container => {
 -      prepareMeshes(
@@ -1333,6 +1362,7 @@ index 351fae0b..691d185e 100644
 +          if (group.isStarted) group.stop(true);
 +        }
 +
++        actors.parsed(filePath, container);
 +        return container;
 +      } catch (error) {
 +        container.dispose();
@@ -1352,7 +1382,7 @@ index 351fae0b..691d185e 100644
 +      }
        throw error;
      });
-@@ -718,32 +749,4 @@ export async function loadGLTF(
+@@ -718,32 +760,4 @@ export async function loadGLTF(
    const scene = world.scene;
 
 -  if (!USE_MODEL_CONTAINER_CACHE) {
@@ -1385,7 +1415,13 @@ index 351fae0b..691d185e 100644
 -
    const container = await loadContainer(filePath, scene, fileName, characterAsset);
 
-@@ -764,4 +767,9 @@ export async function loadGLTF(
+@@ -756,4 +770,5 @@ export async function loadGLTF(
+
+   const root = entries.rootNodes[0] as AbstractMesh;
++  resourcesFor(scene).actors.retain(filePath, root);
+   root.name = fileName;
+
+@@ -764,4 +779,9 @@ export async function loadGLTF(
    for (const mesh of root.getChildMeshes(false)) {
      mesh.metadata = { ...mesh.metadata };
 +    // Babylon populates a private CPU pick array when cloning. Rigid clones
@@ -1395,7 +1431,7 @@ index 351fae0b..691d185e 100644
 +    }
    }
 
-@@ -777,5 +785,6 @@ export async function loadGLTF(
+@@ -777,5 +797,6 @@ export async function loadGLTF(
    // the raw, tilted BMD orientation. Instantiated clones do not inherit the
    // auto-play, so reproduce it here.
 -  const first = entries.animationGroups[0];
@@ -1403,7 +1439,7 @@ index 351fae0b..691d185e 100644
 +  const first = animationGroups[0];
 
    if (first) {
-@@ -787,8 +796,9 @@ export async function loadGLTF(
+@@ -787,8 +808,9 @@ export async function loadGLTF(
    }
 
 +  if (world.playerEntity) rememberModel(filePath);
@@ -1414,33 +1450,49 @@ index 351fae0b..691d185e 100644
 +    animationGroups,
    };
  }
-@@ -796,5 +806,4 @@ export async function loadGLTF(
+@@ -796,5 +818,4 @@ export async function loadGLTF(
  /** Fetch and parse a GLB into the cache without placing a clone, so a later `loadGLTF` of it is not late. */
  export function warmGLTF(filePath: string, world: World): Promise<void> {
 -  if (!USE_MODEL_CONTAINER_CACHE) return Promise.resolve();
    const characterAsset = isCharacterAsset(filePath);
    const path = resolveUrlToDataFolder(filePath);
-@@ -813,5 +822,6 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
+@@ -813,7 +834,9 @@ export function warmGLTF(filePath: string, world: World): Promise<void> {
   * `Item/`, `Npc/`) are never passed here.
   */
 -export function evictContainers(pathPrefix: string): void {
 +export function evictContainers(scene: Scene, pathPrefix: string): void {
-+  const { containers: containersCache, textures: texturesCache } = resourcesFor(scene);
++  const { containers: containersCache, textures: texturesCache, actors } = resourcesFor(scene);
    for (const [key, pending] of containersCache) {
      if (!key.includes(pathPrefix)) continue;
++    actors.forget(key);
+     containersCache.delete(key);
+     // `AssetContainer.dispose` disposes the container's textures, so the
+@@ -829,2 +852,11 @@ export function evictContainers(pathPrefix: string): void {
+   }
+ }
++
++/** Called once after the map's entities and temporary effects have released their roots. */
++export function trimActorModels(scene: Scene): void {
++  const entry = resources.get(scene);
++  entry?.actors.sweep(key => {
++    entry.containers.delete(key);
++    entry.textures.delete(key);
++  });
++}
 diff --git a/src/common/modelObject.ts b/src/common/modelObject.ts
-index 067254db..70fa83fb 100644
+index 067254db..0b9172cd 100644
 --- a/src/common/modelObject.ts
 +++ b/src/common/modelObject.ts
-@@ -46,4 +46,7 @@ import { BlendState } from './objects/enum';
+@@ -46,4 +46,8 @@ import { BlendState } from './objects/enum';
  // the monster classes that extend this one (B14, see `storeRef.ts`).
  import { storeRef } from './storeRef';
 +import { extendByPosedLocalBounds, extendBySkinnedBounds, vertexDataKey } from './skinnedBounds';
 +export { extendByPosedLocalBounds } from './skinnedBounds';
++import { bindClips, loadedClips } from './rigClips';
 +import { cacheStaticPose } from './staticPose';
  import { settleStillAnimations } from './staticClips';
  import { requestGlowProbe } from '../scenes/sceneLook';
-@@ -74,169 +77,9 @@ type Int = number;
+@@ -74,169 +78,9 @@ type Int = number;
  const EmptyBone = Matrix.Identity();
  const EmptyMatrix = Matrix.Identity();
 -const tmpMatrix = Matrix.Identity();
@@ -1610,14 +1662,70 @@ index 067254db..70fa83fb 100644
 -
  /** Frames over which a freshly loaded skinned mesh's culling box is grown. */
  const SKINNED_BOUNDS_FRAMES = 60;
-@@ -379,5 +222,5 @@ export type BodyShine = {
+@@ -379,5 +223,5 @@ export type BodyShine = {
  };
 
 -function disposeGltf(gltf: {
 +export function disposeGltf(gltf: {
    mesh: AbstractMesh;
    skeleton?: Skeleton | null;
-@@ -1227,9 +1070,11 @@ export class ModelObject {
+@@ -386,5 +230,5 @@ function disposeGltf(gltf: {
+   gltf.mesh.dispose(false, false);
+   gltf.skeleton?.dispose();
+-  gltf.animationGroups.forEach(group => {
++  loadedClips(gltf.animationGroups).forEach(group => {
+     group.dispose();
+   });
+@@ -522,4 +366,6 @@ export class ModelObject {
+   /** Babylon speedRatio that advances `AnimationSpeed` keys per 25 Hz tick for an action. */
+   speedRatioFor(actionIndex: number): number {
++    // A caller can ask for timing before playing a sidecar action.
++    if (!this._bakedKeyDt.has(actionIndex)) void this.gltf?.animationGroups[actionIndex];
+     const keyDt = this._bakedKeyDt.get(actionIndex) ?? 1 / 24;
+     return this.AnimationSpeed * PLAY_SPEED_TO_RATIO * 24 * keyDt;
+@@ -737,5 +583,5 @@ export class ModelObject {
+       if (!this._partPoseActive) return;
+       this._partPoseActive = false;
+-      for (const group of groups) {
++      for (const group of loadedClips(groups)) {
+         if (group.isStarted) group.stop(true);
+       }
+@@ -749,5 +595,5 @@ export class ModelObject {
+
+     this._partPoseActive = true;
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (group.isStarted) group.stop(true);
+     }
+@@ -995,5 +841,5 @@ export class ModelObject {
+     }
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (!group.isStarted) continue;
+       if (paused) group.pause();
+@@ -1077,5 +923,5 @@ export class ModelObject {
+
+     if (oldGltf && oldGltf !== gltf) {
+-      oldGltf.mesh.dispose();
++      disposeGltf(oldGltf);
+     }
+
+@@ -1103,5 +949,5 @@ export class ModelObject {
+           // driving its own bone nodes, which nothing reads any more - one
+           // Animatable per bone per armour piece, on every character.
+-          for (const group of gltf.animationGroups) {
++          for (const group of loadedClips(gltf.animationGroups)) {
+             if (group.isStarted) group.stop(true);
+           }
+@@ -1113,5 +959,5 @@ export class ModelObject {
+     this._lastRealFrame.clear();
+     this._keyFrameStep.clear();
+-    gltf.animationGroups.forEach((group, index) => {
++    bindClips(gltf.animationGroups, (group, index) => {
+       const anim = group.targetedAnimations[0]?.animation;
+       const keys = anim?.getKeys();
+@@ -1227,9 +1073,11 @@ export class ModelObject {
 
      this.setStaticCaster(true);
 -
@@ -1633,6 +1741,31 @@ index 067254db..70fa83fb 100644
 +      });
      }
    }
+@@ -1257,5 +1105,5 @@ export class ModelObject {
+     if (!groups) return;
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (!group.isStarted) continue;
+
+@@ -1285,5 +1133,5 @@ export class ModelObject {
+     if (!groups?.length) return;
+
+-    for (const group of groups) {
++    for (const group of loadedClips(groups)) {
+       if (group.isStarted) group.stop(true);
+     }
+@@ -1929,9 +1777,5 @@ export class ModelObject {
+
+     if (this.gltf) {
+-      this.gltf.mesh.dispose(false, false);
+-      this.gltf.skeleton?.dispose();
+-      this.gltf.animationGroups.forEach(group => {
+-        group.dispose();
+-      });
++      disposeGltf(this.gltf);
+       this.gltf = null;
+     }
 diff --git a/src/common/objectShadow.ts b/src/common/objectShadow.ts
 index 4bf9fd44..0a558a2b 100644
 --- a/src/common/objectShadow.ts
@@ -1915,7 +2048,7 @@ index 75a9e512..a4f7b918 100644
  }
 
 diff --git a/src/common/playerObject.ts b/src/common/playerObject.ts
-index e66b1b94..87a84936 100644
+index e66b1b9..9ffb633 100644
 --- a/src/common/playerObject.ts
 +++ b/src/common/playerObject.ts
 @@ -5,9 +5,12 @@ import {
@@ -1957,7 +2090,25 @@ index e66b1b94..87a84936 100644
 +
  export class PlayerObject extends ModelObject {
    /**
-@@ -291,6 +313,10 @@ export class PlayerObject extends ModelObject {
+@@ -92,6 +114,4 @@ export class PlayerObject extends ModelObject {
+     );
+
+-    this.CurrentAction = PlayerAction.PLAYER_SKILL_INFERNO;
+-
+     this.HelmMask = new ModelObject(scene, this.node);
+     this.Helm = new ModelObject(scene, this.node);
+@@ -202,5 +222,9 @@ export class PlayerObject extends ModelObject {
+     await super.init(world, entity);
+
+-    this.load(await loadGLTF('Player/player.glb', world));
++    const rig = await loadGLTF('Player/player.glb', world);
++    // loadGLTF starts clip zero on every fresh clone, including a reload.
++    // playAction must stop that clip on the first transition.
++    this.CurrentAction = 0;
++    this.load(rig);
+     this.Ready = false;
+     await this.updateBodyPartClassesAsync();
+@@ -291,6 +315,10 @@ export class PlayerObject extends ModelObject {
      const seq = ++this.Pet.loadSeq;
      const gltf = await loadGLTF(spec.model, Store.world!);
 -    if (seq !== this.Pet.loadSeq) return;
@@ -1969,7 +2120,7 @@ index e66b1b94..87a84936 100644
 +    if (this.Pet.gltf !== gltf) return;
 
      for (const mesh of this.Pet.getMeshes(true)) {
-@@ -454,8 +480,29 @@ export class PlayerObject extends ModelObject {
+@@ -454,8 +482,29 @@ export class PlayerObject extends ModelObject {
      this.PartsPending++;
      try {
 -      const gltf = await loadGLTF(dir + modelPath, Store.world!);
@@ -4229,42 +4380,6 @@ index b30009f7..42f2142f 100644
 +    expect(pf.generateString()).toBe('1'.repeat(30));
 +  }
 +});
-diff --git a/src/store.ts b/src/store.ts
-index ac65cd9a..40e9e44a 100644
---- a/src/store.ts
-+++ b/src/store.ts
-@@ -64,4 +64,5 @@ import { NetStats } from './common/netStats';
- import { ServerAccounts } from './common/serverAccounts';
- import { createSocket } from './libs/sockets/createSocket';
-+import { devQuery } from './common/devSeams';
- import { ensureActiveVersion, gameVersion } from './version';
- import {
-@@ -1183,5 +1184,9 @@ export const Store = new (class _Store {
-
-     const map = offlineMapFromUrl();
--    const cls = offlineClassFromUrl() ?? CharacterClassNumber.DarkKnight;
-+    // Dev-only fitting room. A missing or invalid level leaves the demo alone.
-+    const level = gameVersion.id === 'season6' ? devQuery('darkSoul') : null;
-+    const darkSoul = level !== null && /^(?:[0-9]|1[0-5])$/.test(level);
-+    const cls = offlineClassFromUrl() ??
-+      (darkSoul ? CharacterClassNumber.SoulMaster : CharacterClassNumber.DarkKnight);
-
-     // Keep the query: a dev-server reload must land on the same map.
-@@ -1198,5 +1203,13 @@ export const Store = new (class _Store {
-       bare = false;
-     }
--    if (!bare) this.setTestItems();
-+    if (darkSoul) {
-+      const items = this.playerData.items;
-+      const piece = (group: number) => ({ group, num: 22, lvl: Number(level) });
-+      items[InventoryConstants.HelmSlot] = piece(ItemGroups.Helm);
-+      items[InventoryConstants.ArmorSlot] = piece(ItemGroups.Armor);
-+      items[InventoryConstants.PantsSlot] = piece(ItemGroups.Pants);
-+      items[InventoryConstants.GlovesSlot] = piece(ItemGroups.Gloves);
-+      items[InventoryConstants.BootsSlot] = piece(ItemGroups.Boots);
-+    } else if (!bare) this.setTestItems();
-     applyOfflineHandOverrides(this.playerData.items);
-
 diff --git a/src/common/pbrMaps.ts b/src/common/pbrMaps.ts
 index d4a5d54b..646e43da 100644
 --- a/src/common/pbrMaps.ts

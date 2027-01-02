@@ -69,12 +69,11 @@ const FORCE_HEIGHT = cm(130);
 /** BITMAP_PIERCING sub0 lays 30 tails 20 cm apart straight ahead on its first tick (ZzzEffectJoint.cpp:6492-6505). */
 const PIERCING_LENGTH = cm(29 * 20);
 
-/** One BITMAP_PIERCING sub0: a static Piercing.jpg streak from `p` along `f`, width 70-109 cm, x1/1.4 a tick, LT 10. */
-function piercingStreak(p: Vector3, f: Vector3, c: SkillContext): void {
-  const far = new Vector3(p.x + f.x * PIERCING_LENGTH, p.y, p.z + f.z * PIERCING_LENGTH);
+/** One BITMAP_PIERCING sub0: a static Piercing.jpg streak from `p` to `far`, width 70-109 cm, x1/1.4 a tick, LT 10. */
+function piercingStreak(p: Vector3, far: Vector3, c: SkillContext): void {
   // U runs from the caster (0) to the far end (1), the original's (NumTails - j) / (MaxTails - 1).
   effects.spawn('joint', c.scene, far, {
-    to: p.clone(),
+    to: p,
     jitter: 0,
     segments: 2,
     width: cm(70 + randInt(40)),
@@ -85,25 +84,25 @@ function piercingStreak(p: Vector3, f: Vector3, c: SkillContext): void {
   });
 }
 
+/** Direction[1] from -60 by +12 a tick to 0: the lance is 48, 36, 24, 12 cm on after `n` moves, then held 1.2 m out. */
+const forceReach = (n: number): number => (n >= 4 ? cm(120) : cm(60 * n - 6 * n * (n + 1)));
+
 /**
  * Force / Force Wave at the strike (ZzzCharacter.cpp:5056-5063), all at the caster: 2x MODEL_WAVES sub1
  * (ZzzEffect.cpp:3207-3222), each laying 2 BITMAP_PIERCING streaks before its ±50 cm jitter, then
  * MODEL_PIERCING2 (:3248-3264) easing 1.2 m forward and dropping a MODEL_WAVES sub2 a tick for 5 ticks
  * (MoveHandlers.cpp:5360-5396). Vertical rings facing the heading, depth-tested, near white.
+ * The sub1 rings fade by a per-tick BlendMeshLight divisor of 1.5 in the original.
  */
-const force: Step = (_at, c) => forceParts(c, 1.5);
-
-/** Direction[1] from -60 by +12 a tick to 0: the lance is 48, 36, 24, 12 cm on after `n` moves, then held 1.2 m out. */
-const forceReach = (n: number): number => (n >= 4 ? cm(120) : cm(60 * n - 6 * n * (n + 1)));
-
-/** Force's parts; `ringFade` is the sub1 rings' per-tick BlendMeshLight divisor (1.5 in the original). */
-function forceParts(c: SkillContext, ringFade: number): void {
+const forceOf = (skill?: number): Step => (_at, c) => {
+  const ringFade = skill === undefined ? 1.5 : FORCE_RING_FADE;
   const yaw = yawDegrees(c);
   const f = facing(c);
   const p = entityPos(c.caster, FORCE_HEIGHT, new Vector3());
+  const far = new Vector3(p.x + f.x * PIERCING_LENGTH, p.y, p.z + f.z * PIERCING_LENGTH);
   for (let i = 0; i < 2; i++) {
-    piercingStreak(p, f, c);
-    piercingStreak(p, f, c);
+    piercingStreak(p, far, c);
+    piercingStreak(p, far, c);
     const s0 = 0.1 + randInt(50) / 100;
     const q = new Vector3(p.x + cm(randInt(100) - 50), p.y, p.z + cm(randInt(100) - 50));
     effects.spawn('model', c.scene, q, {
@@ -116,15 +115,16 @@ function forceParts(c: SkillContext, ringFade: number): void {
     });
   }
   const t0 = fxNow();
+  const follow: PointSource = out => {
+    const d = forceReach(movesAt(fxNow() - t0));
+    return out.set(p.x + f.x * d, p.y, p.z + f.z * d);
+  };
   effects.spawn('model', c.scene, p, {
     model: MODEL.piercing2,
     seconds: ticks(9),
     scale: 2,
     angle: [0, 0, yaw],
-    follow: out => {
-      const d = forceReach(movesAt(fxNow() - t0));
-      return out.set(p.x + f.x * d, p.y, p.z + f.z * d);
-    },
+    follow,
     intensity: t => Math.pow(1.6, -Math.min(5, movesAt(t))),
     fadeTail: 0,
   });
@@ -144,7 +144,8 @@ function forceParts(c: SkillContext, ringFade: number): void {
       })
     );
   }
-}
+  if (skill !== undefined) lightForce(c, skill, p, f, follow);
+};
 
 /** Fire Burst's origin: bone 0 + (40, 0, 10) cm in its frame (ZzzCharacter.cpp:5071-5072). */
 const FIRE_BURST_LOCAL = new Vector3(cm(40), 0, cm(10));
@@ -171,7 +172,8 @@ function hummingDir(heading: [number, number, number], pos: Vector3, aim: Vector
   heading[0] = turnToward(heading[0], 360 - (Math.atan2(aim.y - pos.y, Math.hypot(dx, dz)) * 180) / Math.PI, turn);
   const pitch = (heading[0] * Math.PI) / 180;
   const yaw = (heading[2] * Math.PI) / 180;
-  return dir.set(Math.cos(pitch) * Math.sin(yaw), -Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw));
+  const horizontal = Math.cos(pitch);
+  return dir.set(horizontal * Math.sin(yaw), -Math.sin(pitch), -horizontal * Math.cos(yaw));
 }
 /** `to->BoundingBoxMax[2]`: 120 cm on a player (ZzzCharacter.cpp:11798); a monster's from its model's bounds. */
 function targetTop(e: Entity): number {
@@ -269,25 +271,6 @@ function pierDart(c: SkillContext, target: Entity, from: Vector3, yaw: number, a
   return pos;
 }
 
-/**
- * Fire Burst at the strike (ZzzCharacter.cpp:5064-5085): 3 homing darts from bone 0 + (40, 0, 10) at
- * yaw +90 / 0 / -90, the first aimed at the target's BoundingBoxMax z and the others at half of it, plus
- * 2 MODEL_DARKLORD_SKILL cards there, Light (1, 0.6, 0.3), Scale 0.2, LT 10, turned (45, ±45, 0) in the
- * world (ZzzEffect.cpp:3449-3470). Nothing lands on the target.
- */
-const fireBurst: Step = (_at, c) => {
-  const target = c.target!;
-  const o = boneLocalPos(c.caster, 0, FIRE_BURST_LOCAL, new Vector3(), 1);
-  const yaw = yawDegrees(c);
-  const top = targetTop(target);
-  pierDart(c, target, o, yaw + 90, top);
-  pierDart(c, target, o, yaw, top / 2);
-  pierDart(c, target, o, yaw - 90, top / 2);
-  for (const tilt of [45, -45]) {
-    effects.spawn('model', c.scene, o, { model: MODEL.darkLordSkill, seconds: ticks(9), scale: 0.2, colour: [1, 0.6, 0.3], angle: [45, tilt, 0], fadeTail: 0 });
-  }
-};
-
 // Enhanced and Ultra: the same parts, with the glow, sparks, ground contact and light the graded frame needs.
 
 /** `strikeKey` for a graded look that lights itself: the row's key is taken at the packet, before another skill is dispatched. */
@@ -305,22 +288,15 @@ const FORCE_SPARKS = 12;
  * Force on the graded tiers: the original's parts, plus a star flash where the lance leaves, a hot point
  * riding its head, sparks thrown down the streaks, a shock ring and dust at the feet, and the strike light.
  */
-const forceGraded = (skill: number): Step => (_at, c) => {
-  forceParts(c, FORCE_RING_FADE);
-  const f = facing(c);
-  const p = entityPos(c.caster, FORCE_HEIGHT, new Vector3());
+function lightForce(c: SkillContext, skill: number, p: Vector3, f: Vector3, follow: PointSource): void {
   const feet = entityPos(c.caster, 0, new Vector3());
   effects.spawn('sprite', c.scene, p, { texture: TEX.impact, colour: FORCE_TINT, size: 1.7, seconds: ticks(6), growFrom: 0.5, grow: 1.2, fadeTail: 0.75 });
-  const t0 = fxNow();
   effects.spawn('sprite', c.scene, p, {
     texture: TEX.flare,
     colour: FORCE_SPARK,
     size: 0.8,
     seconds: ticks(9),
-    follow: out => {
-      const d = forceReach(movesAt(fxNow() - t0));
-      return out.set(p.x + f.x * d, p.y, p.z + f.z * d);
-    },
+    follow,
     fadeTail: 0.6,
   });
   for (let i = 0; i < FORCE_SPARKS; i++) {
@@ -342,7 +318,7 @@ const forceGraded = (skill: number): Step => (_at, c) => {
   effects.spawn('particles', c.scene, feet, { recipe: DUST, count: 5 });
   // The light stands over the middle of the art: the rings round the caster and the streaks 5.8 m ahead.
   lighting.skillStrike(c.scene, skill, { position: { x: p.x + f.x * 1.5, y: p.y, z: p.z + f.z * 1.5 } });
-};
+}
 
 /** Fire Burst on the graded tiers: puffs, head glow and embers (`pierDart`). */
 interface PierLook {
@@ -371,19 +347,25 @@ const DART_EMBERS: ParticleRecipe = {
   spin: 4,
   capacity: 256,
 };
-const fireBurstGraded = (skill: number): Step => (_at, c) => {
+/**
+ * Fire Burst at the strike (ZzzCharacter.cpp:5064-5085): 3 homing darts from bone 0 + (40, 0, 10) at
+ * yaw +90 / 0 / -90, the first aimed at the target's BoundingBoxMax z and the others at half of it, plus
+ * 2 MODEL_DARKLORD_SKILL cards there, Light (1, 0.6, 0.3), Scale 0.2, LT 10, turned (45, ±45, 0) in the
+ * world (ZzzEffect.cpp:3449-3470). Nothing lands on the target.
+ */
+const fireBurstOf = (skill?: number): Step => (_at, c) => {
   const target = c.target!;
   const o = boneLocalPos(c.caster, 0, FIRE_BURST_LOCAL, new Vector3(), 1);
   const yaw = yawDegrees(c);
   const top = targetTop(target);
-  const darts = [
-    pierDart(c, target, o, yaw + 90, top, PIER_LOOK),
-    pierDart(c, target, o, yaw, top / 2, PIER_LOOK),
-    pierDart(c, target, o, yaw - 90, top / 2, PIER_LOOK),
-  ];
+  const look = skill === undefined ? undefined : PIER_LOOK;
+  const left = pierDart(c, target, o, yaw + 90, top, look);
+  const middle = pierDart(c, target, o, yaw, top / 2, look);
+  const right = pierDart(c, target, o, yaw - 90, top / 2, look);
   for (const tilt of [45, -45]) {
     effects.spawn('model', c.scene, o, { model: MODEL.darkLordSkill, seconds: ticks(9), scale: 0.2, colour: [1, 0.6, 0.3], angle: [45, tilt, 0], fadeTail: 0 });
   }
+  if (skill === undefined) return;
   effects.spawn('sprite', c.scene, o, { texture: TEX.impact, colour: [1, 0.6, 0.3], size: 1.2, seconds: ticks(5), growFrom: 0.5, fadeTail: 0.7 });
   effects.spawn('particles', c.scene, o, { recipe: DART_EMBERS, count: 10 });
   // One light carried by the three darts: it starts on the cards at the caster and whirls in with them.
@@ -391,9 +373,9 @@ const fireBurstGraded = (skill: number): Step => (_at, c) => {
   lighting.skillStrike(c.scene, skill, {
     position: centre,
     follow: out => {
-      out.x = (darts[0].x + darts[1].x + darts[2].x) / 3;
-      out.y = (darts[0].y + darts[1].y + darts[2].y) / 3;
-      out.z = (darts[0].z + darts[1].z + darts[2].z) / 3;
+      out.x = (left.x + middle.x + right.x) / 3;
+      out.y = (left.y + middle.y + right.y) / 3;
+      out.z = (left.z + middle.z + right.z) / 3;
     },
   });
 };
@@ -543,12 +525,6 @@ const spaceSplitGraded = (skill: number): Step => (_at, c) => {
   });
 };
 
-/** Fire Scream's pairs (ZzzCharacter.cpp:4499-4533): yaw, and yaw ±10° moved ±80 cm along their own X. */
-const SCREAM_PAIRS: readonly (readonly [number, number])[] = [
-  [0, 0],
-  [10, 80],
-  [-10, -80],
-];
 /** MODEL_DARK_SCREAM(_FIRE) (ZzzEffect.cpp:1702-1731): LT 19, `Direction (0, -35, 0)`; moved 19 times, drawn after 18. */
 const SCREAM_MOVES = 19;
 const SCREAM_STEP = cm(35);
@@ -618,7 +594,7 @@ function screamContact(caster: Entity, p: Vector3): boolean {
  */
 function screamPair(c: SkillContext, origin: Vector3, yaw: number, side: number, look?: ScreamLook): PointSource {
   const f = forwardOfDeg(yaw, new Vector3());
-  const s = sideOf(yaw, new Vector3());
+  const s = new Vector3(-f.z, 0, f.x);
   const x0 = origin.x + s.x * cm(side - 10) + f.x * cm(60);
   const z0 = origin.z + s.z * cm(side - 10) + f.z * cm(60);
   const y0 = groundAt(x0, z0, origin.y);
@@ -711,18 +687,6 @@ function screamPair(c: SkillContext, origin: Vector3, yaw: number, side: number,
   return out => onGround(SCREAM_STEP * Math.min(SCREAM_MOVES, movesAt(fxNow() - t0)), out);
 }
 
-/**
- * Fire Scream, 14 ticks after the packet (AttackTime 1 -> 15, ZzzCharacter.cpp:4132-4140), from where the
- * caster then stands: three pairs, and Darklord_firescream for everyone (:4547).
- */
-const fireScream: Step = (_at, c) => {
-  if (entityGone(c.caster)) return;
-  const origin = entityPos(c.caster, 0, new Vector3());
-  const yaw = yawDegrees(c);
-  playCombat('Sound/Darklord_firescream', origin);
-  for (const [turn, side] of SCREAM_PAIRS) screamPair(c, origin, yaw + turn, side);
-};
-
 // Fire Scream on the graded tiers: the same pairs, streaks and puffs; the flame cards lean orange, a little
 // smaller and fade out instead of popping, embers rise off the fire, a glow rides under each burst, and one
 // fire light follows the wall.
@@ -743,15 +707,23 @@ interface ScreamLook {
 const SCREAM_LOOK: ScreamLook = { flame: [0.9, 0.44, 0.2], flameSize: 0.8, flameFade: 0.45, flameLift: 0.35, glow: [1, 0.4, 0.12] };
 const SCREAM_EMBERS: ParticleRecipe = { ...SPLIT_EMBERS, box: [0.4, 0.15, 0.4], power: 2.5, life: 0.8 };
 
-const fireScreamGraded = (skill: number): Step => (_at, c) => {
+/**
+ * Fire Scream, 14 ticks after the packet (AttackTime 1 -> 15, ZzzCharacter.cpp:4132-4140), from where the
+ * caster then stands: three pairs, and Darklord_firescream for everyone (:4547).
+ */
+const fireScreamOf = (skill?: number): Step => (_at, c) => {
   if (entityGone(c.caster)) return;
   const origin = entityPos(c.caster, 0, new Vector3());
   const yaw = yawDegrees(c);
   playCombat('Sound/Darklord_firescream', origin);
-  const heads = SCREAM_PAIRS.map(([turn, side]) => screamPair(c, origin, yaw + turn, side, SCREAM_LOOK));
+  const look = skill === undefined ? undefined : SCREAM_LOOK;
+  // ZzzCharacter.cpp:4499-4533: yaw, then yaw ±10° moved ±80 cm along their own X.
+  const head = screamPair(c, origin, yaw, 0, look);
+  screamPair(c, origin, yaw + 10, 80, look);
+  screamPair(c, origin, yaw - 10, -80, look);
+  if (skill === undefined) return;
   // The wall's light rides the centre fire a tile back over the burning flames, a tile up.
   const f = forwardOfDeg(yaw, new Vector3());
-  const head = heads[0];
   lighting.skillStrike(c.scene, skill, {
     position: { x: origin.x, y: origin.y + 1, z: origin.z },
     follow: out => {
@@ -925,7 +897,7 @@ function groundStone(at: Vector3, c: SkillContext, hd = false): void {
   const second = Math.random() < 0.5;
   model({
     model: second ? MODEL.groundStone2 : MODEL.groundStone,
-    scale: (second ? 1 : 1.2) + Math.floor(Math.random() * 30) / 100,
+    scale: (second ? 1 : 1.2) + randInt(30) / 100,
     yaw: Math.random() * Math.PI * 2,
     seconds: ticks(40),
     holdLast: true,
@@ -964,12 +936,12 @@ const quakeCracks = (b: Vector3, hd = false): Step => (_at, c) => {
   const ang = [0, 0, 0, 0, 0];
   let count = 0;
   for (let j = 0; j < 4; j++) {
-    const step = cm(85 + Math.floor(Math.random() * 15));
-    if (j >= 3) count = Math.floor(Math.random() * 32768);
+    const step = cm(85 + randInt(15));
+    if (j >= 3) count = randInt(32768);
     for (let i = 0; i < 5; i++) {
-      const turn = 50 + Math.floor(Math.random() * 30);
+      const turn = 50 + randInt(30);
       ang[i] += count % 2 === 0 ? turn : -turn;
-      const heading = ang[i] + i * (62 + Math.floor(Math.random() * 10));
+      const heading = ang[i] + i * (62 + randInt(10));
       const p = muRotated(pos[i], heading, step);
       p.y = groundAt(p.x, p.z, b.y) + cm(3);
       pos[i] = p;
@@ -1006,14 +978,14 @@ const quakeBurstOf = (hd: boolean): Step => (_at, c) => {
   model({ model: MODEL.earthQuake2, scale: 1.5, seconds: ticks(20), life: quakeGlow(20), scrollU: QUAKE_SCROLL, follow: sinking(b, 20, 5) })(b, c);
   quakeChips(b, 11, 5, 10, hd)(b, c);
   // EarthQuake01 while LifeTime > 15 and a multiple of 3 (ZzzEffect.cpp:7109-7112).
-  for (let lt = 33; lt > 15; lt -= 3) delay(ticks(35 - lt), () => earthQuake((Math.floor(Math.random() * 8) - 4) * 0.1));
-  const sub = Math.floor(Math.random() * 100);
+  for (let lt = 33; lt > 15; lt -= 3) delay(ticks(35 - lt), () => earthQuake((randInt(8) - 4) * 0.1));
+  const sub = randInt(100);
   for (let i = 0; i < 5; i++) {
-    const p = muRotated(b, sub + i * 72, cm(100 + Math.floor(Math.random() * 150)));
+    const p = muRotated(b, sub + i * 72, cm(100 + randInt(150)));
     if (!openGround(p.x, p.z)) continue;
     p.y = groundAt(p.x, p.z, b.y) + cm(3);
-    const scale = (40 + Math.floor(Math.random() * 50)) / 100;
-    const yaw = muYaw(45 + Math.floor(Math.random() * 30) - 15);
+    const scale = (40 + randInt(50)) / 100;
+    const yaw = muYaw(45 + randInt(30) - 15);
     model({ model: MODEL.earthQuake4, scale, yaw, seconds: ticks(35), life: quakeFade(35), follow: sinking(p, 35, 10) })(p, c);
     model({ model: MODEL.earthQuake5, scale, yaw, seconds: ticks(40), life: quakeGlow(40), scrollU: QUAKE_SCROLL, follow: sinking(p, 40, 15) })(p, c);
     quakeChips(p, 11, 25, 15, hd)(p, c);
@@ -1034,7 +1006,7 @@ const earthshakeOf = (hd: boolean): Step => (at, c) => {
         lit = true;
       }
       // Horse keys 8-9.5 jolt the camera every frame (GOBoid.cpp:762).
-      earthQuake((Math.floor(Math.random() * 3) - 3) * 0.7);
+      earthQuake((randInt(3) - 3) * 0.7);
     })(at, c);
   }
   after(ticks(QUAKE_BURST), quakeBurstOf(hd))(at, c);
@@ -1146,8 +1118,8 @@ const teleportHand = teleportHandOf(false);
  */
 function blueStreak(at: Vector3, c: SkillContext, hd = false): void {
   const p = muRotated(at, Math.random() * 360, cm(Math.random() * 200));
-  const wait = Math.floor(Math.random() * 50);
-  const d0 = 35 + Math.floor(Math.random() * 20);
+  const wait = randInt(50);
+  const d0 = 35 + randInt(20);
   delay(ticks(wait), () => {
     const t0 = fxNow();
     const top = p.y + 6;
@@ -1234,7 +1206,7 @@ const sparkChargeOf = (hd: boolean): Step => (_at, c) => {
       if (hd && j === 0 && i % 2 === 0) particles({ recipe: SPIKE_CHIPS, count: 2 })(h, c);
       effects.spawn('sprite', c.scene, h, {
         texture: TEX.shiny2,
-        size: cm(32) * (8 + Math.floor(Math.random() * 8)) * 0.2,
+        size: cm(32) * (8 + randInt(8)) * 0.2,
         aspect: 2,
         seconds: TICK,
         rotation: Math.random() * Math.PI * 2,
@@ -1331,7 +1303,7 @@ const sparkBoltOf = (hd: boolean): Step => (_at, c) => {
   for (let n = 0; n < FORCE_TAILS; n++) main.push(axis(n));
   effects.spawn('path', c.scene, s, { ...base, points: main, width: cm(250), seconds: ticks(20), life: forceLife(20) });
   for (const sign of [1, 1, -1, -1]) {
-    const wait = sign > 0 ? 2 + Math.floor(Math.random() * 3) : 0;
+    const wait = sign > 0 ? 2 + randInt(3) : 0;
     const points: Vector3[] = [];
     for (let n = 0; n < FORCE_TAILS; n++) {
       const r = cm(80 - 2.5 * n) * sign;
@@ -1550,7 +1522,7 @@ function critFlares(scene: Scene, e: Entity, hand: CritHand): void {
  */
 export function critPulse(scene: Scene, e: Entity): void {
   if (!e.charAppearance || e.buffs?.has(CLOAKING) || entityGone(e)) return;
-  const card = Math.floor(Math.random() * 20) === 0;
+  const card = randInt(20) === 0;
   // PKKey is the weapon type, and it stays set once a bow was seen (right hand first).
   let bow = false;
   const hd = tierIndex() >= ENHANCED_TIER;
@@ -1768,7 +1740,7 @@ const chaoticStars: Step = (_at, c) => {
       if (k !== tick) {
         tick = k;
         const n = (c.caster.modelObject?.gltf?.skeleton?.bones.length ?? 0) - 1;
-        bone = n > 0 ? Math.floor(Math.random() * n) : 0;
+        bone = n > 0 ? randInt(n) : 0;
       }
       bonePos(c.caster, bone, out, CAST_HEIGHT);
       const f = forwardOf(entityYaw(c.caster));
@@ -1851,18 +1823,18 @@ const DESAIR_DROPS = [2, 12, 22, 32, 42] as const;
 
 /** MODEL_FEATHER sub2/3 (ZzzEffect.cpp:4692-4730, :8350-8395): dark, +-40 cm off the bird, any angle, 100 ticks, alpha, light and size x0.97 a tick. */
 function chaoticFeather(c: SkillContext, at: Vector3): void {
-  const jitter = (): number => cm((Math.floor(Math.random() * 20) - 10) * 4);
-  const angle = (): number => Math.floor(Math.random() * 360);
+  const jitter = (): number => cm((randInt(20) - 10) * 4);
+  const angle = (): number => randInt(360);
   model({
     model: MODEL.feather,
     blend: 'subtract',
     colour: RGBS.white,
-    scale: 1.4 * (1 + (Math.floor(Math.random() * 20) - 10) * 0.03),
+    scale: 1.4 * (1 + (randInt(20) - 10) * 0.03),
     grow: Math.pow(0.97, 100),
-    alpha: 0.6 + Math.floor(Math.random() * 10) * 0.02,
+    alpha: 0.6 + randInt(10) * 0.02,
     seconds: ticks(100),
     life: p => Math.pow(0.97, 200 * p),
-    spin: (Math.floor(Math.random() * 10) - 5) * 25 * DEG,
+    spin: (randInt(10) - 5) * 25 * DEG,
     ...muAngle(angle(), angle(), angle()),
   })(new Vector3(at.x + jitter(), at.y + jitter(), at.z + jitter()), c);
 }
@@ -1876,14 +1848,14 @@ function chaoticFeather(c: SkillContext, at: Vector3): void {
 function chaoticGhost(c: SkillContext, feet: Vector3, yaw: number, hd = false): void {
   const life = Math.random() < 0.5 ? 67 : 75;
   const moves = life + 1;
-  const v = cm(40 + Math.floor(Math.random() * 20));
-  const width = cm(20 + Math.floor(Math.random() * 200) + 1);
-  const carrier = Math.floor(Math.random() * 3) < 2;
+  const v = cm(40 + randInt(20));
+  const width = cm(20 + randInt(200) + 1);
+  const carrier = randInt(3) < 2;
   const xs = new Float32Array(moves + 1);
   const zs = new Float32Array(moves + 1);
-  xs[0] = feet.x + cm(-119 + Math.floor(Math.random() * 240));
+  xs[0] = feet.x + cm(-119 + randInt(240));
   zs[0] = feet.z;
-  const y = feet.y + cm(49 + Math.floor(Math.random() * 60));
+  const y = feet.y + cm(49 + randInt(60));
   let a = yaw;
   for (let k = 0; k < moves; k++) {
     xs[k + 1] = xs[k] + Math.sin(a) * v;
@@ -1931,12 +1903,12 @@ const chaoticGhosts = chaoticGhostsOf(false);
  * `LifeTime -= 4` is not ported.
  */
 function cludPuff(c: SkillContext, at: Vector3): void {
-  const life = 24 + Math.floor(Math.random() * 16);
-  const turn = Math.floor(Math.random() * 360) * DEG;
-  const side = (Math.floor(Math.random() * 60) - 30) * 0.1 * 3;
+  const life = 24 + randInt(16);
+  const turn = randInt(360) * DEG;
+  const side = (randInt(60) - 30) * 0.1 * 3;
   const vx = cm(-Math.sin(turn) * side);
   const vz = cm(Math.cos(turn) * side);
-  let g = 6 + Math.floor(Math.random() * 16);
+  let g = 6 + randInt(16);
   const xs = new Float32Array(life + 1);
   const ys = new Float32Array(life + 1);
   const zs = new Float32Array(life + 1);
@@ -1962,7 +1934,7 @@ function cludPuff(c: SkillContext, at: Vector3): void {
     const u = f - k;
     return out.set(xs[k] + (xs[k + 1] - xs[k]) * u, ys[k] + (ys[k + 1] - ys[k]) * u, zs[k] + (zs[k + 1] - zs[k]) * u);
   };
-  const size = cm(64 * (4 + Math.floor(Math.random() * 4)) * 0.1 * 1.5);
+  const size = cm(64 * (4 + randInt(4)) * 0.1 * 1.5);
   // glColor clamps the coverage at 1, so it only fades over the last 16 ticks.
   effects.spawn('sprite', c.scene, at, { texture: TEX.clud, blend: 'subtract', cover: 1, size, seconds: ticks(life), fadeTail: Math.min(1, (16 * 1.02) / life), follow });
 }
@@ -2005,17 +1977,16 @@ const IRON_DEFENSE: SkillVisual = {
   },
 };
 
+const force = strikeKey(forceOf(), 'Sound/sDarkSpear');
+const litForce = litStrike(forceOf, 'Sound/sDarkSpear');
+
 export const darkLordSkills: Partial<Record<number, SkillVisual>> = {
   // 60 Force / 66 Force Wave (and 509): at the strike key, caster-anchored rings, streaks and lance; sDarkSpear.
-  60: { impact: strikeKey(force, 'Sound/sDarkSpear'), enhanced: { impact: litStrike(forceGraded, 'Sound/sDarkSpear') } },
-  66: {
-    impact: strikeKey(force, 'Sound/sDarkSpear'),
-    area: strikeKey(force, 'Sound/sDarkSpear'),
-    enhanced: { impact: litStrike(forceGraded, 'Sound/sDarkSpear'), area: litStrike(forceGraded, 'Sound/sDarkSpear') },
-  },
+  60: { impact: force, enhanced: { impact: litForce } },
+  66: { impact: force, area: force, enhanced: { impact: litForce, area: litForce } },
   // 61 Fire Burst (and 508 / 514): at the strike key, three homing darts with their ghost trails and two
   // starburst cards at the caster; eFirebustBoom from the darts.
-  61: { impact: strikeKey(fireBurst, 'Sound/eFirebustBoom'), enhanced: { impact: litStrike(fireBurstGraded, 'Sound/eFirebustBoom') } },
+  61: { impact: strikeKey(fireBurstOf(), 'Sound/eFirebustBoom'), enhanced: { impact: litStrike(fireBurstOf, 'Sound/eFirebustBoom') } },
   // 62 Earthshake (512 / 516): on the Dark Horse's action 3 - shock rings every 10 ticks, rings of
   // MODEL_GROUND_STONE on horse keys 8-9.5, the fury's burst 1.1 tiles ahead at tick 28 and five crack
   // chains at 29 (GOBoid.cpp:727-769, MoveHandlers.cpp:2940-3170).
@@ -2056,8 +2027,8 @@ export const darkLordSkills: Partial<Record<number, SkillVisual>> = {
   // sideways, each with a ground streak, a puff and a flame card a tick (fireScream). Caster-anchored: 518 / 520 may
   // arrive as a targeted packet.
   78: {
-    area: after(ticks(STRIKE_MAX_TICKS), fireScream),
-    enhanced: { area: (at, c) => after(ticks(STRIKE_MAX_TICKS), fireScreamGraded(c.base))(at, c) },
+    area: after(ticks(STRIKE_MAX_TICKS), fireScreamOf()),
+    enhanced: { area: (at, c) => after(ticks(STRIKE_MAX_TICKS), fireScreamOf(c.base))(at, c) },
   },
   // 238 Chaotic Diseier (523): the dark stars on the body, eight dark 2line_gost ribbons with their birds, feathers and
   // smoke flying the facing, and on the caster's own screen the dark bomb at his target (ClassAttack.cpp:698-775,

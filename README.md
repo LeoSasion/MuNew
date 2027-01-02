@@ -26,7 +26,7 @@ bun run dev
 
 ### 离线试穿黑炎套装
 
-使用 [A9 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a9) 或 [A9 源码 ZIP](https://github.com/LeoSasion/MuNew/archive/refs/heads/feat/black-flame-a9.zip)。切换分支后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。可在 [A8 分支](https://github.com/LeoSasion/MuNew/tree/feat/black-flame-a8) 对照披风边角的亮度。
+主线已包含黑炎 8 秒循环版。拉取更新后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。装备强化保留原有的整件光效和独立计时。
 
 在 Season 6 下打开[全套 +0](http://localhost:5173/offline?darkSoul=0)。按 **O → 画面**，物品特效选「两者」或「增强」，材质选「角色」或「增强」，细节先设为 6。转到正背面和斜侧，检查以下位置。
 
@@ -43,7 +43,7 @@ bun run dev
 
 [穿戴逻辑](client/src/common/darkSoulGear.ts) 同时匹配模型路径和底色标签。头、胸、手、腿、靴五件装备使用六组贴图，披风属于腿甲。未修改原 GLB、骨骼、共享底色或图标。修改[客户端贴图](client/src/common/munew-dark-soul/)后重新准备资源。发光和流向贴图由下方脚本生成。
 
-按[装备 PBR 规范](https://github.com/LeoSasion/MuNew/blob/964088e59c8e1ce3953e4c1f6beb36388bad4c25/docs/equipment-pbr.md)使用独立底色标签，例如 `munew-dark-soul-armor.webp`。六张底色和六张流向图由 Vite 打包。资源准备时会把[六项清单](client/src/common/munew-dark-soul/manifest.json)合并进 `runtime/client/Data/PBR/manifest.json`，保留其他条目，同名冲突时停止。18 张数据贴图写入相邻的 `munew-dark-soul/` 目录。自定义数据地址也需发布这份清单和目录。
+按[装备 PBR 规范](docs/equipment-pbr.md)使用独立底色标签，例如 `munew-dark-soul-armor.webp`。六张底色和六张流向图由 Vite 打包。资源准备时会把[六项清单](client/src/common/munew-dark-soul/manifest.json)合并进 `runtime/client/Data/PBR/manifest.json`，保留其他条目，同名冲突时停止。18 张数据贴图写入相邻的 `munew-dark-soul/` 目录。自定义数据地址也需发布这份清单和目录。
 
 | 贴图后缀 | 用途 | 宽、高相对底色 |
 | --- | --- | --- |
@@ -78,13 +78,23 @@ bun run dev
 
 ## 当前进度与使用指南
 
-[R141 至 R155](docs/r141-r155.md) 基于已合入 main 的 R140（`4dd8587`）。重点清理天气、战斗特效与光照资源，限制跨地图缓存，减少打包和重复安装时的文件读取。记录中列出了缓存取舍、对照数据和真机验收步骤。
+[R261 至 R265](docs/r261-r265.md) 修复切图超时误报和复活后残留移动目标。草地按实际格数直接写入最终缓冲，保留密度与画面。记录包含对照数据、离线测试命令和实机复核范围。
+
+[R216 至 R260](docs/r216-r260.md) 基于 R215（`912041a`），保留固定版客户端与现有资源体系，按需吸收联网、渲染、拾取、跨图回收和动画改进，补齐草地及装备对应的箭体。账号簿只记录名称，读取旧记录时会移除已存密码。测试范围、画面对照条件及回退开关见本轮记录。
+
+[R201 至 R215](docs/r201-r215.md) 从已验收的 R200（`a4c883f`）继续，修复预下载估算和索引失败处理，精简技能拖尾、火烟着色器、图片匹配与分包读取。记录包含固定场景画面对照和实机复核步骤。
 
 | 任务 | 入口 |
 | --- | --- |
+| 核对模型、框架、玩法与服务端的来源 | [上游差异溯源](docs/upstream-provenance.md) |
 | 准备可选缓存、逐项开关 | [模型、地形和装备](docs/cache-options.md) |
 | 修改资源、检查动态引用、分离共用图片 | [独立编辑](docs/asset-editing.md) |
+| 接入装备法线、金属粗糙度和自发光，核对游戏内材质 | [装备 PBR 贴图接入与验收](docs/equipment-pbr.md) |
 | 选择预下载档位、安装版本和语言、打包分发 | [预下载和发布](docs/delivery.md) |
+| 核对地形光照、场景加载、职业技能、移动落点与发布还原 | [第 186 至 200 轮](docs/r186-r200.md) |
+| 核对装备还原、地形缓存、技能、常驻光效与模型构建 | [第 171 至 185 轮](docs/r171-r185.md) |
+| 核对预下载任务、地图排序、职业技能、战斗轨迹与模型目录 | [第 156 至 170 轮](docs/r156-r170.md) |
+| 核对天气、光照、特效回收、缓存上限与编辑保护 | [第 141 至 155 轮](docs/r141-r155.md) |
 | 核对高清预下载、切图、拖尾、光照、寻路及分包还原 | [第 124 至 140 轮](docs/r124-r140.md) |
 | 回看旧样本、地图分包和差分更新 | [第 100 至 109 轮](docs/rounds-100-109.md) |
 | 复查启动请求、场景加载和模型压缩 | [第 110 至 114 轮](docs/rounds-110-114.md) |

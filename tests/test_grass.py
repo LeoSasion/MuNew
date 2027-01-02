@@ -1,12 +1,13 @@
 """Synthetic OZT cards for the row reduction and fallback contract."""
 import base64
+import json
 from pathlib import Path
 import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from grass import grass_ramp
+from grass import SUPPLEMENTS, bake_grass, grass_ramp, grass_table
 
 
 def card(rows, depth=4, top=True):
@@ -59,3 +60,45 @@ class GrassTests(unittest.TestCase):
         self.third.unlink()
         self.third.symlink_to(self.root, target_is_directory=True)
         self.assertIsNone(grass_ramp(self.third))
+
+    def test_only_converted_gaps_borrow_their_matching_raw_cards(self):
+        self.assertEqual(len(SUPPLEMENTS), 58)
+        self.assertEqual(len({p.split('/')[0] for p in SUPPLEMENTS}), 25)
+        assets = self.root / 'public/game-assets'
+        raw = self.root / 'Data/World1'
+        world = assets / 'World1'
+        raw.mkdir(parents=True)
+        world.mkdir(parents=True)
+        for n in (1, 2):
+            (raw / f'TileGrass0{n}.OZT').write_bytes(card([[(15, 20, 30, 255)]]))
+        # A missing 01 may be an intentional deletion, only 02 should be restored.
+        self.assertEqual(base64.b64decode(grass_ramp(world))[:12],
+                         bytes(4) + bytes([15, 20, 30, 255]) + bytes(4))
+        for prefix in ('game-assets', 'Data'):
+            self.assertEqual(grass_table(assets, exclude={prefix + '/World1/TileGrass02.OZT'}), {})
+        custom = world / 'TileGrass02.OZT'
+        custom.write_bytes(card([[(2, 3, 4, 255)]]))
+        self.assertEqual(base64.b64decode(grass_ramp(world))[4:7], bytes([2, 3, 4]))
+        custom.write_bytes(b'broken')
+        self.assertIsNone(grass_ramp(world))
+
+    def test_raw_fallback_refuses_symlinks(self):
+        world = self.root / 'public/game-assets/World1'
+        world.mkdir(parents=True)
+        (self.root / 'Data').symlink_to(self.root, target_is_directory=True)
+        self.assertIsNone(grass_ramp(world))
+
+    def test_many_worlds_share_one_column_within_bake_budget(self):
+        for n in range(1, 50):
+            folder = self.root / f'World{n}'
+            folder.mkdir()
+            for slot in (1, 2, 3):
+                (folder / f'TileGrass0{slot}.OZT').write_bytes(card([[(20, 40, 50, 255)]]))
+        template = self.root / 'grass.ts'
+        template.write_text('/* local grass */ {}')
+        out = self.root / 'table.ts'
+        bake_grass(self.root, template, out)
+        table = json.loads(out.read_text())
+        self.assertEqual(len(table['palette']), 1)
+        self.assertEqual(table['worlds']['49'], [0, 0, 0])
+        self.assertLess(out.stat().st_size, 2048)

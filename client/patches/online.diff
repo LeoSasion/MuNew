@@ -1,0 +1,794 @@
+diff --git a/src/common/serverAccounts.test.ts b/src/common/serverAccounts.test.ts
+index 3174cc83..20a3bf5b 100644
+--- a/src/common/serverAccounts.test.ts
++++ b/src/common/serverAccounts.test.ts
+@@ -11,8 +11,8 @@ afterEach(() => {
+ 
+ /** An account with a name on it, since a blank row is not a login. */
+-function named(worldId: string, username: string, password = 'pw'): string {
++function named(worldId: string, username: string): string {
+   const id = ServerAccounts.add(worldId);
+ 
+-  ServerAccounts.update(worldId, id, { username, password });
++  ServerAccounts.update(worldId, id, { username });
+ 
+   return id;
+@@ -21,5 +21,5 @@ function named(worldId: string, username: string, password = 'pw'): string {
+ describe('ServerAccounts', () => {
+   it('reads a world with no account as a blank one', () => {
+-    expect(ServerAccounts.of(ONE)).toMatchObject({ username: '', password: '' });
++    expect(ServerAccounts.of(ONE)).toMatchObject({ username: '' });
+     expect(ServerAccounts.list(ONE)).toEqual([]);
+     expect(ServerAccounts.has(ONE)).toBe(false);
+@@ -50,6 +50,6 @@ describe('ServerAccounts', () => {
+   });
+ 
+-  it('keeps the name but forgets the password once "remember" is off', () => {
+-    const id = named(ONE, 'main', 'secret');
++  it('keeps an existing row when automatic saving is off', () => {
++    const id = named(ONE, 'main');
+ 
+     ServerAccounts.update(ONE, id, { remember: false });
+@@ -57,5 +57,4 @@ describe('ServerAccounts', () => {
+     expect(ServerAccounts.of(ONE)).toMatchObject({
+       username: 'main',
+-      password: '',
+       remember: false,
+     });
+@@ -63,8 +62,7 @@ describe('ServerAccounts', () => {
+ 
+   it('clamps what the login packet cannot carry', () => {
+-    named(ONE, 'waylongerthanten', 'alsowaytoolong');
++    named(ONE, 'waylongerthanten');
+ 
+     expect(ServerAccounts.of(ONE).username).toHaveLength(10);
+-    expect(ServerAccounts.of(ONE).password).toHaveLength(10);
+   });
+ 
+@@ -75,17 +73,14 @@ describe('ServerAccounts', () => {
+ 
+   it('records a login under the account of that name, not a second one', () => {
+-    const id = named(ONE, 'main', 'old');
++    const id = named(ONE, 'main');
+ 
+     ServerAccounts.record(ONE, {
+       username: 'main',
+-      password: 'new',
+       remember: true,
+     });
+ 
+     expect(ServerAccounts.list(ONE)).toHaveLength(1);
+-    expect(ServerAccounts.of(ONE)).toMatchObject({
+-      id,
+-      password: 'new',
+-    });
++    expect(ServerAccounts.of(ONE).id).toBe(id);
++    expect(ServerAccounts.of(ONE)).not.toHaveProperty('password');
+     expect(ServerAccounts.of(ONE).lastLoginAt).toBeGreaterThan(0);
+   });
+@@ -96,5 +91,4 @@ describe('ServerAccounts', () => {
+     ServerAccounts.record(ONE, {
+       username: 'mule',
+-      password: 'pw',
+       remember: true,
+     });
+@@ -110,5 +104,4 @@ describe('ServerAccounts', () => {
+     ServerAccounts.record(ONE, {
+       username: 'guest',
+-      password: 'pw',
+       remember: false,
+     });
+diff --git a/src/common/serverAccounts.ts b/src/common/serverAccounts.ts
+index 984674a6..728262a0 100644
+--- a/src/common/serverAccounts.ts
++++ b/src/common/serverAccounts.ts
+@@ -1,5 +1,6 @@
+ import { makeAutoObservable, runInAction } from 'mobx';
+ import { LocalStorage } from '../libs/localStorage';
+-import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../consts';
++import { MAX_USERNAME_LENGTH } from '../consts';
++import { readAccountData } from './accountData';
+ import { ServerConfig, URL_PROFILE_ID } from './serverConfig';
+ 
+@@ -19,10 +20,6 @@ import { ServerConfig, URL_PROFILE_ID } from './serverConfig';
+  * session.
+  *
+- * What it stores is what the original client stored: the name, the password,
+- * and whether to keep them. It lives in this browser's localStorage in plain
+- * text, exactly as the old single-account blob did - the accounts tab says so
+- * out loud rather than implying a safety the client cannot provide. Turning
+- * "remember" off on an entry stores neither field, which is also what the
+- * original did.
++ * Remember names only. The password entered in the login form belongs to
++ * the live session and never goes into a saved account.
+  *
+  * The URL profile is deliberately absent: it is a link somebody followed once
+@@ -42,6 +39,5 @@ export type ServerAccount = {
+   id: string;
+   username: string;
+-  password: string;
+-  /** Off stores neither field, and is remembered so the box stays unticked. */
++  /** Default for the next login on this world. */
+   remember: boolean;
+   /** Epoch ms of the last login the server accepted, or 0 for never. */
+@@ -58,5 +54,4 @@ export const EMPTY_ACCOUNT: ServerAccount = {
+   id: '',
+   username: '',
+-  password: '',
+   remember: true,
+   lastLoginAt: 0,
+@@ -76,16 +71,9 @@ function newId(): string {
+ }
+ 
+-/**
+- * What actually goes to disk. A row exists because the player put it there, so
+- * "remember" is about the secret rather than about the row: off keeps the name
+- * in the list and drops the password, and Delete is how a row goes away.
+- */
++// Persist an explicit allowlist, even when the input came from an older client.
+ function stored(account: ServerAccount): ServerAccount {
+   return {
+     id: account.id,
+     username: clamp(account.username, MAX_USERNAME_LENGTH),
+-    password: account.remember
+-      ? clamp(account.password, MAX_PASSWORD_LENGTH)
+-      : '',
+     remember: account.remember,
+     lastLoginAt: account.lastLoginAt,
+@@ -95,5 +83,5 @@ function stored(account: ServerAccount): ServerAccount {
+ /** A row that says nothing is dropped rather than kept as an empty line. */
+ const worthKeeping = (account: ServerAccount) =>
+-  !!account.username || !!account.password || account.lastLoginAt > 0;
++  !!account.username || account.lastLoginAt > 0;
+ 
+ function fromStorage(raw: unknown): ServerAccount | null {
+@@ -107,7 +95,4 @@ function fromStorage(raw: unknown): ServerAccount | null {
+     id: clamp(data.id, 40) || newId(),
+     username,
+-    // A stored password with no name to go with it is not a login anyone can
+-    // use; half-typed fields on screen are the store's business, not disk's.
+-    password: username ? clamp(data.password, MAX_PASSWORD_LENGTH) : '',
+     remember: data.remember !== false,
+     lastLoginAt: Number.isFinite(at) && at > 0 ? at : 0,
+@@ -149,19 +134,13 @@ function worldFromStorage(raw: unknown): WorldAccounts | null {
+  * so the old global login cannot come back on a later launch.
+  */
+-function migrateLegacy(): Record<string, WorldAccounts> {
++function migrateLegacy(data: Record<string, unknown> | null): Record<string, WorldAccounts> {
++  if (!data) return {};
+   try {
+-    const raw = LocalStorage.load(LEGACY_KEY);
+-
+-    if (!raw) return {};
+-
+-    const data = JSON.parse(raw) as Record<string, unknown>;
+     const account = fromStorage({
+       username: data.username,
+-      password: data.password,
+       remember: data.rememberLogin !== false,
+     });
+ 
+     delete data.username;
+-    delete data.password;
+     delete data.rememberLogin;
+     LocalStorage.save(LEGACY_KEY, JSON.stringify(data));
+@@ -171,5 +150,8 @@ function migrateLegacy(): Record<string, WorldAccounts> {
+     const id = ServerConfig.lastPlayedId || ServerConfig.activeId;
+ 
+-    return id ? { [id]: { accounts: [account], activeId: account.id } } : {};
++    if (!id || id === URL_PROFILE_ID) return {};
++    const book = { [id]: { accounts: [account], activeId: account.id } };
++    LocalStorage.save(ACCOUNTS_KEY, JSON.stringify(book));
++    return book;
+   } catch {
+     return {};
+@@ -178,10 +160,9 @@ function migrateLegacy(): Record<string, WorldAccounts> {
+ 
+ function load(): Record<string, WorldAccounts> {
+-  const raw = LocalStorage.load(ACCOUNTS_KEY);
+-
+-  if (!raw) return migrateLegacy();
++  const legacy = readAccountData(LocalStorage, LEGACY_KEY);
++  const data = readAccountData(LocalStorage, ACCOUNTS_KEY);
++  if (!data) return migrateLegacy(legacy);
+ 
+   try {
+-    const data = JSON.parse(raw) as Record<string, unknown>;
+     const book: Record<string, WorldAccounts> = {};
+ 
+@@ -321,5 +302,5 @@ class ServerAccountsStore {
+   record(
+     worldId: string,
+-    login: { username: string; password: string; remember: boolean }
++    login: { username: string; remember: boolean }
+   ): void {
+     if (!this.savable(worldId) || !login.username) return;
+@@ -329,5 +310,4 @@ class ServerAccountsStore {
+     const patch = {
+       username: name,
+-      password: login.password,
+       remember: login.remember,
+       lastLoginAt: Date.now(),
+diff --git a/src/common/serverConfig.test.ts b/src/common/serverConfig.test.ts
+index 73e51b48..6fcb85cd 100644
+--- a/src/common/serverConfig.test.ts
++++ b/src/common/serverConfig.test.ts
+@@ -1,4 +1,4 @@
+ import { describe, expect, it } from 'vitest';
+-import { matchesSearch, type ServerProfile } from './serverConfig';
++import { matchesSearch, urlOverride, type ServerProfile } from './serverConfig';
+ 
+ const world = (patch: Partial<ServerProfile> = {}): ServerProfile => ({
+@@ -68,2 +68,22 @@ describe('matchesSearch', () => {
+   });
+ });
++
++describe('URL entry with an empty server list', () => {
++  const saved = { profiles: [], activeId: '' };
++
++  it('accepts individual overrides without seeding a local world', () => {
++    expect(urlOverride(saved, '?cs=demo.invalid:44405').profile).toMatchObject({
++      csHost: 'demo.invalid', csPort: 44405,
++    });
++    expect(urlOverride(saved, '?ws=wss://demo.invalid').profile?.wsUrl).toContain('demo.invalid');
++    expect(urlOverride(saved, '?version=S6EP3').profile?.version).toBe('S6EP3');
++    expect(urlOverride(saved, '?server=none').profile).toBeNull();
++    expect(saved.profiles).toHaveLength(0);
++  });
++
++  it('still uses the selected world before the fallback', () => {
++    const profiles = [world(), world({ id: 'demo', gsAddress: 'csHost' })];
++    expect(urlOverride({ ...saved, profiles }, '?server=demo&version=S6EP3').profile?.gsAddress)
++      .toBe('csHost');
++  });
++});
+diff --git a/src/common/serverConfig.ts b/src/common/serverConfig.ts
+index 59d64de2..34bb7375 100644
+--- a/src/common/serverConfig.ts
++++ b/src/common/serverConfig.ts
+@@ -400,11 +400,12 @@ function load(): StoredState {
+  * (case-insensitive) name.
+  */
+-function urlOverride(saved: StoredState): {
++export function urlOverride(
++  saved: StoredState,
++  search = typeof location === 'undefined' ? '' : location.search
++): {
+   profile: ServerProfile | null;
+   selectId: string | null;
+ } {
+-  if (typeof location === 'undefined') return { profile: null, selectId: null };
+-
+-  const params = new URLSearchParams(location.search);
++  const params = new URLSearchParams(search);
+   const cs = params.get('cs');
+   const ws = params.get('ws');
+@@ -422,5 +423,5 @@ function urlOverride(saved: StoredState): {
+   if (!cs && !ws && !version) return { profile: null, selectId };
+ 
+-  const base = saved.profiles.find(p => p.id === selectId) ?? saved.profiles[0];
++  const base = saved.profiles.find(p => p.id === selectId) ?? saved.profiles[0] ?? NO_WORLD;
+   const [csHost, csPort] = (cs ?? '').split(':');
+ 
+diff --git a/src/common/sessionResume.ts b/src/common/sessionResume.ts
+index d25ac398..049bca7d 100644
+--- a/src/common/sessionResume.ts
++++ b/src/common/sessionResume.ts
+@@ -95,5 +95,5 @@ export const SessionResume = new (class _SessionResume {
+   /** Cancel plus the ordinary "start over at the server list" path. */
+   giveUp(reason: 'cancelled' | 'failed'): void {
+-    this.stop();
++    this.forget();
+     Store.addNotification(
+       t(reason === 'cancelled' ? 'resume.cancelled' : 'resume.failed'),
+@@ -153,6 +153,6 @@ export const SessionResume = new (class _SessionResume {
+    */
+   onLoginFailed(): boolean {
+-    if (this.step !== 'logging-in') return false;
+-    this.stop();
++    // A later socket failure must not revive a rejected character.
++    if (this.step === 'logging-in') this.forget();
+     return false;
+   }
+diff --git a/src/ecs/systems/attackSystem.ts b/src/ecs/systems/attackSystem.ts
+index f8612bd6..b64ca214 100644
+--- a/src/ecs/systems/attackSystem.ts
++++ b/src/ecs/systems/attackSystem.ts
+@@ -270,4 +270,12 @@ export const AttackSystem: ISystemFactory = world => {
+         pathfinding.from = { x: ~~playerPos.x, y: ~~playerPos.z };
+         pathfinding.to = { x: ~~playerPos.x, y: ~~playerPos.z };
++        // Signal the interruption immediately, including during cooldown.
++        // A key release parks at the next step. Only skip the packet if
++        // the attack parks on that same tile (sendWalkStop rounds both axes).
++        const last = Store.lastWalkRequest;
++        if (!Store.isOffline && (last?.steps !== 0 ||
++            last.x !== Math.round(playerPos.x) || last.y !== Math.round(playerPos.z))) {
++          Store.sendWalkStop(playerPos.x, playerPos.z, playerEntity.transform.rot.y);
++        }
+       }
+ 
+diff --git a/src/ecs/systems/playerControllerSystem.ts b/src/ecs/systems/playerControllerSystem.ts
+index 134cd8d1..dc91a8d1 100644
+--- a/src/ecs/systems/playerControllerSystem.ts
++++ b/src/ecs/systems/playerControllerSystem.ts
+@@ -139,10 +139,5 @@ export const PlayerControllerSystem: ISystemFactory = world => {
+   }
+ 
+-  /**
+-   * Keys let go of: stop at the next tile instead of finishing the run the
+-   * walk was aimed at. The server keeps walking its own copy to the end of
+-   * the chunk it was sent and the next walk request re-anchors it there -
+-   * the same short overshoot a path truncated for an attack already leaves.
+-   */
++  /** Finish just the current step and give the server the same endpoint. */
+   function stopWalking(playerEntity: World['playerEntity']): void {
+     if (!walking) return;
+@@ -152,6 +147,12 @@ export const PlayerControllerSystem: ISystemFactory = world => {
+     walkStepY = 0;
+ 
+-    const path = playerEntity?.pathfinding.path;
+-    if (path && path.length > 1) path.length = 1;
++    if (!playerEntity) return;
++    const path = playerEntity.pathfinding.path;
++    if (!path || path.length < 2) return;
++    path.length = 1;
++    if (!Store.isOffline && !playerEntity.dying && Store.uiState === UIState.World) {
++      const endpoint = path[0];
++      Store.sendWalkStop(endpoint.x, endpoint.y, playerEntity.transform.rot.y);
++    }
+   }
+ 
+diff --git a/src/logic.ts b/src/logic.ts
+index e766eab8..7f938b44 100644
+--- a/src/logic.ts
++++ b/src/logic.ts
+@@ -254,4 +254,5 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
+ import { chatEmojiBubbleOf, type ChatEmojiBubble } from './common/chatEmojis';
+ import { EMOJI_CATALOG } from './emojis';
++import { replaceInventory } from './common/inventorySnapshot';
+ import { fromChatWire } from './common/chatWire';
+ import {
+@@ -269,15 +270,15 @@ import { classWorldScale } from './common/characterScale';
+ import { skillDefinition } from './common/skillsDatabase';
+ import { traceHeroInstantMove } from './common/heroMoveTrace';
+-import { advancesSwordCount, chooseSkillAction, isTeleportSkill, TELEPORT } from './common/skillCasting';
+-import { skillClip } from './combat/skillClips';
+-import { teleportGate } from './common/teleportRules';
+-import {
+-  beginTeleport,
+-  cancelTeleport,
+-  deferLeave,
+-  endTeleport,
+-  justArrived,
+-  noteScopeEntry,
+-} from './ecs/systems/teleportSystem';
++import { advancesSwordCount, chooseSkillAction, isTeleportSkill, TELEPORT } from './common/skillCasting';
++import { skillClip } from './combat/skillClips';
++import { teleportGate } from './common/teleportRules';
++import {
++  beginTeleport,
++  cancelTeleport,
++  deferLeave,
++  endTeleport,
++  justArrived,
++  noteScopeEntry,
++} from './ecs/systems/teleportSystem';
+ import { getBaseClass, BaseClass } from './common/characterStats';
+ import { SKILL_TO_EFFECT } from './common/magicEffects';
+@@ -643,5 +644,25 @@ type CharacterInformationView = Pick<
+ const GAME_MASTER_STATUS = 0x20;
+ 
++// A world may send wide current values but short maxima, or vice versa.
++// Negotiate each stream from its own actual updates, fresh on every join.
++let wideCurrent = false;
++let wideMaximum = false;
++
++// The initial character, level or respawn packet can already contain
++// values that a short update cannot carry, ahead of either stats stream.
++function keepWideCurrent(): boolean {
++  if (wideCurrent) return true;
++  const pd = Store.playerData;
++  return pd.currentHP > 0xffff || pd.currentMP > 0xffff || pd.currentSD > 0xffff || pd.currentAG > 0xffff;
++}
++
++function keepWideMaximum(): boolean {
++  if (wideMaximum) return true;
++  const pd = Store.playerData;
++  return pd.maxHP > 0xffff || pd.maxMP > 0xffff || pd.maxSD > 0xffff || pd.maxAG > 0xffff;
++}
++
+ function applyCharacterInformation(p: CharacterInformationView) {
++  wideCurrent = wideMaximum = false;
+   const playerData = Store.playerData;
+ 
+@@ -798,5 +819,10 @@ function placeHero(world: World, hero: Entity, pos: { x: number; y: number }): v
+ 
+ EventBus.on('CharacterInventory', packet => {
+-  const p = new CharacterInventoryPacket(packet);
++  if (packet.byteLength < 6) return;
++  // The generated item reader slices its backing buffer at packet-relative offsets.
++  const p = new CharacterInventoryPacket(packet.byteOffset
++    ? new DataView(packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength))
++    : packet);
++  if (packet.byteLength < 6 + p.ItemCount * 13) return;
+   const entries = p.getItems(p.ItemCount).map(item => ({
+     slot: item.ItemSlot,
+@@ -804,16 +830,8 @@ EventBus.on('CharacterInventory', packet => {
+   }));
+ 
+-  runInAction(() => {
+-    const items = Store.playerData.items;
+-    for (const { slot, item } of entries) {
+-      // The personal store lives behind `FirstStoreItemSlotIndex` in the
+-      // same storage (OpenMU) - those squares belong to the stall grid.
+-      if (slot >= InventoryConstants.FirstStoreItemSlotIndex) {
+-        Economy.myShopItems[localIndexOf(StorageKind.PersonalShop, slot)] = item;
+-        continue;
+-      }
+-      items[slot] = item;
+-    }
+-  });
++  const accepted = runInAction(() => replaceInventory(
++    entries, Store.playerData.items, Economy.myShopItems, InventoryConstants.FirstStoreItemSlotIndex
++  ));
++  if (!accepted) return;
+ 
+   Store.syncPlayerAppearance();
+@@ -823,4 +841,5 @@ EventBus.on('CharacterInventory', packet => {
+ 
+ EventBus.on('CurrentHealthAndShield', packet => {
++  if (keepWideCurrent()) return;
+   const p = new CurrentHealthAndShieldPacket(packet);
+ 
+@@ -835,4 +854,6 @@ EventBus.on('CurrentHealthAndShield', packet => {
+ 
+ EventBus.on('CurrentStatsExtended', packet => {
++  if (packet.byteLength < CurrentStatsExtendedPacket.Length!) return;
++  wideCurrent = true;
+   const p = new CurrentStatsExtendedPacket(packet);
+   const playerEntity = Store.world?.playerEntity;
+@@ -851,4 +872,6 @@ EventBus.on('CurrentStatsExtended', packet => {
+ 
+ EventBus.on('MaximumStatsExtended', packet => {
++  if (packet.byteLength < MaximumStatsExtendedPacket.Length!) return;
++  wideMaximum = true;
+   const p = new MaximumStatsExtendedPacket(packet);
+   runInAction(() => {
+@@ -862,4 +885,5 @@ EventBus.on('MaximumStatsExtended', packet => {
+ 
+ EventBus.on('MaximumHealthAndShield', packet => {
++  if (keepWideMaximum()) return;
+   const p = new MaximumHealthAndShieldPacket(packet);
+   runInAction(() => {
+@@ -870,4 +894,5 @@ EventBus.on('MaximumHealthAndShield', packet => {
+ 
+ EventBus.on('MaximumManaAndAbility', packet => {
++  if (keepWideMaximum()) return;
+   const p = new MaximumManaAndAbilityPacket(packet);
+   runInAction(() => {
+@@ -878,4 +903,5 @@ EventBus.on('MaximumManaAndAbility', packet => {
+ 
+ EventBus.on('CurrentManaAndAbility', packet => {
++  if (keepWideCurrent()) return;
+   const p = new CurrentManaAndAbilityPacket(packet);
+ 
+@@ -2329,5 +2355,5 @@ EventBus.on('AddLetter', packet => {
+     index: p.LetterIndex,
+     sender: cleanName(p.SenderName),
+-    subject: cleanName(p.Subject),
++    subject: cleanName(fromChatWire(p.Subject)),
+     timestamp: p.Timestamp.replace(/\0+$/, '').trim(),
+     read: p.State === AddLetterLetterStateEnum.Read,
+@@ -2347,5 +2373,5 @@ EventBus.on('AddLetter', packet => {
+ EventBus.on('OpenLetter', packet => {
+   const p = new OpenLetterPacket(packet);
+-  Messenger.setLetterBody(p.LetterIndex, p.Message.replace(/\0+$/, ''));
++  Messenger.setLetterBody(p.LetterIndex, fromChatWire(p.Message.replace(/\0+$/, '')));
+ });
+ 
+@@ -3257,5 +3283,5 @@ EventBus.on('ObjectMessage', packet => {
+   EventBus.emit('objectMessage', {
+     netId: p.ObjectId & 0x7fff,
+-    message: translateServerText(cleanName(p.Message)),
++    message: translateServerText(cleanName(fromChatWire(p.Message))),
+   });
+ });
+@@ -3340,21 +3366,25 @@ function handleRespawnAfterDeath(packet: DataView) {
+   const pos = { x: p.PositionX, y: p.PositionY };
+ 
++  const applyPools = isExtended || !keepWideCurrent();
++  // Death zeros HP even on a wide server. A short respawn may be the
++  // only announcement of life until the next full stats update.
++  const applyHealth = applyPools || (Store.playerData.currentHP === 0 && p.CurrentHealth > 0);
+   runInAction(() => {
+-    Store.playerData.currentHP = p.CurrentHealth;
+-    Store.playerData.currentMP = p.CurrentMana;
+-    if (!(p instanceof RespawnAfterDeath075Packet)) {
+-      Store.playerData.currentAG = p.CurrentAbility;
+-    }
+-    if (!(p instanceof RespawnAfterDeath075Packet) && !(p instanceof RespawnAfterDeath095Packet)) {
+-      Store.playerData.currentSD = p.CurrentShield;
++    if (applyHealth) Store.playerData.currentHP = p.CurrentHealth;
++    if (applyPools) {
++      Store.playerData.currentMP = p.CurrentMana;
++      if (!(p instanceof RespawnAfterDeath075Packet)) {
++        Store.playerData.currentAG = p.CurrentAbility;
++      }
++      if (!(p instanceof RespawnAfterDeath075Packet) && !(p instanceof RespawnAfterDeath095Packet)) {
++        Store.playerData.currentSD = p.CurrentShield;
++      }
+     }
+     Store.playerData.money = p.Money;
+-    // The generated reader hands back a BigInt (S6 / Extended: 8 bytes big-endian at offset 16,
+-    // matching OpenMU's `RespawnAfterDeath` struct) or a uint32 (0.75 / 0.95); the store (and
+-    // `expPercent`) work in Number. OpenMU fills the field from `Character.Experience`, which is
+-    // 0 for a character lifted to the cap by hand (`/level`, admin panel) and for a master-class
+-    // hero on `MasterExperience`; a zero here never means "you lost everything", so the last
+-    // known value is kept - `CharacterInformation` / `ExperienceGained` remain the source of truth.
+-    const exp = Number(p.Experience ?? 0);
++    // The generated extended Experience getter throws for LongLittleEndian.
++    // Its eight bytes follow four uint32 pools and precede Money. Other
++    // versions have working getters (S6 big-endian, 0.75/0.95 uint32).
++    // Zero is normal for master heroes. Keep the last known experience.
++    const exp = Number(isExtended ? packet.getBigUint64(24, true) : p.Experience);
+     if (exp > 0) Store.playerData.exp = exp;
+   });
+@@ -3367,6 +3397,6 @@ function handleRespawnAfterDeath(packet: DataView) {
+   const playerEntity = world?.playerEntity;
+   if (playerEntity) {
+-    playerEntity.attributeSystem.setValue('currentHealth', p.CurrentHealth);
+-    playerEntity.attributeSystem.setValue('currentMana', p.CurrentMana);
++    if (applyHealth) playerEntity.attributeSystem.setValue('currentHealth', p.CurrentHealth);
++    if (applyPools) playerEntity.attributeSystem.setValue('currentMana', p.CurrentMana);
+     playerEntity.playerAnimation.action = PlayerAction.PLAYER_STOP_MALE;
+     if (playerEntity.dying) {
+@@ -3374,4 +3404,27 @@ function handleRespawnAfterDeath(packet: DataView) {
+       playerEntity.modelObject?.setAlpha(1);
+     }
++
++    // Cancel both an unconsumed approach and any path already in progress.
++    // The cross-map loader resets path endpoints but leaves controller input alone.
++    const { playerMoveTo, pathfinding, movement } = playerEntity;
++    playerMoveTo.handled = true;
++    playerMoveTo.sendToServer = false;
++    playerMoveTo.silent = false;
++    if (movement) {
++      movement.velocity.x = 0;
++      movement.velocity.y = 0;
++    }
++    pathfinding.path = null;
++    pathfinding.calculated = true;
++    delete pathfinding.sentThrough;
++    pathfinding.from = { x: pos.x, y: pos.y };
++    pathfinding.to = { x: pos.x, y: pos.y };
++  }
++
++  if (world) {
++    world.attackTarget = null;
++    world.castApproach = null;
++    world.talkTarget = null;
++    world.pickupTarget = null;
+   }
+ 
+@@ -3388,21 +3441,4 @@ function handleRespawnAfterDeath(packet: DataView) {
+   playerPos.y = world.getTerrainHeight(pos.x, pos.y);
+   playerEntity.transform.rot.y = convertDirectionToAngle(p.Direction);
+-
+-  // Whatever the hero was doing when it died is over: a pending approach walk
+-  // or attack target would otherwise drag the client hero back to the death
+-  // tile with no WalkRequest (seen once live: 46-tile resync).
+-  playerEntity.playerMoveTo.handled = true;
+-  if (playerEntity.movement) {
+-    playerEntity.movement.velocity.x = 0;
+-    playerEntity.movement.velocity.y = 0;
+-  }
+-  world.attackTarget = null;
+-  world.talkTarget = null;
+-  world.pickupTarget = null;
+-
+-  const { pathfinding } = playerEntity;
+-  pathfinding.path = null;
+-  pathfinding.from = { x: pos.x, y: pos.y };
+-  pathfinding.to = { x: pos.x, y: pos.y };
+ }
+ 
+@@ -3423,5 +3459,5 @@ EventBus.on('PoisonDamage', packet => {
+       Store.playerData.currentHP - p.HealthDamage
+     );
+-    Store.playerData.currentSD = p.CurrentShield;
++    if (!keepWideCurrent()) Store.playerData.currentSD = p.CurrentShield;
+   });
+ 
+@@ -3587,8 +3623,9 @@ EventBus.on('ItemDropRemoved', packet => {
+ EventBus.on('ServerMessage', packet => {
+   const p = new ServerMessagePacket(packet);
+-  // The text is server-built; only its packet padding is ours to strip -
+-  // plus OpenMU's nine-zero prefix (`ShowMessagePlugIn.cs`: "000000000" +
++  // The pinned packet reader returns a byte string. Decode once before
++  // trimming: the last byte of a multi-byte character can look like NBSP.
++  // Strip padding and OpenMU's nine-zero prefix (`ShowMessagePlugIn.cs`: "000000000" +
+   // message for every Season > 0 client), which the original client skips.
+-  const text = cleanName(p.Message).replace(/^0{9}/, '');
++  const text = cleanName(fromChatWire(p.Message)).replace(/^0{9}/, '');
+ 
+   // `ReceiveNotice` (WSclient.cpp:1605): 0 = golden notice banner, 1 = the
+@@ -4013,5 +4050,5 @@ EventBus.on('PlayerShops', packet => {
+   const p = new PlayerShopsPacket(packet);
+   for (const shop of p.getShops()) {
+-    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(shop.StoreName));
++    Economy.setShopTitle(shop.PlayerId & 0x7fff, cleanName(fromChatWire(shop.StoreName)));
+   }
+ });
+@@ -4070,5 +4107,5 @@ EventBus.on('PlayerShopItemList', packet => {
+     playerId: p.PlayerId & 0x7fff,
+     playerName: cleanName(p.PlayerName),
+-    shopName: cleanName(p.ShopName),
++    shopName: cleanName(fromChatWire(p.ShopName)),
+     items,
+   });
+@@ -4165,9 +4202,9 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+       case StatType.Vitality:
+         playerData.sta++;
+-        playerData.maxHP = p.UpdatedDependentMaximumStat;
++        if (!keepWideMaximum()) playerData.maxHP = p.UpdatedDependentMaximumStat;
+         break;
+       case StatType.Energy:
+         playerData.eng++;
+-        playerData.maxMP = p.UpdatedDependentMaximumStat;
++        if (!keepWideMaximum()) playerData.maxMP = p.UpdatedDependentMaximumStat;
+         break;
+       case StatType.Leadership:
+@@ -4176,6 +4213,8 @@ EventBus.on('CharacterStatIncreaseResponse', packet => {
+     }
+ 
+-    playerData.maxSD = p.UpdatedMaximumShield;
+-    playerData.maxAG = p.UpdatedMaximumAbility;
++    if (!keepWideMaximum()) {
++      playerData.maxSD = p.UpdatedMaximumShield;
++      playerData.maxAG = p.UpdatedMaximumAbility;
++    }
+ 
+     if (playerData.points > 0) playerData.points--;
+@@ -4199,5 +4238,5 @@ type LevelUpdateView = Pick<
+ >;
+ 
+-function applyLevelUpdate(p: LevelUpdateView) {
++function applyLevelUpdate(p: LevelUpdateView, extended = false) {
+   const playerData = Store.playerData;
+ 
+@@ -4205,8 +4244,10 @@ function applyLevelUpdate(p: LevelUpdateView) {
+     playerData.level = p.Level;
+     playerData.points = p.LevelUpPoints;
+-    playerData.maxHP = p.MaximumHealth;
+-    playerData.maxMP = p.MaximumMana;
+-    playerData.maxSD = p.MaximumShield;
+-    playerData.maxAG = p.MaximumAbility;
++    if (extended || !keepWideMaximum()) {
++      playerData.maxHP = p.MaximumHealth;
++      playerData.maxMP = p.MaximumMana;
++      playerData.maxSD = p.MaximumShield;
++      playerData.maxAG = p.MaximumAbility;
++    }
+     playerData.usedFruitPoints = p.FruitPoints;
+     playerData.maxFruitPoints = p.MaximumFruitPoints;
+@@ -4228,5 +4269,5 @@ EventBus.on('CharacterLevelUpdate', packet =>
+ );
+ EventBus.on('CharacterLevelUpdateExtended', packet =>
+-  applyLevelUpdate(new CharacterLevelUpdateExtendedPacket(packet))
++  applyLevelUpdate(new CharacterLevelUpdateExtendedPacket(packet), true)
+ );
+ 
+diff --git a/src/store.ts b/src/store.ts
+index ac65cd9..91a87f5 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -64,4 +64,5 @@ import { NetStats } from './common/netStats';
+ import { ServerAccounts } from './common/serverAccounts';
+ import { createSocket } from './libs/sockets/createSocket';
++import { devQuery } from './common/devSeams';
+ import { ensureActiveVersion, gameVersion } from './version';
+ import {
+@@ -1021,4 +1022,5 @@ export const Store = new (class _Store {
+
+   sceneLoading = false;
++  warpStalled = false;
+
+   loadingProgress = 0;
+@@ -1137,4 +1139,5 @@ export const Store = new (class _Store {
+       sessionStatsEnabled: observable,
+       sceneLoading: observable,
++      warpStalled: observable,
+       loadingProgress: observable,
+       spritesLoading: observable,
+@@ -1183,5 +1186,9 @@ export const Store = new (class _Store {
+
+     const map = offlineMapFromUrl();
+-    const cls = offlineClassFromUrl() ?? CharacterClassNumber.DarkKnight;
++    // Dev-only fitting room. A missing or invalid level leaves the demo alone.
++    const level = gameVersion.id === 'season6' ? devQuery('darkSoul') : null;
++    const darkSoul = level !== null && /^(?:[0-9]|1[0-5])$/.test(level);
++    const cls = offlineClassFromUrl() ??
++      (darkSoul ? CharacterClassNumber.SoulMaster : CharacterClassNumber.DarkKnight);
+
+     // Keep the query: a dev-server reload must land on the same map.
+@@ -1198,5 +1205,13 @@ export const Store = new (class _Store {
+       bare = false;
+     }
+-    if (!bare) this.setTestItems();
++    if (darkSoul) {
++      const items = this.playerData.items;
++      const piece = (group: number) => ({ group, num: 22, lvl: Number(level) });
++      items[InventoryConstants.HelmSlot] = piece(ItemGroups.Helm);
++      items[InventoryConstants.ArmorSlot] = piece(ItemGroups.Armor);
++      items[InventoryConstants.PantsSlot] = piece(ItemGroups.Pants);
++      items[InventoryConstants.GlovesSlot] = piece(ItemGroups.Gloves);
++      items[InventoryConstants.BootsSlot] = piece(ItemGroups.Boots);
++    } else if (!bare) this.setTestItems();
+     applyOfflineHandOverrides(this.playerData.items);
+
+@@ -1430,9 +1445,13 @@ export const Store = new (class _Store {
+       this.accountFor = token;
+       this.username = account.username;
+-      this.password = account.password;
++      this.password = '';
+       this.rememberLogin = account.remember;
+     });
+   }
+
++  setWarpStalled(stalled: boolean): void {
++    if (stalled !== this.warpStalled) runInAction(() => { this.warpStalled = stalled; });
++  }
++
+   setSceneLoading(loading: boolean): void {
+     if (this.sceneLoading === loading) return;
+@@ -1466,5 +1485,4 @@ export const Store = new (class _Store {
+     ServerAccounts.record(ServerConfig.activeId, {
+       username: this.username,
+-      password: this.password,
+       remember: this.rememberLogin,
+     });
+diff --git a/src/ui/pages/preloaderPage/worldDetails.tsx b/src/ui/pages/preloaderPage/worldDetails.tsx
+index a2a62bd7..1cad1f33 100644
+--- a/src/ui/pages/preloaderPage/worldDetails.tsx
++++ b/src/ui/pages/preloaderPage/worldDetails.tsx
+@@ -3,5 +3,5 @@ import { observer } from 'mobx-react-lite';
+ import { uiClick } from '../../../libs/sfx';
+ import { t } from '../../../i18n';
+-import { MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH } from '../../../consts';
++import { MAX_USERNAME_LENGTH } from '../../../consts';
+ import {
+   displayAddress,
+@@ -13,5 +13,5 @@ import {
+ import { ServerAccounts } from '../../../common/serverAccounts';
+ import { ServerProbe } from '../../../common/serverProbe';
+-import { Button, Icon, TextField, Toggle } from './controls';
++import { Button, Icon, TextField } from './controls';
+ import { Banner, REACH_TEXT } from './banner';
+ 
+@@ -138,6 +138,4 @@ const AccountPane = observer(({ world }: { world: ServerProfile }) => {
+               <Icon name="user" />
+               <span className="ws-row-name">{row.username || t('account.unnamed')}</span>
+-              {/* The name is kept and the password asked for each time. */}
+-              {!row.remember && <span className="ws-tag">{t('account.notKept')}</span>}
+             </button>
+           ))}
+@@ -173,19 +171,4 @@ const AccountPane = observer(({ world }: { world: ServerProfile }) => {
+           onChange={username => set({ username })}
+         />
+-        <TextField
+-          label={t('login.password')}
+-          value={account.password}
+-          disabled={!editable || !account.remember}
+-          password
+-          maxLength={MAX_PASSWORD_LENGTH}
+-          revealLabels={{ show: t('worlds.showPassword'), hide: t('worlds.hidePassword') }}
+-          onChange={password => set({ password })}
+-        />
+-        <Toggle
+-          checked={account.remember}
+-          disabled={!editable}
+-          label={t('account.keepPassword')}
+-          onChange={remember => set({ remember })}
+-        />
+       </div>
+ 

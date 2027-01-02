@@ -5,6 +5,7 @@ import {
   Vector3,
   type Scene,
 } from '../libs/babylon/exports';
+import { ambientGpuSupported } from '../common/ambientParticles';
 import { effectTexture, reportTextureError } from './core';
 import type { ItemVisualTier } from '../common/itemVisualTier';
 import { DEAD_HANDLE, type EffectHandle, type EffectLayer } from './layer';
@@ -44,57 +45,7 @@ import { DEAD_HANDLE, type EffectHandle, type EffectLayer } from './layer';
  */
 type AuraSystem = ParticleSystem | GPUParticleSystem;
 
-/** Whether this engine can run the GPU path (cached after the first ask). */
-let gpuSupported: boolean | null = null;
-
-function auraGpuSupported(): boolean {
-  if (gpuSupported === null) {
-    try {
-      gpuSupported = GPUParticleSystem.IsSupported;
-    } catch {
-      gpuSupported = false;
-    }
-  }
-  return gpuSupported;
-}
-
-/**
- * A GPU system where possible, the CPU one otherwise. The CPU fallback keeps
- * the original capacity so the look is unchanged on engines that need it.
- */
-function createAuraSystem(
-  scene: Scene,
-  name: string,
-  capacity: number
-): AuraSystem {
-  const system: AuraSystem = auraGpuSupported()
-    ? new GPUParticleSystem(name, { capacity }, scene)
-    : new ParticleSystem(name, capacity, scene);
-
-  system.blendMode = ParticleSystem.BLENDMODE_ADD;
-  system.isLocal = false;
-
-  // Additive and always over the scene, like the sprite pool; the GPU path
-  // cannot depth-sort against the scene anyway.
-  system.forceDepthWrite = false;
-
-  return system;
-}
-
 const FLARE = 'Effect/flare01.OZJ';
-
-/**
- * Hands a system the shared flare once it decodes. The system can be gone by
- * then - the wearer walked out of range, the drop was picked up - and Babylon
- * splices a disposed system out of `scene.particleSystems`, so that is the
- * check. Assigning to a dead system would pin the decoded texture to it and,
- * worse, hide the fact that it is dead.
- */
-function flareWhenLoaded(scene: Scene, ps: AuraSystem): void {
-  void effectTexture(scene, FLARE).then(texture => {
-    if (scene.particleSystems.indexOf(ps) >= 0) ps.particleTexture = texture;
-  }).catch(reportTextureError);
-}
 
 const EXC_TINT = new Color4(0.3, 1, 0.7, 1);
 const ANCIENT_TINT = new Color4(0.2, 0.8, 0.35, 1);
@@ -169,7 +120,14 @@ function sparks(
   slot: ItemAuraSlot,
   emitter: Vector3
 ): AuraSystem {
-  const ps = createAuraSystem(scene, 'itemSparks', 48 + tier.glow * 24);
+  // Keep the same capacity, shape and additive blending on both backends.
+  const capacity = 48 + tier.glow * 24;
+  const ps: AuraSystem = ambientGpuSupported(scene)
+    ? new GPUParticleSystem('itemSparks', { capacity }, scene)
+    : new ParticleSystem('itemSparks', capacity, scene);
+  ps.blendMode = ParticleSystem.BLENDMODE_ADD;
+  ps.isLocal = false;
+  ps.forceDepthWrite = false;
   ps.emitter = emitter;
 
   const colour = tint(tier);
@@ -200,9 +158,6 @@ function sparks(
   ps.maxEmitPower = 1.6;
   ps.gravity = new Vector3(0, -3, 0);
 
-  flareWhenLoaded(scene, ps);
-
-  ps.start();
   return ps;
 }
 
@@ -218,34 +173,41 @@ export function createItemAura(
   y: number,
   z: number
 ): ItemAura | null {
-  if (!tier.sparks || tier.auraRate <= 0) return null;
+  if (scene.isDisposed || !tier.sparks || tier.auraRate <= 0) return null;
 
   const emitter = new Vector3(x, y, z);
-  const systems: AuraSystem[] = [sparks(scene, tier, slot, emitter)];
-
-  let alive = true;
+  let system: AuraSystem | undefined = sparks(scene, tier, slot, emitter);
   const aura: ItemAura = {
     emitter,
-    get alive() {
-      return alive;
-    },
-    stop() {
-      this.dispose();
-    },
-    dispose: () => {
-      if (!alive) return;
-      alive = false;
-      liveAuras.delete(aura);
-      // `dispose()` defaults to disposing `particleTexture` as well, and every
-      // aura in the game shares one cached flare01 (loadEffectTexture). The
-      // first drop picked up or wearer walking out of range would otherwise
-      // destroy that texture for everyone, and the cache would keep handing
-      // out the dead handle - every mote, spark and ring gone for the session.
-      for (const ps of systems) ps.dispose(false);
-      systems.length = 0;
-    },
+    get alive() { return !!system; },
+    stop: dispose,
+    dispose,
   };
+
+  function retire() {
+    system = undefined;
+    liveAuras.delete(aura);
+  }
+  function dispose() {
+    const ps = system;
+    if (!ps) return;
+    retire();
+    ps.dispose(false); // All wearers and drops share the flare texture.
+  }
+
+  // Babylon may dispose the system directly during scene teardown. A late
+  // texture can check its own owner without scanning every other system.
+  system.onDisposeObservable.addOnce(retire);
   liveAuras.add(aura);
+  try {
+    void effectTexture(scene, FLARE).then(texture => {
+      if (system && !scene.isDisposed) system.particleTexture = texture;
+    }).catch(reportTextureError);
+    system.start();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
   return aura;
 }
 
@@ -254,8 +216,7 @@ function spawn(scene: Scene, at: Vector3, opts: ItemAuraOptions): EffectHandle {
 }
 
 function reset(): void {
-  for (const aura of Array.from(liveAuras)) aura.dispose();
-  liveAuras.clear();
+  for (const aura of liveAuras) aura.dispose();
 }
 
 // ---- 3. the layer ----------------------------------------------------------

@@ -1,8 +1,9 @@
 // Lossless counterpart of model_codec.py. The output is still the original
 // GLB, including JSON spelling, alignment, signed zeros and all key times.
+import { recentEntries } from './sharedCache.ts';
+
 export const maxModel = 8 * 1024 * 1024;
-const bindings = new Map<string, Uint8Array>();
-let retained = 0;
+const bindings = recentEntries<Uint8Array>(128, 256 * 1024, bytes => bytes.length);
 
 function integer(value: unknown, low: number, high: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= low && value <= high;
@@ -49,24 +50,15 @@ function binding(signature: unknown) {
   if (skin ? signature.length !== 3 || !integer(signature[1], 0, 65535) ||
       !integer(signature[2], 1, 1024) : !signature.every(n => integer(n, 0, 131071))) return;
   const key = signature.join(',');
-  let result = bindings.get(key);
-  if (result) {
-    bindings.delete(key);
-  } else {
-    const value = skin ? {
-      skeleton: signature[1],
-      joints: Array.from({ length: signature[2] }, (_, i) => signature[1] + i),
-    } : signature.map((code, sampler) => ({
-      sampler, target: { node: code >> 1, path: code & 1 ? 'rotation' : 'translation' },
-    }));
-    result = new TextEncoder().encode(JSON.stringify(value));
-    retained += result.length;
-    while (retained > 256 * 1024 || bindings.size >= 128) {
-      const [id, bytes] = bindings.entries().next().value!;
-      bindings.delete(id);
-      retained -= bytes.length;
-    }
-  }
+  const cached = bindings.get(key);
+  if (cached) return cached;
+  const value = skin ? {
+    skeleton: signature[1],
+    joints: Array.from({ length: signature[2] }, (_, i) => signature[1] + i),
+  } : signature.map((code, sampler) => ({
+    sampler, target: { node: code >> 1, path: code & 1 ? 'rotation' : 'translation' },
+  }));
+  const result = new TextEncoder().encode(JSON.stringify(value));
   bindings.set(key, result);
   return result;
 }
@@ -152,7 +144,7 @@ export function decodeModelBody(
     const [gap, n, id] = span;
     if (!integer(gap, 0, source.length - literal) || !integer(n, 1, size - pos - gap) ||
         !integer(id, -signatures.length, tables.length - 1)) return;
-    out.set(source.subarray(literal, literal + gap), pos);
+    if (gap) out.set(source.subarray(literal, literal + gap), pos);
     literal += gap;
     pos += gap;
     if (id < 0) {
@@ -167,6 +159,15 @@ export function decodeModelBody(
     const t = tables[id];
     const { width, count, unique, unit, ids, data, positions } = t;
     if (n % width || n / width > count - t.row) return;
+    // Raw rows span successive ranges of the same table. Copy only the
+    // requested run, even if another table is interleaved in the output.
+    if (!unique && unit === width) {
+      const start = data + t.row * width;
+      out.set(source.subarray(start, start + n), pos);
+      t.row += n / width;
+      pos += n;
+      continue;
+    }
     const end = pos + n;
     const stride = unit * (unique || count);
     while (pos < end) {
@@ -190,6 +191,6 @@ export function decodeModelBody(
   }
   if (maps.size !== signatures.length || tables.some(t => t.row !== t.count || t.next !== t.unique) ||
       size - pos !== source.length - literal) return;
-  out.set(source.subarray(literal), pos);
+  if (pos < size) out.set(source.subarray(literal), pos);
   return out;
 }

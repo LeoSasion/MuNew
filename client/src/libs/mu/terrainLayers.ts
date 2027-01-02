@@ -34,7 +34,6 @@ export function layerPlan(names: string[], data: unknown, pos?: Point): LayerPla
 }
 
 function covers({ layer1, layer2 }: Mapping, aliases: number[]) {
-  if (aliases.every((id, i) => i === id)) return true;
   if (layer1?.length !== 65536 || layer2?.length !== 65536) return false;
   const skipped = new Uint8Array(256);
   for (const [i, id] of aliases.entries()) if (id !== i) skipped[i] = 1;
@@ -74,16 +73,16 @@ export function startTerrainInputs<T extends Mapping>(
   const start = async (plan?: LayerPlan) => {
     signal?.throwIfAborted();
     if (!plan) return Promise.all(tiles.map(take));
-    const initial = Promise.all(plan.order.map(take));
-    // Only an actual substitution needs the parsed mapping. Start missing
-    // originals immediately when that mapping invalidates a stale hint.
-    const slots = async () => {
-      const aliases = plan.aliases.some((id, i) => id !== i) && covers(await bulk, plan.aliases)
-        ? plan.aliases : undefined;
-      return Promise.all(tiles.map((_, i) => take(tiles[aliases?.[i] ?? i])));
-    };
-    const [, result] = await Promise.all([initial, slots()]);
-    return result;
+    // Subscribe once per distinct URL, in priority order. If a stale hint
+    // skipped an original, start it as soon as the mapping is available.
+    const { order, aliases } = plan;
+    const initial = Promise.all(order.map(take));
+    const fallback = aliases.some((id, i) => id !== i)
+      ? bulk.then(map => covers(map, aliases) ? undefined : Promise.all(tiles.map(take)))
+      : undefined;
+    const [bytes, originals] = await Promise.all([initial, fallback]);
+    // layerPlan guarantees all representatives occur in order (at most 16).
+    return originals ?? aliases.map(id => bytes[order.indexOf(tiles[id])]);
   };
   return { core, tiles: hint ? hint.then(start, () => start()) : start() };
 }

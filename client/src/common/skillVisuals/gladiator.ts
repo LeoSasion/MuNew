@@ -12,7 +12,7 @@ import { PlayerAction } from '../objects/enum';
 import { storeRef } from '../storeRef';
 import { ENUM_WORLD } from '../types';
 import {
-  ticks, cm, DEG, forwardOf, randInt, WEAPON_LINK_BONE, CAST_HEIGHT, after, whenClipKey, type SkillVisual,
+  ticks, cm, DEG, lightOn, forwardOf, randInt, WEAPON_LINK_BONE, CAST_HEIGHT, after, whenClipKey, type SkillVisual,
   type Step, type SkillContext,
 } from './shared';
 
@@ -182,7 +182,7 @@ function mgTurn(a: number, to: number, max: number): number {
  * 10 cm, each homing up to 50 deg on the target (MoveHumming) and laid through a matrix jittered +-512 / Scale deg;
  * it dies once 150 cm off.
  */
-interface MgCrackle {
+interface MgThunder {
   strip: TailStrip;
   x: number;
   y: number;
@@ -192,39 +192,46 @@ interface MgCrackle {
   tx: number;
   ty: number;
   tz: number;
+  v: number;
   half: number;
   jitter: number;
   lt: number;
 }
-function mgCrackle(fx: TickedFx, from: Vector3, to: Vector3, yaw: number, pitch: number, scaleCm: number, lt: number): MgCrackle {
-  return { strip: fx.strip(MG_THUNDER), x: from.x, y: from.y, z: from.z, yaw, pitch, tx: to.x, ty: to.y, tz: to.z, half: cm(scaleCm) / 2, jitter: (512 / scaleCm) * DEG, lt };
+function mgCrackle(fx: TickedFx, from: Vector3, to: Vector3, yaw: number, pitch: number, scaleCm: number, lt: number): MgThunder {
+  return { strip: fx.strip(MG_THUNDER), x: from.x, y: from.y, z: from.z, yaw, pitch, tx: to.x, ty: to.y, tz: to.z, v: cm(10), half: cm(scaleCm) / 2, jitter: (512 / scaleCm) * DEG, lt };
 }
-/** One tick of a crackle; false once it is spent. */
-function mgCrackleTick(k: MgCrackle): boolean {
+/**
+ * A JOINT_THUNDER sub16 bolt (ZzzEffectJoint.cpp:4738-5000): each tick up to 50 steps of `Velocity` 20-29 cm, homing
+ * 50 deg a step on the foot and laid through an angle jittered +-512 / Scale deg, until it is within 1.5 steps. LT 2-3.
+ */
+function mgThunderTick(k: MgThunder, storm: boolean): boolean {
+  const steps = storm ? 50 : 10;
   let dist = 0;
-  for (let j = 0; j < 10; j++) {
+  for (let j = 0; j < steps; j++) {
     const dx = k.tx - k.x;
     const dy = k.ty - k.y;
     const dz = k.tz - k.z;
     const flat = Math.hypot(dx, dz);
-    dist = Math.hypot(flat, dy);
+    // Crackles only test the distance at the start of the final step.
+    if (storm || j === steps - 1) dist = Math.hypot(flat, dy);
     k.yaw = mgTurn(k.yaw, Math.atan2(dx, -dz), 50 * DEG);
     k.pitch = mgTurn(k.pitch, -Math.atan2(dy, flat), 50 * DEG);
     const yaw = k.yaw + (Math.random() * 2 - 1) * k.jitter;
     const pitch = k.pitch + (Math.random() * 2 - 1) * k.jitter;
     k.strip.push(k.x, k.y, k.z, k.half, yaw, pitch);
+    if (storm && dist < k.v * 1.5) break;
     const cp = Math.cos(pitch);
-    k.x += cp * Math.sin(yaw) * cm(10);
-    k.y -= Math.sin(pitch) * cm(10);
-    k.z -= cp * Math.cos(yaw) * cm(10);
+    k.x += cp * Math.sin(yaw) * k.v;
+    k.y -= Math.sin(pitch) * k.v;
+    k.z -= cp * Math.cos(yaw) * k.v;
   }
-  if (dist > cm(150)) k.lt = 0;
+  if (!storm && dist > cm(150)) k.lt = 0;
   return --k.lt >= 0;
 }
-/** Step every crackle, dropping the spent ones. */
-function mgCracklesTick(fx: TickedFx, list: MgCrackle[]): void {
+/** Step both variants in reverse order so dropping a strip does not change the random draws. */
+function tickThunderStrips(fx: TickedFx, list: MgThunder[], storm = false): void {
   for (let i = list.length - 1; i >= 0; i--) {
-    if (mgCrackleTick(list[i])) continue;
+    if (mgThunderTick(list[i], storm)) continue;
     fx.drop(list[i].strip);
     list[i] = list[list.length - 1];
     list.pop();
@@ -284,7 +291,7 @@ const mgGathering = (glow = false): Step => (_at, c) => {
   const local = new Vector3(0, 0, cm(10));
   const hand = new Vector3();
   const p = new Vector3();
-  const crackles: MgCrackle[] = [];
+  const crackles: MgThunder[] = [];
   const sparks: MgBit[] = [];
   effects.spawn('ticked', c.scene, hand, {
     tick(fx) {
@@ -312,7 +319,7 @@ const mgGathering = (glow = false): Step => (_at, c) => {
         }
         lt--;
       }
-      mgCracklesTick(fx, crackles);
+      tickThunderStrips(fx, crackles);
       for (let i = sparks.length - 1; i >= 0; i--) {
         const b = sparks[i];
         if (--b.lt <= 0) {
@@ -376,7 +383,7 @@ function mgCrescent(c: SkillContext, strengthened: boolean, enh = false): void {
   let light = 1;
   let strip: TailStrip | null = null;
   const fires: MgBit[] = [];
-  const crackles: MgCrackle[] = [];
+  const crackles: MgThunder[] = [];
   // Enhanced: the samples laid so far, for the heat glow; the light sits over the arc's middle (yaw - 18.5 deg).
   const laid = enh ? new Float32Array(18 * 3) : null;
   let nLaid = 0;
@@ -425,7 +432,7 @@ function mgCrescent(c: SkillContext, strengthened: boolean, enh = false): void {
         }
       }
       mgFiresTick(fx, fires);
-      mgCracklesTick(fx, crackles);
+      tickThunderStrips(fx, crackles);
       return lt >= 0 || fires.length > 0 || crackles.length > 0;
     },
   });
@@ -467,11 +474,7 @@ function mgOrb(c: SkillContext, feet: Vector3, yaw: number, enh = false): void {
   const f = forwardOf(yaw);
   const pos = feet.clone();
   const drift = new Vector3();
-  const ride = lighting.skillFollow(c.scene, 56, out => {
-    out.x = pos.x;
-    out.y = pos.y;
-    out.z = pos.z;
-  });
+  const ride = lighting.skillFollow(c.scene, 56, lightOn(pos));
   effects.spawn('ticked', c.scene, pos, {
     tick(fx) {
       if (lt <= 0) {
@@ -570,11 +573,7 @@ const mgSpiralWave = (ks: readonly number[], enh = false): Step => (_at, c) => {
   if (!enh) return;
   // One light per wave at the centre of the ribbons' 200 cm sphere.
   const p = entityPos(c.caster, 1.2, new Vector3());
-  lighting.skillFollow(c.scene, 57, out => {
-    out.x = p.x;
-    out.y = p.y;
-    out.z = p.z;
-  });
+  lighting.skillFollow(c.scene, 57, lightOn(p));
 };
 
 /**
@@ -617,7 +616,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
   let lt = 20;
   let light = 1;
   let strip: TailStrip | null = null;
-  const rings: { strip: TailStrip; x: number; y: number; z: number; phase: number; lt: number }[] = [];
+  const rings: { strip: TailStrip; x: number; z: number; phase: number; lt: number }[] = [];
   const muzzle = enh ? new Vector3(feet.x + f.x * 0.4, sy, feet.z + f.z * 0.4) : null;
   const head = new Vector3();
   let flash = enh ? 8 : 0;
@@ -647,7 +646,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
         const hx = feet.x + f.x * cm(s);
         const hz = feet.z + f.z * cm(s);
         if (cm(s) < MG_CANNON_DRESSED) {
-          rings.push({ strip: fx.strip(MG_CANNON_RING), x: hx, y: sy, z: hz, phase: randInt(360), lt: 15 });
+          rings.push({ strip: fx.strip(MG_CANNON_RING), x: hx, z: hz, phase: randInt(360), lt: 15 });
           fx.sprite(TEX.flare, MG_CANNON_BLUE, hx, sy, hz, cm(64) * 1.6, cm(64) * 1.6, 0);
           fx.sprite(TEX.shiny2, MG_CANNON_BLUE, hx, sy, hz, cm(32) * 1.5, cm(64) * 1.5, fxNow() * 100 * DEG);
           if (muzzle) emitBurst(c.scene, MG_CANNON_SPARKS, head.set(hx, sy, hz), 3);
@@ -665,7 +664,7 @@ function mgCannonBeam(c: SkillContext, enh = false): void {
         const a = r.phase + r.lt * 0.8;
         const rad = cm(Math.max(r.lt, 1) * 2);
         const side = -Math.cos(a) * rad;
-        r.strip.push(r.x + Math.cos(yaw) * side, r.y + Math.sin(a) * rad, r.z + Math.sin(yaw) * side, cm(15), yaw, 0);
+        r.strip.push(r.x - f.z * side, sy + Math.sin(a) * rad, r.z + f.x * side, cm(15), yaw, 0);
         if (--r.lt < 0) {
           fx.drop(r.strip);
           rings[i] = rings[rings.length - 1];
@@ -732,11 +731,7 @@ const mgFlameStrike = (enh: boolean): Step => (at, c) => {
   const glow = entityPos(caster, 1.2, new Vector3());
   const ember = new Vector3();
   const ride = enh
-    ? lighting.skillFollow(c.scene, 236, out => {
-        out.x = glow.x;
-        out.y = glow.y;
-        out.z = glow.z;
-      })
+    ? lighting.skillFollow(c.scene, 236, lightOn(glow))
     : null;
   effects.spawn('ticked', c.scene, at, {
     tick(fx) {
@@ -809,47 +804,6 @@ const MG_STORM_ENERGY: RGB = [0.15, 0.15, 0.4];
 /** JOINT_THUNDER sub16: 50 tails of JointThunder01, both faces, its doubled scrolled U, white (ZzzEffectJoint.cpp:1100-1104, :1311-1314). */
 const MG_STORM_BOLT: StripOptions = { texture: TEX.jointThunder, maxTails: 50, uScale: 2, uScroll: true, batch: 8 };
 
-/**
- * A JOINT_THUNDER sub16 bolt (ZzzEffectJoint.cpp:4738-5000): each tick up to 50 steps of `Velocity` 20-29 cm, homing
- * 50 deg a step on the foot and laid through an angle jittered +-512 / Scale deg, until it is within 1.5 steps. LT 2-3.
- */
-interface MgBolt {
-  strip: TailStrip;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-  tx: number;
-  ty: number;
-  tz: number;
-  v: number;
-  half: number;
-  jitter: number;
-  lt: number;
-}
-function mgBoltTick(k: MgBolt): boolean {
-  for (let j = 0; j < 50; j++) {
-    const dx = k.tx - k.x;
-    const dy = k.ty - k.y;
-    const dz = k.tz - k.z;
-    const flat = Math.hypot(dx, dz);
-    const dist = Math.hypot(flat, dy);
-    k.yaw = mgTurn(k.yaw, Math.atan2(dx, -dz), 50 * DEG);
-    k.pitch = mgTurn(k.pitch, -Math.atan2(dy, flat), 50 * DEG);
-    const yaw = k.yaw + (Math.random() * 2 - 1) * k.jitter;
-    const pitch = k.pitch + (Math.random() * 2 - 1) * k.jitter;
-    k.strip.push(k.x, k.y, k.z, k.half, yaw, pitch);
-    if (dist < k.v * 1.5) break;
-    const cp = Math.cos(pitch);
-    k.x += cp * Math.sin(yaw) * k.v;
-    k.y -= Math.sin(pitch) * k.v;
-    k.z -= cp * Math.cos(yaw) * k.v;
-  }
-  return --k.lt >= 0;
-}
-
-/** A ground decal with its own life: BITMAP_MAGIC+1 sub11 and BITMAP_CHROME_ENERGY2. */
 interface MgDecal {
   x: number;
   z: number;
@@ -902,7 +856,7 @@ const mgGiganticStorm = (enh: boolean): Step => (at, c) =>
       return new Vector3(feet.x - f.x * 2, feet.y, feet.z - f.z * 2);
     });
     let siteLt = 20;
-    const bolts: MgBolt[] = [];
+    const bolts: MgThunder[] = [];
     const rings: MgDecal[] = [];
     const energy: MgDecal[] = [];
     const smokes: MgSmoke[] = [];
@@ -979,12 +933,7 @@ const mgGiganticStorm = (enh: boolean): Step => (at, c) =>
           for (let j = 0; j < 4; j++) flashes[i + j] = flashes[last + j];
           flashes.length = last;
         }
-        for (let i = bolts.length - 1; i >= 0; i--) {
-          if (mgBoltTick(bolts[i])) continue;
-          fx.drop(bolts[i].strip);
-          bolts[i] = bolts[bolts.length - 1];
-          bolts.pop();
-        }
+        tickThunderStrips(fx, bolts, true);
         // BITMAP_MAGIC+1 sub11 (MoveHandlers.cpp:1388-1399, ZzzEffect.cpp:9786-9880): Scale (20 - LT) * 0.15, Alpha
         // -0.05 a tick compounding into Light over the last 10, Luminosity down 0.2 a tick below LT 5, turned -yaw.
         for (let i = rings.length - 1; i >= 0; i--) {

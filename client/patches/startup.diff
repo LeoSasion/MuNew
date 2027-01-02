@@ -57,7 +57,7 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..87030f9d 100644
+index 585df385..3a5da780 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
 @@ -1,5 +1,7 @@
@@ -77,6 +77,15 @@ index 585df385..87030f9d 100644
  import { createEngine } from './libs/babylon/utils';
  import { devQuery } from './common/devSeams';
  import {
+@@ -21,7 +23,7 @@ import {
+ } from './libs/renderScale';
+ import { upscaleLive } from './scenes/upscale';
+ import { TestScene } from './scenes/testScene';
+-import { loadMapIntoScene } from './libs/mu/loadMapIntoScene';
++import { canWarpInPlace, loadMapIntoScene } from './libs/mu/loadMapIntoScene';
+ import { prefetchWorldTerrain } from './libs/mu/prefetchWorld';
+ import { createWorld } from './ecs/createWorld';
+ import { EventBus } from './libs/eventBus';
 @@ -68,22 +70,17 @@ reaction(
    name => setKeyProfile(name)
  );
@@ -157,16 +166,24 @@ index 585df385..87030f9d 100644
        scene.render();
      }
  
-@@ -305,14 +311,23 @@ EventBus.on('requestWarp', ({ map, pos }) => {
- 
+@@ -298,21 +304,27 @@ window.addEventListener('resize', onResize);
+ onResize();
+
+ EventBus.on('requestWarp', ({ map, pos }) => {
+-  // Every warp, the step from the login backdrop to the character one
+-  // included: that one is a full terrain swap plus the character line-up, and
+-  // skipping the screen for it meant watching both load on an open scene.
+-  Store.setSceneLoading(true);
++  if (!canWarpInPlace(world, map)) Store.setSceneLoading(true);
+
    // The terrain files go out together, before the loader's first await; the
    // loader picks up the same promises (prefetchWorld.ts).
 -  if (map !== world.mapIndex) prefetchWorldTerrain(map);
 +  if (map !== world.mapIndex) prefetchWorldTerrain(map, pos);
- 
+
    loadMapIntoScene(world, map, pos);
  });
- 
+
 -preloadPregameSprites()
 -  .finally(() => Store.setSpritesLoading(false))
 -  .then(() => preloadWorldSprites());
@@ -182,7 +199,7 @@ index 585df385..87030f9d 100644
 +  },
 +  { fireImmediately: true }
 +);
- 
+
  // The published server list (`common/serverList.ts`), once per launch. Nothing
  // waits on it: it fills the picker when it lands, and the saved servers are
 diff --git a/src/main.tsx b/src/main.tsx

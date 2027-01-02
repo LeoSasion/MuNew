@@ -1,6 +1,6 @@
 // A repack can change every chunk URL without changing one GLB. Keep only
 // recipes whose cached inputs still reconstruct the current file exactly.
-import { bodySize, imageSize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
+import { bodyKey, bodySize, imageSize, restoreModel, valid, type Recipe } from './modelRecipe.ts';
 import { assetResponse, decodeSized, matchesSha256, readBounded, sha256Hex } from './sharedCache.ts';
 import { modelPath } from './modelPath.ts';
 
@@ -11,17 +11,23 @@ export const reuseSuffix = '?mu-reuse';
 
 export async function decodeCatalog(response: Response): Promise<Catalog> {
   if (!assetResponse(response)) throw Error('Missing model catalog');
-  let value = await response.json();
-  if (typeof value?.gzip === 'string') {
-    const { size, gzip } = value;
-    if (!Number.isSafeInteger(size) || size < 1 || size > limit || gzip.length > size)
-      throw Error('Invalid model catalog size');
-    const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
-    const json = await decodeSized(new Response(data), size, true);
-    value = JSON.parse(new TextDecoder().decode(json));
-  }
+  return unpackCatalog(await response.json());
+}
+
+function asCatalog(value: unknown): Catalog {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid model catalog');
-  return value;
+  return value as Catalog;
+}
+
+async function unpackCatalog(value: unknown): Promise<Catalog> {
+  const record = asCatalog(value);
+  const { size, gzip } = record;
+  if (typeof gzip !== 'string') return record;
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1 || size > limit || gzip.length > size)
+    throw Error('Invalid model catalog size');
+  const data = Uint8Array.from(atob(gzip), c => c.charCodeAt(0));
+  const json = await decodeSized(new Response(data), size, true);
+  return asCatalog(JSON.parse(new TextDecoder().decode(json)));
 }
 
 export async function localCatalog(match: Match, path: string, expected?: string) {
@@ -31,14 +37,13 @@ export async function localCatalog(match: Match, path: string, expected?: string
     const bytes = await readBounded(response, limit);
     // Another tab may have updated this catalog since the downloader validated it.
     if (expected && !(await sha256Hex(bytes)).startsWith(expected)) return;
-    return await decodeCatalog(new Response(bytes as BodyInit));
+    return await unpackCatalog(JSON.parse(new TextDecoder().decode(bytes)));
   } catch { /* An old or interrupted download is optional. */ }
 }
 
 function equivalent(previous: unknown, current: Recipe): previous is Recipe {
-  const id = (body: Recipe[1]) => typeof body === 'string' ? body : body[0];
   return valid(previous) && previous[0] === current[0] && previous[2] === current[2] &&
-    (id(previous[1]) !== id(current[1]) || JSON.stringify(previous[3]) !== JSON.stringify(current[3]));
+    (bodyKey(previous[1]) !== bodyKey(current[1]) || JSON.stringify(previous[3]) !== JSON.stringify(current[3]));
 }
 
 // Never fetch obsolete URLs. Validate against the new catalog even when the
@@ -52,7 +57,7 @@ export async function localModel(previous: unknown, current: Recipe, match: Matc
   }
   try {
     const [, body, size, parts] = previous;
-    const source = await chunk(typeof body === 'string' ? body : body[0], bodySize(body, size), true);
+    const source = await chunk(bodyKey(body), bodySize(body, size), true);
     const tiles = [];
     const images = new Map<string, Uint8Array>();
     for (const part of parts) {

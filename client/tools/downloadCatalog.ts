@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { bodySize, imageSize, restoreModel, valid } from '../src/common/modelRecipe.ts';
+import { bodyKey, bodySize, imageSize, restoreModel, valid } from '../src/common/modelRecipe.ts';
 import { dirname, join } from 'node:path';
 import type { AssetGroup, AssetsIndex, Variant } from '../src/common/downloadPlan';
 import { BLOCK, DIGEST, MAX_UPDATES, blockCount } from '../src/common/assetUpdates.ts';
@@ -121,7 +121,7 @@ export function downloadCatalog(root: string) {
         files.set(file, bytes);
         return bytes;
       }
-      const source = gunzipSync(readChunk(typeof body === 'string' ? body : body[0], '.bin'),
+      const source = gunzipSync(readChunk(bodyKey(body), '.bin'),
         { maxOutputLength: bodySize(body, size) });
       const tiles = parts.map(part => typeof part[2] === 'string' ? readChunk(part[2], '.img', imageSize(part)) : undefined);
       const raw = restoreModel(entry, source, tiles);

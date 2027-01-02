@@ -43,6 +43,18 @@ class ModelReplayTests(unittest.TestCase):
         self.add('Logo/a.glb', glb(noise(0), noise(1), label='logo'))
         models.pack_models(self.root, scene=False, core=True)
 
+    def test_replay_reuses_intact_source_and_masks_without_mutating_it(self):
+        raw = glb(noise(6))
+        name = 'game-assets/Monster/body.glb'
+
+        def payload(slots):
+            return replay._payload('glb', [], [[name, len(raw), slots]], lambda *_: raw)
+
+        self.assertIs(payload([]), raw)
+        masked = payload([[32, 120], [210, 23]])
+        self.assertEqual(masked, raw[:32] + bytes(120) + raw[152:210] + bytes(23) + raw[233:])
+        self.assertNotEqual(masked, raw)
+
     def test_verified_shared_bodies_serve_identical_get_head_etag_and_ranges(self):
         self.example()
         original = release.inventory(self.dist)

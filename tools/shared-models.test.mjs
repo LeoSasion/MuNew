@@ -4,6 +4,37 @@ import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { restoreModel, valid } from '../client/src/common/modelRecipe.ts';
+import { localCatalog } from '../client/src/common/modelReuse.ts';
+import { decodeSized, readBounded } from '../client/src/common/sharedCache.ts';
+
+test('small catalog buffers follow received bytes while declared chunks require the exact size', async () => {
+  const ceiling = 1024 * 1024;
+  const small = await readBounded(new Response('{}', { headers: { 'Content-Length': String(ceiling) } }), ceiling);
+  assert.equal(small.buffer.byteLength, 2);
+  const split = () => new Response(new ReadableStream({ start(controller) {
+    for (const n of [1, 5, 1, 11]) controller.enqueue(new Uint8Array(n).fill(n));
+    controller.close();
+  } }), { headers: { 'Content-Length': '1' } });
+  const result = await readBounded(split(), ceiling);
+  assert.equal(result.length, 18);
+  assert.ok(result.buffer.byteLength <= 36);
+  assert.deepEqual(result, await decodeSized(split(), 18, false));
+  await assert.rejects(readBounded(split(), 17), /Oversized/);
+  await assert.rejects(decodeSized(split(), 19, false), /Truncated/);
+});
+
+test('local catalogs verify original bytes, preserve UTF-8 names and reject non-object contents', async () => {
+  const record = { '角色.glb': 'x'.repeat(400) };
+  for (const obj of [record, ['bad']]) {
+    const raw = Buffer.from(JSON.stringify(obj));
+    for (const payload of [raw, Buffer.from(JSON.stringify({ size: raw.length, gzip: gzipSync(raw).toString('base64') }))]) {
+      const match = async () => new Response(payload);
+      const hash = createHash('sha256').update(payload).digest('hex');
+      assert.deepEqual(await localCatalog(match, 'slot', hash), obj === record ? obj : undefined);
+      assert.equal(await localCatalog(match, 'slot', '0'.repeat(64)), undefined);
+    }
+  }
+});
 
 const root = './munew-models/';
 const path = './game-assets/Object1/tree.glb';
@@ -571,4 +602,26 @@ test('six common directories stay hot across repeated visits to three maps', asy
   }
   assert.equal(seen.filter(name => name.endsWith('.json')).length, 5);
   assert.deepEqual([local, prior], [4, 9]);
+});
+
+test('adjacent image slots need no empty body spans and do not expose shared input', () => {
+  const tiles = Array.from({ length: 64 }, (_, i) => Uint8Array.of(i, 255 - i));
+  const parts = tiles.map((_, i) => [28 + 2 * i, 2, i.toString(16).padStart(32, '0')]);
+  const size = 28 + 2 * tiles.length;
+  for (const sourceSize of [28, size]) {
+    const data = new Uint8Array(sourceSize).fill(42);
+    const entry = [sha, sourceSize === size ? body : [body, 0, sourceSize], size, parts];
+    assert.ok(valid(entry));
+    const slices = [];
+    data.subarray = function (a, b) {
+      slices.push([a, b]);
+      return Uint8Array.prototype.subarray.call(this, a, b);
+    };
+    const result = restoreModel(entry, data, tiles);
+    assert.deepEqual(slices, [[0, 28]]);
+    assert.deepEqual(result, Uint8Array.from([...Array(28).fill(42), ...tiles.flatMap(t => [...t])]));
+    structuredClone(result, { transfer: [result.buffer] });
+    assert.equal(data.byteLength, sourceSize);
+    assert.equal(tiles.at(-1)[0], 63);
+  }
 });

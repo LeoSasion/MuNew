@@ -21,14 +21,11 @@
  * Driven by: `effects.spawn('spiritSwarm', …)` (skillVisuals.ts row 9). Read by: nobody.
  */
 import {
-  CreateGreasedLine,
-  GreasedLineMeshMaterialType,
   Matrix,
   Quaternion,
   TransformNode,
   Vector3,
   type GreasedLineMesh,
-  type IGreasedLineMaterial,
   type Mesh,
   type Scene,
   type StandardMaterial,
@@ -37,27 +34,14 @@ import {
 import { loadGLTF } from '../common/modelLoader';
 import { Store } from '../store';
 import type { TestScene } from '../scenes/testScene';
-import { LiveList, setupEffectMaterial, darkCardGain, darkRibbonSheet, reportTextureError, fadeOut, luma, type PointSource, type RGB } from './core';
+import { LiveList, darkCardGain, fadeOut, luma, type PointSource, type RGB } from './core';
 import { inPlaceLines, type InPlaceLines } from './greasedLineInPlace';
 import { releaseGreasedLineMaterial } from './greasedLineRelease';
-import type { TaperShape } from './joint';
+import { makeLine, resampleCurve, steerFlight, taper, TAIL_SAMPLE_SECONDS, type Flight, type TaperShape } from './joint';
 import { reseat, subtractMaterial } from './model';
 import type { EffectHandle } from './layer';
 
 // ---- 1. tuning -------------------------------------------------------------
-
-/** A head records its position once a tick, like joint.ts trails. */
-const TAIL_SAMPLE_SECONDS = 0.04;
-
-/** Wander damping per tick and the band escape pitch (joint.ts: the original's `Direction *= 0.6 / 0.8`, `Angle[0] = ±5`). */
-const WANDER_DAMP_PITCH = 0.6;
-const WANDER_DAMP_YAW = 0.8;
-const BAND_ESCAPE_PITCH = (5 * Math.PI) / 180;
-
-/** joint.ts `taper: true`: nose width and reach, tail falloff. */
-const NOSE_WIDTH = 0.5;
-const NOSE_SPAN = 0.12;
-const TAIL_FALLOFF = 0.55;
 
 /** The sway grows in over this much of the ribbon behind the head (joint.ts waveLine). */
 const WAVE_NECK = 0.2;
@@ -136,15 +120,6 @@ export function spiritSwarmCount(): number {
   return live.size;
 }
 
-function taper(s: number, shape: TaperShape): number {
-  const noseWidth = shape.nose ?? NOSE_WIDTH;
-  const span = shape.span ?? NOSE_SPAN;
-  const hold = shape.hold ?? 0;
-  const falloff = shape.falloff ?? TAIL_FALLOFF;
-  const nose = Math.min(1, noseWidth + (s * (1 - noseWidth)) / span);
-  return nose * Math.pow(1 - Math.max(0, s - hold) / (1 - hold), falloff);
-}
-
 interface Ribbon {
   mesh: GreasedLineMesh;
   lines: InPlaceLines | null;
@@ -159,76 +134,29 @@ const ribbonGain = (scene: Scene, r: SwarmRibbon): number => Math.min(r.maxCover
 /** `count` dark textured lines of `n` points in one GreasedLine, set up as joint.ts `makeLine` sets up a subtract ribbon with a sheet. */
 function darkRibbon(scene: Scene, at: Vector3, count: number, n: number, widths: number[], r: SwarmRibbon): Ribbon {
   const lines: number[][] = [];
-  const uvs: number[] = [];
   for (let l = 0; l < count; l++) {
     const line = new Array<number>(n * 3);
     for (let i = 0; i < n; i++) {
       line[i * 3] = at.x;
       line[i * 3 + 1] = at.y;
       line[i * 3 + 2] = at.z;
-      const u = 1 - i / (n - 1);
-      uvs.push(u, 0, u, 1);
     }
     lines.push(line);
   }
-  const mesh = CreateGreasedLine(
-    'fxSpiritSwarm',
-    { points: lines, updatable: true, uvs, widths },
-    { width: r.width, sizeAttenuation: false, materialType: GreasedLineMeshMaterialType.MATERIAL_TYPE_STANDARD },
-    scene
-  ) as GreasedLineMesh;
-  mesh.isPickable = false;
-  mesh.doNotSyncBoundingInfo = true;
-  mesh.alwaysSelectAsActiveMesh = true;
-  mesh.metadata = { brightMesh: false };
-  const glMat = mesh.greasedLineMaterial as IGreasedLineMaterial | undefined;
-  if (glMat) glMat.color = null;
+  const { mesh } = makeLine(scene, lines, r.colour, r.width, {
+    blend: 'subtract', texture: r.texture, maxCover: r.maxCover,
+  }, widths, 'fxSpiritSwarm');
   const std = mesh.material as StandardMaterial;
-  const gain = ribbonGain(scene, r);
-  setupEffectMaterial(std);
-  std.alpha = gain;
-  if (glMat) glMat.visibility = -1;
-  void darkRibbonSheet(scene, r.texture).then(tex => {
-    if (mesh.isDisposed()) return;
-    std.opacityTexture = tex;
-    if (glMat) glMat.visibility = 1;
-  }).catch(reportTextureError);
-  (scene as TestScene).look?.glow.addExcludedMesh(mesh);
-  return { mesh, lines: inPlaceLines(mesh, n, count), std, spec: r, gain };
+  const moving = inPlaceLines(mesh, n, count);
+  if (moving) mesh.onDisposeObservable.addOnce(() => moving.dispose());
+  return { mesh, lines: moving, std, spec: r, gain: std.alpha };
 }
 
 function releaseRibbon(scene: Scene, r: Ribbon): void {
-  r.lines?.dispose();
+  if (r.mesh.isDisposed()) return;
   (scene as TestScene).look?.glow.removeExcludedMesh(r.mesh);
   releaseGreasedLineMaterial(r.mesh);
   r.mesh.dispose();
-}
-
-/** Catmull-Rom through `count` points of `src` from `si`, `steps` pieces per segment, into `out` (joint.ts resampleCurve). */
-function resample(src: Float32Array, si: number, count: number, out: Float32Array, steps: number): void {
-  let o = 0;
-  for (let i = 0; i < count - 1; i++) {
-    const a = si + Math.max(0, i - 1) * 3;
-    const b = si + i * 3;
-    const c = si + (i + 1) * 3;
-    const d = si + Math.min(count - 1, i + 2) * 3;
-    for (let k = 0; k < steps; k++) {
-      const t = k / steps;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      for (let j = 0; j < 3; j++) {
-        const p0 = src[a + j];
-        const p1 = src[b + j];
-        const p2 = src[c + j];
-        const p3 = src[d + j];
-        out[o++] = 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (3 * p1 - p0 - 3 * p2 + p3) * t3);
-      }
-    }
-  }
-  const e = si + (count - 1) * 3;
-  out[o] = src[e];
-  out[o + 1] = src[e + 1];
-  out[o + 2] = src[e + 2];
 }
 
 /** Flat unit normals across a curve of `n` points (0 where it has no heading), two per point. */
@@ -287,12 +215,7 @@ function sway(
   }
 }
 
-interface Flier {
-  head: Vector3;
-  yaw: number;
-  pitch: number;
-  wanderPitch: number;
-  wanderYaw: number;
+interface Flier extends Flight {
   velocity: number;
   seek: PointSource;
   track?: (head: Vector3) => void;
@@ -376,6 +299,17 @@ function buildRig(scene: Scene, at: Vector3, opts: SpiritSwarmOptions, count: nu
     active: true,
     disposed: false,
   };
+
+  // A closed scene cannot leave a pooled rig retaining its meshes and materials.
+  const retire = () => {
+    const index = pool.indexOf(rig);
+    if (index >= 0) {
+      pool.splice(index, 1);
+      disposeRig(rig);
+    }
+  };
+  rig.body.mesh.onDisposeObservable.addOnce(retire);
+  rig.spine.mesh.onDisposeObservable.addOnce(retire);
 
   // The skulls: thin instances of one silhouette mesh and one sheet mesh, each instance a
   // spirit's model.ts node (scale, aim yaw, position) over the mesh's own seated frame.
@@ -500,9 +434,12 @@ function disposeRig(rig: Rig): void {
 }
 
 function releaseRig(rig: Rig): void {
+  if (pool.length >= POOL_MAX || rig.scene.isDisposed || rig.body.mesh.isDisposed() || rig.spine.mesh.isDisposed()) {
+    disposeRig(rig);
+    return;
+  }
   showRig(rig, false);
-  if (pool.length < POOL_MAX && !rig.body.mesh.isDisposed() && !rig.scene.isDisposed) pool.push(rig);
-  else disposeRig(rig);
+  pool.push(rig);
 }
 
 function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandle {
@@ -552,32 +489,8 @@ function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandl
     h.z += Math.cos(f.yaw) * flat * dt;
     h.y += f.velocity * Math.sin(f.pitch) * dt;
     if (!sample) return;
-    // joint.ts `steer`: MoveHumming toward the seek point, the damped wander, the terrain band.
     f.seek(seekPoint);
-    const dx = seekPoint.x - h.x;
-    const dy = seekPoint.y - h.y;
-    const dz = seekPoint.z - h.z;
-    const rate = opts.seekRate;
-    const dYaw = Math.atan2(dx, dz) - f.yaw;
-    f.yaw += Math.max(-rate, Math.min(rate, Math.atan2(Math.sin(dYaw), Math.cos(dYaw))));
-    const dPitch = Math.atan2(dy, Math.hypot(dx, dz) || 1) - f.pitch;
-    f.pitch += Math.max(-rate, Math.min(rate, dPitch));
-    f.wanderPitch += (Math.random() * 2 - 1) * opts.wander.pitch;
-    f.wanderYaw += (Math.random() * 2 - 1) * opts.wander.yaw;
-    f.pitch += f.wanderPitch;
-    f.yaw += f.wanderYaw;
-    f.wanderPitch *= WANDER_DAMP_PITCH;
-    f.wanderYaw *= WANDER_DAMP_YAW;
-    const ground = Store.world?.getTerrainHeight(h.x, h.z) ?? -9999;
-    if (ground > -9000) {
-      if (h.y < ground + opts.band.floor) {
-        f.wanderPitch = 0;
-        f.pitch = BAND_ESCAPE_PITCH;
-      } else if (h.y > ground + opts.band.ceiling) {
-        f.wanderPitch = 0;
-        f.pitch = -BAND_ESCAPE_PITCH;
-      }
-    }
+    steerFlight(f, opts, seekPoint);
   };
 
   return live.push({
@@ -645,12 +558,12 @@ function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandl
         const bi = i * perSpirit * n * 3;
         // Commit the head before reusing the rig's single curve for its followers.
         if (bodyPts) {
-          resample(hist, i * hn * 3, hn, curve, steps);
+          resampleCurve(hist, curve, steps, i * hn * 3, hn);
           normals(curve, n, nrm);
           sway(curve, nrm, n, bodyTable, cosB, sinB, bodyPts, bi);
         }
         if (!spinePts && !(bodyPts && wisps)) continue;
-        resample(fhist, i * hn * 3, hn, curve, steps);
+        resampleCurve(fhist, curve, steps, i * hn * 3, hn);
         normals(curve, n, nrm);
         if (bodyPts) {
           for (let k = 0; k < wisps; k++) {
@@ -672,6 +585,5 @@ function spawn(scene: Scene, at: Vector3, opts: SpiritSwarmOptions): EffectHandl
 }
 
 export const spiritSwarmLayer = live.layer('spiritSwarm', spawn, () => {
-  for (const rig of pool) disposeRig(rig);
-  pool.length = 0;
+  while (pool.length) disposeRig(pool.pop()!);
 });

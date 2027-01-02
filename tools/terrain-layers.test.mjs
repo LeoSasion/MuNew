@@ -24,6 +24,32 @@ test('bulk parsing and full tile slots can finish before light arrives', async (
   assert.equal((await core).terrainLightBytes[0], 3);
 });
 
+test('priority alone needs one subscription per URL and no mapping barrier', async () => {
+  const parsed = Promise.withResolvers(), seen = [], uses = [];
+  const priority = layerPlan(names, [cells, {}], { x: 10, y: 20 });
+  const { core, tiles } = startTerrainInputs(names, file => {
+    const bytes = Promise.resolve(Uint8Array.of(names.indexOf(file)));
+    if (names.indexOf(file) >= 5) {
+      seen.push(file);
+      bytes.then = function (...args) { uses.push(file); return Promise.prototype.then.apply(this, args); };
+    }
+    return bytes;
+  }, () => parsed.promise, Promise.resolve(priority));
+  assert.deepEqual((await tiles).map(b => b[0]), [5, 6, 7, 5, 9]);
+  assert.deepEqual(seen, priority.order);
+  assert.deepEqual(uses, priority.order);
+  parsed.resolve(mapping());
+  await core;
+});
+
+test('concurrent tile failures report the highest priority failure first', async () => {
+  const priority = layerPlan(names, [cells, {}], { x: 10, y: 20 });
+  await assert.rejects(readTerrainInputs(names, async file => {
+    if (names.indexOf(file) >= 5) throw Error(file);
+    return Uint8Array.of(0);
+  }, async () => mapping(), Promise.resolve(priority)), { message: names[7] });
+});
+
 test('lighting inputs do not wait for a slow tile even when a substitution needs verification', async () => {
   const slow = Promise.withResolvers();
   const bulk = mapping();
