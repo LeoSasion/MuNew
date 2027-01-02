@@ -21,7 +21,7 @@ export function foliageMaterial(
     roughness:
       species === 'stump' ? 0.84 : pine ? 0.51 : grass ? 0.56 : species === 'fern' ? 0.69 : 0.59,
     cutoff: pine ? 0.29 : 0.32,
-    doubleSided: true,
+    doubleSided: species === 'stump' || species === 'oak',
   };
   if (!scatter || species === 'stump' || species === 'oak') return base;
   return {
@@ -65,84 +65,99 @@ export function leafThickness(species: Species, rgba: Uint8Array, n: number) {
   return map;
 }
 
+// One reflectance rule for every living leaf. Colours here are linear;
+// this is a ratio of pigments, not a clamp on the final, lit pixels.
+export const LEAF_BACK = 0.8;
+
 type BladeMesh = {
-  positions: number[];
-  normals: number[];
-  colours: number[];
-  uvs: number[];
-  indices: number[];
+  positions: ArrayLike<number>;
+  normals: ArrayLike<number>;
+  colours: ArrayLike<number>;
+  uvs: ArrayLike<number>;
+  indices: ArrayLike<number>;
 };
 
-// Software WebGPU has no scattering pass. With doubleSided the shader
-// inverts the entire normal on a back face, making an overhead sky light
-// a horizontal leaf from only one side. Give each side its own shading
-// normal instead. The two windings need back-face culling, not an offset.
-// Mutate only a fresh, unshared prototype. Each chart must be disjoint.
-export function wrapLeafNormals(mesh: BladeMesh, woodU = Infinity) {
-  const { positions: p, normals: n, colours: c, uvs: uv, indices } = mesh;
-  const reverse = new Int32Array(p.length / 3).fill(-1);
-  for (let i = 0; i < reverse.length; i++) {
-    if (uv[2 * i] >= woodU) continue;
+type LeafKind =
+  Exclude<Species, 'oak' | 'stump'> | 'rosette' | 'bush' | 'tuft' | 'ivy' | 'field' | 'canopy';
+
+// A double-sided material flips the entire normal, including its sky term.
+// Keep the same UVs and coverage but give each winding its own normal and
+// albedo. Each prototype is built once, including on the scattering path.
+// Wood uses a disjoint chart. World-space batches have no local crown axis.
+export function leafFaces(mesh: BladeMesh, kind: LeafKind, woodU = Infinity) {
+  const { positions: p, normals: n, colours: c, uvs: uv, indices: src } = mesh;
+  const count = p.length / 3;
+  const mixed = Number.isFinite(woodU);
+  const reverse = mixed ? new Int32Array(count).fill(-1) : undefined;
+  let size = count;
+  if (reverse) {
+    for (let i = 0; i < count; i++) if (uv[i * 2] < woodU) reverse[i] = size++;
+  } else size *= 2;
+  const positions = new Float32Array(3 * size),
+    normals = new Float32Array(3 * size),
+    colours = new Float32Array(4 * size),
+    uvs = new Float32Array(2 * size),
+    indices = new Uint32Array(2 * src.length);
+  positions.set(p);
+  normals.set(n);
+  colours.set(c);
+  uvs.set(uv);
+  indices.set(src);
+  const local = kind !== 'ivy' && kind !== 'field' && kind !== 'canopy';
+  const rosette = kind === 'rosette';
+  // Low moonlight and lanterns graze upright leaves. Bend a thin blade
+  // toward the sky while keeping the fold and its changing azimuth.
+  // Retain more of the original slope in the larger, woody crowns.
+  const lift = kind === 'pine' || kind === 'canopy' ? 1.12 : kind === 'thorn' ? 1.49 : 1.94;
+  for (let i = 0; i < count; i++) {
+    const back = reverse ? reverse[i] : count + i;
+    if (back < 0) continue;
     const k = i * 3,
-      j = i * 4,
-      x = n[k],
+      j = back * 3;
+    const x = n[k],
       y = n[k + 1],
       z = n[k + 2];
-    // Blend the local fold with the outside of the crown. The underside
-    // is more diffuse, and slightly paler where it catches skylight.
-    const spread = 0.18 / Math.max(0.075, Math.hypot(p[k], p[k + 2]));
-    const side = (sign: number) => {
-      const a = sign * x + p[k] * spread,
-        b = 0.46 + 0.58 * Math.max(0, y * sign) + 0.15 * Math.abs(y),
-        d = sign * z + p[k + 2] * spread;
-      const s = 1 / Math.hypot(a, b, d);
-      return [a * s, b * s, d * s] as const;
-    };
-    [n[k], n[k + 1], n[k + 2]] = side(1);
-    reverse[i] = p.length / 3;
-    p.push(p[k], p[k + 1], p[k + 2]);
-    n.push(...side(-1));
-    uv.push(uv[2 * i], uv[2 * i + 1]);
-    c.push(
-      Math.min(1, c[j] * 1.08),
-      Math.min(1, c[j + 1] * 1.12),
-      Math.min(1, c[j + 2] * 1.18),
-      c[j + 3]
-    );
+    const spread = local ? 0.13 / Math.max(0.075, Math.hypot(p[k], p[k + 2])) : 0;
+    const dx = local ? p[k] * spread : 0,
+      dz = local ? p[k + 2] * spread : 0;
+    const v = uv[2 * i + 1];
+    const thin = kind === 'fern' || rosette ? v * (2 - v) : 1;
+    const sky = 0.51 + (lift - 0.51) * thin;
+    // A rosette has a sheltered cup and exposed, upright tips. Keep
+    // more of the front's varying slope to reveal folds under lamps.
+    const top = (rosette ? 1.01 + 0.57 * v : sky) + 0.74 * Math.max(0, y);
+    const under = (rosette ? 1.41 + 1.82 * thin : sky * 1.21) + 0.44 * Math.max(0, -y);
+    const a = 1 / Math.hypot(x + dx, top, z + dz);
+    const b = 1 / Math.hypot(dx - x, under, dz - z);
+    normals[k] = (x + dx) * a;
+    normals[k + 1] = top * a;
+    normals[k + 2] = (z + dz) * a;
+    normals[j] = (dx - x) * b;
+    normals[j + 1] = under * b;
+    normals[j + 2] = (dz - z) * b;
+    for (let t = 0; t < 3; t++) {
+      positions[j + t] = p[k + t];
+      const at = 4 * i + t;
+      // Preserve the green pinnae gradient on both sides of a fern.
+      if (kind === 'fern') {
+        const weight = (t === 1 ? 0.39 : 0.25) * thin * (1 - Math.abs(y));
+        colours[at] += weight * (1 - c[at]);
+      }
+      colours[4 * back + t] = colours[at] * LEAF_BACK;
+    }
+    colours[4 * back + 3] = c[4 * i + 3];
+    uvs[2 * back] = uv[2 * i];
+    uvs[2 * back + 1] = v;
   }
-  const count = indices.length;
-  for (let i = 0; i < count; i += 3) {
-    const a = reverse[indices[i]],
-      b = reverse[indices[i + 1]],
-      c = reverse[indices[i + 2]];
-    if (a >= 0 && b >= 0 && c >= 0) indices.push(a, c, b);
+  let end = src.length;
+  for (let i = 0; i < src.length; i += 3) {
+    const a = reverse ? reverse[src[i]] : count + src[i];
+    const b = reverse ? reverse[src[i + 1]] : count + src[i + 1];
+    const c = reverse ? reverse[src[i + 2]] : count + src[i + 2];
+    if (a < 0 || b < 0 || c < 0) continue;
+    indices[end++] = a;
+    indices[end++] = c;
+    indices[end++] = b;
   }
-}
-
-// Fern charts run from the thick base at V=0 to the thin tip at V=1.
-// Apply once to a wrapped prototype. Let both sides see some sky while
-// preserving the horizontal fold and the darker overlapping stems.
-export function softenFernBacklight(mesh: BladeMesh) {
-  const { normals, colours, uvs } = mesh;
-  const count = normals.length / 3;
-  for (let i = 0; i < count; i++) {
-    const v = uvs[i * 2 + 1];
-    if (!v) continue;
-    const k = i * 3,
-      j = i * 4;
-    const back = i >= count / 2;
-    const thin = v * (2 - v);
-    const wrap = thin * (back ? 1 : 0.72) * (1 - normals[k + 1]);
-    const y = normals[k + 1] + 2.25 * wrap;
-    const length = Math.hypot(normals[k], y, normals[k + 2]);
-    normals[k] /= length;
-    normals[k + 1] = y / length;
-    normals[k + 2] /= length;
-
-    // Compress the dark end of the vertex gradient. Leave the brightest
-    // tips alone and favour green so warm lamps do not bleach the blade.
-    colours[j] += 0.56 * wrap * (1 - colours[j]);
-    colours[j + 1] += 0.94 * wrap * (1 - colours[j + 1]);
-    colours[j + 2] += 0.64 * wrap * (1 - colours[j + 2]);
-  }
+  return { positions, normals, uvs, colours, indices: indices.subarray(0, end) };
 }

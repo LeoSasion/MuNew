@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { canScatterLeaves, foliageMaterial, leafThickness, wrapLeafNormals } from './leaf';
+import { canScatterLeaves, foliageMaterial, leafThickness, leafFaces, LEAF_BACK } from './leaf';
+import { bramble, BARK_U } from './bramble';
 import { shoots, grow } from './flora';
 import { variations } from './vegetation';
 
@@ -14,7 +15,8 @@ it('reserves backlighting only for leaf tissue on a capable pipeline', () => {
     const fallback = foliageMaterial(species, false);
     expect(fallback.lobes).toBeUndefined();
     expect(fallback.cutoff).toBe(m.cutoff);
-    expect(fallback.doubleSided).toBe(true);
+    expect(fallback.doubleSided).toBe(false);
+    expect(m.doubleSided).toBe(false);
   }
   for (const species of ['oak', 'stump'] as const)
     expect(foliageMaterial(species, true).lobes).toBeUndefined();
@@ -68,30 +70,112 @@ it('retains the leaf silhouette, UVs, cutout and fold on both sides without copy
     colours: Array.from({ length: 6 }, () => [0.9, 0.8, 0.7, 0.5]).flat(),
     indices: [0, 1, 2, 3, 4, 5],
   };
-  const front = mesh.positions.slice();
-  wrapLeafNormals(mesh, 0.75);
-  expect(mesh.indices).toEqual([0, 1, 2, 3, 4, 5, 6, 8, 7]);
-  expect(mesh.positions).toEqual([...front, ...front.slice(0, 9)]);
-  expect(mesh.normals.slice(9, 18)).toEqual([1, 0, 0, 1, 0, 0, 1, 0, 0]);
-  expect(mesh.normals[6]).toBeGreaterThan(0);
-  expect(mesh.normals[24]).toBeLessThan(0);
-  expect(mesh.uvs.slice(12)).toEqual(mesh.uvs.slice(0, 6));
-  expect(mesh.colours.every((v, i) => (i % 4 === 3 ? v === 0.5 : v <= 1))).toBe(true);
+  const original = structuredClone(mesh);
+  const out = leafFaces(mesh, 'bush', 0.75);
+  expect(mesh).toEqual(original);
+  expect([...out.indices]).toEqual([0, 1, 2, 3, 4, 5, 6, 8, 7]);
+  expect([...out.positions]).toEqual([...mesh.positions, ...mesh.positions.slice(0, 9)]);
+  expect([...out.normals.slice(9, 18)]).toEqual([1, 0, 0, 1, 0, 0, 1, 0, 0]);
+  expect(out.normals[6]).toBeGreaterThan(0);
+  expect(out.normals[24]).toBeLessThan(0);
+  expect(out.uvs.slice(12)).toEqual(out.uvs.slice(0, 6));
+  expect(out.colours.every((v, i) => (i % 4 === 3 ? v === 0.5 : v <= 1))).toBe(true);
   for (const i of [0, 1, 2, 6, 7, 8]) {
-    expect(mesh.normals[i * 3 + 1]).toBeGreaterThan(0.3);
-    expect(Math.hypot(...mesh.normals.slice(3 * i, 3 * i + 3))).toBeCloseTo(1, 6);
+    expect(out.normals[i * 3 + 1]).toBeGreaterThan(0.82);
+    expect(Math.hypot(...out.normals.slice(3 * i, 3 * i + 3))).toBeCloseTo(1, 6);
   }
 });
 
-it('keeps each woodland leaf chart intact when scattering is unavailable', () => {
-  for (const species of ['pine', 'fern', 'sedge', 'thorn'] as const) {
-    const { leaves } = grow(species, 0);
-    const count = leaves.indices.length;
-    wrapLeafNormals(leaves);
-    expect(leaves.indices.length).toBe(count * 2);
-    const half = leaves.positions.length / 6;
-    expect(leaves.positions.slice(half * 3)).toEqual(leaves.positions.slice(0, half * 3));
-    expect(leaves.uvs.slice(half * 2)).toEqual(leaves.uvs.slice(0, half * 2));
-    expect(leaves.normals.every(Number.isFinite)).toBe(true);
+it('keeps both faces coincident with a darker linear underside across cultivars and atlases', () => {
+  expect(LEAF_BACK).toBeGreaterThanOrEqual(0.72);
+  expect(LEAF_BACK).toBeLessThanOrEqual(0.88);
+  for (const kind of ['rosette', 'bush', 'tuft', 'fern', 'thorn', 'sedge', 'pine'] as const) {
+    const garden = kind === 'rosette' || kind === 'bush' || kind === 'tuft';
+    for (let i = 0; i < (garden ? 3 : variations[kind]); i++) {
+      const m = garden ? bramble(301 + 71 * i, kind) : grow(kind, i).leaves;
+      const cut = garden ? BARK_U : Infinity;
+      const { indices, normals, positions, uvs, colours } = leafFaces(m, kind, cut);
+      let back = m.positions.length / 3;
+      let faces = m.indices.length;
+      for (let j = 0; j < m.indices.length; j += 3) {
+        if (m.uvs[m.indices[j] * 2] >= cut) continue;
+        for (const k of [0, 2, 1]) {
+          const a = m.indices[j + k],
+            b = indices[faces++];
+          if (
+            b < m.positions.length / 3 ||
+            positions[3 * a] !== positions[3 * b] ||
+            positions[3 * a + 1] !== positions[3 * b + 1] ||
+            positions[3 * a + 2] !== positions[3 * b + 2]
+          )
+            throw Error('Broken reverse winding: ' + kind);
+        }
+      }
+      expect(faces).toBe(indices.length);
+      for (let j = 0; j < m.positions.length / 3; j++) {
+        if (m.uvs[2 * j] >= cut) {
+          if (
+            colours[j * 4] !== Math.fround(m.colours[j * 4]) ||
+            normals[j * 3 + 1] !== Math.fround(m.normals[j * 3 + 1])
+          )
+            throw Error('Changed bark');
+          continue;
+        }
+        for (let ch = 0; ch < 4; ch++) {
+          const scale = ch === 3 ? 1 : LEAF_BACK;
+          if (colours[back * 4 + ch] !== Math.fround(colours[j * 4 + ch] * scale))
+            throw Error('Back pigment or alpha: ' + kind);
+        }
+        if (uvs[back * 2] !== uvs[j * 2] || uvs[back * 2 + 1] !== uvs[j * 2 + 1])
+          throw Error('Back UV: ' + kind);
+        for (const id of [j, back]) {
+          const n = id * 3;
+          const len = Math.hypot(normals[n], normals[n + 1], normals[n + 2]);
+          if (!(Math.abs(len - 1) < 1e-6 && normals[n + 1] > (kind === 'rosette' ? 0.66 : 0.35)))
+            throw Error('Invalid sky normal: ' + kind);
+        }
+        back++;
+      }
+      expect(positions.length).toBe(3 * back);
+    }
+  }
+});
+
+it('keeps the base of an upright rosette shaded without blacking out its tip', () => {
+  const m = leafFaces(
+    {
+      positions: [0, 0, 0, 0, 1, 0, 0, 1, 1],
+      normals: [1, 0, 0, 1, 0, 0, 1, 0, 0],
+      uvs: [0, 0, 0, 1, 0.5, 1],
+      colours: new Float32Array(12).fill(1),
+      indices: [0, 1, 2],
+    },
+    'rosette'
+  );
+  const sky = (i: number) => m.normals[i * 3 + 1];
+  expect(sky(1) - sky(0)).toBeGreaterThan(0.1);
+  expect(sky(4) - sky(3)).toBeGreaterThan(0.1);
+  expect(sky(4)).toBeGreaterThan(0.9);
+  expect(m.colours[16]).toBeCloseTo(LEAF_BACK);
+});
+
+it('keeps world-space blades independent of their distance from the map origin', () => {
+  for (const kind of ['field', 'ivy', 'canopy'] as const) {
+    const m = {
+      positions: Float32Array.of(0, 0, 0, 0, 1, 0, 0, 1, 1),
+      indices: Uint32Array.of(0, 1, 2),
+      normals: Float32Array.of(1, 0, 0, 1, 0, 0, 1, 0, 0),
+      colours: new Float32Array(12).fill(1),
+      uvs: Float32Array.of(0, 0, 0, 1, 1, 1),
+    };
+    const a = leafFaces(m, kind);
+    const b = leafFaces(
+      { ...m, positions: m.positions.map((v, i) => v + (i % 3 === 0 ? 125 : -132)) },
+      kind
+    );
+    expect(b.normals).toEqual(a.normals);
+    expect(b.colours[12]).toBeCloseTo(LEAF_BACK);
+    expect(b.colours[15]).toBe(1);
+    expect([...b.indices]).toEqual([0, 1, 2, 3, 5, 4]);
   }
 });

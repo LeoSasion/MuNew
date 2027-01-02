@@ -1,6 +1,7 @@
 import type { MeshInput, Renderer } from 'raysynapse';
 import type { Joinery, Finish } from './joinery';
 import { variation, slope } from './material';
+import { leafFaces } from './leaf';
 import { image } from './image';
 
 type Grain = 'wood' | 'hammer' | 'hide' | 'weave' | 'rock';
@@ -23,6 +24,8 @@ const palette: Record<Finish, [number, number, number, number, number, Grain?]> 
   slate: [0.082, 0.098, 0.106, 0, 0.42, 'rock'],
   flax: [0.32, 0.197, 0.099, 0, 0.77, 'weave'],
   pool: [0.015, 0.032, 0.034, 0, 0.079],
+  leaf: [0.056, 0.111, 0.047, 0, 0.62],
+  dryLeaf: [0.147, 0.126, 0.045, 0, 0.759],
   sage: [0.124, 0.184, 0.072, 0, 0.54],
   ochre: [0.53, 0.212, 0.028, 0, 0.5],
   ceramic: [0.249, 0.218, 0.162, 0.11, 0.291],
@@ -149,10 +152,13 @@ export async function mount(
       if (finish === 'flame') material.emissive = [12, 4.67, 1.08];
       const paint = coatings?.[finish];
       Object.assign(material, paint?.material);
+      // Other green surfaces include glass bottles and flower stems.
+      const leaves = finish === 'leaf' || finish === 'dryLeaf' || finish === 'sage';
+      const surface = { ...g, colours: new Float32Array((g.positions.length / 3) * 4).fill(1) };
+      if (leaves) material.doubleSided = false;
       const mesh = r.createMesh({
         name: label + ' / ' + finish,
-        ...g,
-        colours: new Float32Array((g.positions.length / 3) * 4).fill(1),
+        ...(leaves ? leafFaces(surface, 'ivy') : surface),
         material,
       });
       if (paint?.texture) {

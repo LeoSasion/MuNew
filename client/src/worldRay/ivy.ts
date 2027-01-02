@@ -1,6 +1,7 @@
 import { rootSites, trail, type Footing, type SproutMesh } from './runners';
 import type { Renderer } from 'raysynapse';
 import { bindPbr, type PbrMaps } from './image';
+import { leafFaces } from './leaf';
 import { ivyAtlas } from './ivyAtlas';
 import { hash } from './material';
 import type { Ground } from './vegetation';
@@ -236,11 +237,11 @@ export async function plantIvy(
   name: string
 ) {
   if (!mesh.indices.length) return;
-  const { grass, ...leaves } = mesh;
+  const { grass } = mesh;
   const m = r.createMesh({
-    ...leaves,
+    ...leafFaces(mesh, 'ivy'),
     name,
-    material: { doubleSided: true, roughness: 1, cutoff: 0.32 },
+    material: { doubleSided: false, roughness: 1, cutoff: 0.32 },
   });
   let fan: typeof m | undefined;
   try {

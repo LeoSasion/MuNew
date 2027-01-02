@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { framing, sconce, shifted, wall } from './facade';
 import { Joinery } from './joinery';
+import { wildflowers } from './border';
 import { trailingVine } from './creeper';
 
 it('orients posts, lamps and passage clearances in a slanted wall frame', () => {
@@ -38,8 +39,27 @@ it('anchors repeatable hanging leaves to the frame and tapers them to the chosen
   };
   const a = vine(12);
   expect(a.batches).toEqual(vine(12).batches);
-  expect(a.batches.get('green')!.positions).not.toEqual(vine(13).batches.get('green')!.positions);
-  const y = a.batches.get('green')!.positions.filter((_, i) => i % 3 === 1);
+  const first = a.batches.get('leaf'),
+    other = vine(13).batches.get('leaf');
+  if (!first || !other) throw Error('Missing vine foliage');
+  expect(first.positions).not.toEqual(other.positions);
+  const y = first.positions.filter((_, i) => i % 3 === 1);
   expect(Math.min(...y)).toBeGreaterThan(1.69);
   expect(Math.max(...y)).toBeLessThan(3.04);
+});
+
+it('keeps both halves of a folded leaf facing out on a wall or up in a border', () => {
+  const vine = new Joinery(),
+    border = new Joinery();
+  const p = wall(0, 0, 0, 1);
+  trailingVine(vine, p, 3, 1.2, 12);
+  wildflowers(border, p, 121, 1, 2);
+  for (const name of ['leaf', 'dryLeaf'] as const) {
+    const normals = vine.batches.get(name)?.normals;
+    expect(normals?.every((v, i) => i % 3 !== 2 || v > 0)).toBe(true);
+  }
+  for (const name of ['leaf', 'sage'] as const) {
+    const normals = border.batches.get(name)?.normals;
+    expect(normals?.every((v, i) => i % 3 !== 1 || v > 0)).toBe(true);
+  }
 });

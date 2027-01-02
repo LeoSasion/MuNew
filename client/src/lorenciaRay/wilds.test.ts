@@ -296,8 +296,8 @@ it('binds the thin leaf map only when the reserved lobe programs are available',
       );
       expect(r.createMesh).toHaveBeenCalledTimes(1);
       const mesh = r.createMesh.mock.calls[0][0];
-      expect(mesh.indices).toHaveLength(3 * (expected ? 90 : 180));
-      expect(mesh.material?.doubleSided).toBe(expected);
+      expect(mesh.indices).toHaveLength(3 * 180);
+      expect(mesh.material?.doubleSided).toBe(false);
       expect(mesh.material?.emissive).toBeUndefined();
       expect(r.spawn).toHaveBeenCalledTimes(2);
       expect(r.spawn.mock.calls[0][1].tint).toEqual(expected ? transform.tint : wrappedTint);

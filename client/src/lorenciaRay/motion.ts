@@ -1,4 +1,5 @@
 import type { AbstractMesh, Scene, Material } from '../libs/babylon/exports';
+import { sourceGeometry } from '../worldRay/source';
 import { cameraPose, capture, type Shot } from './capture';
 import { extractGeometry } from './geometry';
 import type { Draw, RayStage } from './pipeline';
@@ -154,7 +155,8 @@ export async function captureLive(scene: Scene) {
       const model = stage.models[index];
       if (!model) continue;
       const draw = shot.draws[index];
-      model.reshape(draw.positions, { normals: draw.normals, uvs: draw.uvs });
+      const { positions, normals, uvs } = sourceGeometry(draw);
+      model.reshape(positions, { normals, uvs });
       onReshape?.(index, draw);
     }
     return true;

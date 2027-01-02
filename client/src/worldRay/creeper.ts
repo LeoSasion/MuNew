@@ -27,13 +27,16 @@ export function trailingVine(b: Joinery, p: Wall, top: number, length: number, s
       mid = pt(0.49, 0, 0.53),
       tip = pt(1.16, 0, 0.47);
     b.tube('leather', at, root, 0.003, 0.002, 3, false);
-    const m = hash(seed + 6, i) > 0.68 ? 'leather' : 'green';
+    const m = hash(seed + 6, i) > 0.68 ? 'dryLeaf' : 'leaf';
     for (const sign of [-1, 1]) {
       const lobe = pt(0.21, 0.39 * sign, 0.24),
         edge = pt(0.53, 0.29 * sign, 0.33);
-      b.tri(m, root, mid, lobe);
-      b.tri(m, lobe, mid, edge);
-      b.tri(m, edge, mid, tip);
+      // Both mirrored lobes must present their front to the street.
+      const face = (a: typeof root, b1: typeof root, c: typeof root) =>
+        side === sign ? b.tri(m, a, b1, c) : b.tri(m, a, c, b1);
+      face(root, mid, lobe);
+      face(lobe, mid, edge);
+      face(edge, mid, tip);
     }
   }
 }

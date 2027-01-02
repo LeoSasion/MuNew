@@ -22,11 +22,17 @@ export function wildflowers(b: Joinery, p: Wall, seed: number, size: number, cou
         Math.sin(a) * u + v * w * Math.cos(a)
       );
     };
-    const m = j % 4 ? 'green' : 'sage';
+    const m = j % 4 ? 'leaf' : 'sage';
     for (const s of [-1, 1]) {
-      b.tri(m, leaf(0, 0), leaf(0.46, 0), leaf(0.46, s));
-      b.quad(m, leaf(0.46, 0), leaf(0.78, 0), leaf(0.78, s * 0.68), leaf(0.46, s));
-      b.tri(m, leaf(0.78, 0), leaf(1, 0), leaf(0.78, s * 0.68));
+      // Point both halves upward before applying the common underside.
+      const mid = leaf(0.46, 0),
+        edge = leaf(0.46, s);
+      const high = leaf(0.78, 0),
+        rim = leaf(0.78, s * 0.68);
+      b.tri(m, leaf(0, 0), s < 0 ? mid : edge, s < 0 ? edge : mid);
+      if (s < 0) b.quad(m, mid, high, rim, edge);
+      else b.quad(m, edge, rim, high, mid);
+      b.tri(m, s < 0 ? high : rim, leaf(1, 0), s < 0 ? rim : high);
     }
   }
   for (let j = 0; j < count; j++) {

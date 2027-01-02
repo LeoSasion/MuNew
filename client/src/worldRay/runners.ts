@@ -1,3 +1,4 @@
+import { LEAF_BACK } from './leaf';
 import { clamp, hash } from './material';
 import type { Ground } from './vegetation';
 
@@ -228,7 +229,8 @@ function tuft(
       const d = Math.hypot(nx, 1, nz);
       normals.push(nx / d, 1 / d, nz / d);
       positions.push(px, py, pz);
-      colours.push(light * (0.76 + 0.22 * tone), light, light * (0.98 - 0.27 * tone), 1);
+      const shade = face === 1 ? light : light * LEAF_BACK;
+      colours.push(shade * (0.76 + 0.22 * tone), shade, shade * (0.98 - 0.27 * tone), 1);
       uvs.push(0.5 + (tone > 0.5 ? -1 : 1) * edge * 0.492, tip ? 0.008 : 0.992);
     }
   }

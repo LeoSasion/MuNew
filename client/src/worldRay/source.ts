@@ -1,4 +1,5 @@
 import type { Model, MeshInput, Renderer } from 'raysynapse';
+import { leafFaces } from './leaf';
 import { image } from './image';
 
 export type RayStage = {
@@ -19,6 +20,7 @@ type Source = {
   uvs: Float32Array;
   indices: Uint32Array;
   colors?: Float32Array;
+  foliage?: 'field' | 'canopy';
   terrain?: { width: number; height: number; rgba: Uint8Array };
   surface?: {
     character: boolean;
@@ -41,6 +43,15 @@ function canReplace(draw: Source | undefined) {
   return draw?.surface && !draw.terrain && !draw.surface.character && !draw.surface.blended;
 }
 
+// Keep the source ranges intact for the live pose writer. A topology
+// change at upload must be mirrored if a streamed crown is reshaped.
+export function sourceGeometry(draw: Source) {
+  const { positions, normals, uvs, indices, colors, foliage } = draw;
+  if (!foliage) return { positions, normals, uvs, indices, colours: colors };
+  const colours = colors ?? new Float32Array((positions.length / 3) * 4).fill(1);
+  return leafFaces({ positions, normals, uvs, indices, colours }, foliage);
+}
+
 export async function populate(stage: RayStage, shot: SceneInput, replaced?: ReadonlySet<number>) {
   const { renderer: r, models } = stage;
   for (const [index, draw] of shot.draws.entries()) {
@@ -48,9 +59,9 @@ export async function populate(stage: RayStage, shot: SceneInput, replaced?: Rea
       models.push(undefined);
       continue;
     }
-    const { surface: s, terrain: t, name, positions, normals, uvs, indices, colors } = draw;
+    const { surface: s, terrain: t, name } = draw;
     const material: MeshInput['material'] = {
-      doubleSided: s?.doubleSided ?? !t,
+      doubleSided: draw.foliage ? false : (s?.doubleSided ?? !t),
       cutoff: s?.cutoff ?? 0,
       blend: s?.blended ?? false,
       base: [1, 1, 1, s?.alpha ?? 1],
@@ -60,11 +71,7 @@ export async function populate(stage: RayStage, shot: SceneInput, replaced?: Rea
     };
     const model = r.createMesh({
       name,
-      positions,
-      normals,
-      uvs,
-      indices,
-      colours: colors,
+      ...sourceGeometry(draw),
       material,
     });
     models.push(model);

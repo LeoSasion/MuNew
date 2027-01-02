@@ -1,11 +1,12 @@
 import type { MeshInput } from 'raysynapse';
-import { foliageMaterial, wrapLeafNormals } from './leaf';
+import { foliageMaterial, leafFaces } from './leaf';
 import { BARK_U, bramble, brambleMaps } from './bramble';
 import type { gardenBed, GardenBed } from './gardenBed';
 import { kerb, kerbMaps } from './kerb';
 import { loam } from './loam';
 
 type Mesh = ReturnType<typeof kerb>;
+type GardenMesh = Mesh | ReturnType<typeof leafFaces>;
 type Maps = ReturnType<typeof loam>;
 type Bed = ReturnType<typeof gardenBed> & { bed: GardenBed };
 type V = [number, number, number];
@@ -20,7 +21,7 @@ type Model = {
 // Keep map and mesh generation independent of the runtime renderer package.
 export interface GardenRenderer<M extends Model = Model> {
   readonly stats?: { programs: { refused: number; missing: number } | null };
-  createMesh(input: Mesh & { name: string; material: NonNullable<MeshInput['material']> }): M;
+  createMesh(input: GardenMesh & { name: string; material: NonNullable<MeshInput['material']> }): M;
   spawn(
     model: M,
     options: {
@@ -62,12 +63,12 @@ export async function plantGardens<M extends Model>(
   };
   const stats = { plots: beds.length, bush: 0, rosette: 0, tuft: 0, triangles: 0 };
   if (!beds.length) return { stats, dispose };
-  const build = async (name: string, mesh: Mesh, maps: ReturnType<typeof textures>) => {
+  const build = async (name: string, mesh: GardenMesh, maps: ReturnType<typeof textures>) => {
     const model = r.createMesh({
       ...mesh,
       name,
       material: {
-        doubleSided: !!maps.scatter,
+        doubleSided: false,
         roughness: 1,
         ...(maps.scatter && { lobes: foliageMaterial('thorn', true).lobes }),
       },
@@ -102,8 +103,7 @@ export async function plantGardens<M extends Model>(
       const key = p.habit + p.variant;
       let asset = prototypes.get(key);
       if (!asset) {
-        const mesh = bramble(301 + 71 * p.variant, p.habit);
-        if (!scatter) wrapLeafNormals(mesh, BARK_U);
+        const mesh = leafFaces(bramble(301 + 71 * p.variant, p.habit), p.habit, BARK_U);
         asset = {
           model: await build('garden ' + key, mesh, atlas),
           faces: mesh.indices.length / 3,

@@ -182,7 +182,7 @@ it('keeps thin-leaf maps off masonry and soil and falls back on refused programs
       for (const { name, material, slots } of records) {
         const thin = !refused && /^garden (bush|rosette|tuft)/.test(name);
         expect(slots.includes('scatter')).toBe(thin);
-        expect(material.doubleSided).toBe(thin);
+        expect(material.doubleSided).toBe(false);
         expect(!!material.lobes?.scatter).toBe(thin);
         expect(material.emissive).toBeUndefined();
       }

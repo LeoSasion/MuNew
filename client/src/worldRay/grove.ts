@@ -43,12 +43,13 @@ export function canopyFerns(plants: Plant[]) {
     }
     if (cover > 0) {
       const [r, g, b] = components(tint);
-      // Replace a fraction of the missing diffuse transmission under dense
-      // foliage. Keep the original tint for the native scattering material.
+      // Diffuse transmission is missing under dense canopies on the
+      // fallback path. Scale the whole frond, preserving the same lower
+      // reflectance underneath. Leave native scattering and clearings alone.
       const colour = (shade: number): [number, number, number] => [
-        r * (1 + 0.53 * cover + 0.57 * shade),
-        g * (1 + 0.83 * cover + 0.93 * shade),
-        b * (1 + 0.69 * cover + 0.68 * shade),
+        r * (1 + 0.53 * cover + 1.16 * shade),
+        g * (1 + 0.83 * cover + 2.01 * shade),
+        b * (1 + 0.69 * cover + 1.51 * shade),
       ];
       plant.transform = { ...plant.transform, tint: colour(0) };
       plant.wrappedTint = colour(cover * cover);

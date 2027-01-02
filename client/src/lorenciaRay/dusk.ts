@@ -137,7 +137,7 @@ export async function dusk(stage: RayStage, shot: Shot) {
       continue;
     }
     if (s && /wing|tree|grass|bird/i.test(s.name)) {
-      mat.doubleSided = true;
+      mat.doubleSided = !shot.draws[i].foliage;
       mat.roughness = 0.82;
       continue;
     }

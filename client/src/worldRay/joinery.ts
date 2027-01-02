@@ -19,6 +19,8 @@ export type Finish =
   | 'slate'
   | 'flax'
   | 'pool'
+  | 'leaf'
+  | 'dryLeaf'
   | 'sage'
   | 'ochre'
   | 'ceramic'

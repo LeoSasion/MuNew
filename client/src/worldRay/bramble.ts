@@ -80,8 +80,12 @@ export function bramble(seed: number, habit: Habit) {
     const warp = half * (rnd() - 0.5) * 1.16;
     const dry = rnd() < drought * age,
       young = 1 - age;
+    // Emerging leaves can have bronze tips, but the deep rust belongs
+    // to old outer leaves. Keep the seed sequence and silhouette intact.
     const c: V = dry
-      ? [1, 0.54, 0.37]
+      ? habit === 'rosette'
+        ? [0.91 + 0.09 * age, 0.54 + 0.61 * young, 0.37 + 0.49 * young]
+        : [1, 0.54, 0.37]
       : [0.66 + young * 0.41, 0.82 + 0.22 * rnd(), 0.68 + age * 0.25];
     const value = (0.69 + 0.31 * rnd()) * (1 - 0.18 * age);
     const midU = blade ? 0.632 : 0.262,
@@ -104,7 +108,9 @@ export function bramble(seed: number, habit: Habit) {
         move(move([0, 0, 0], across, Math.cos(turn)), cross(across, tangent), Math.sin(turn))
       );
       const face = unit(cross(edge, tangent));
-      const tone = value * (0.63 + 0.34 * t + 0.15 * lift);
+      const tone =
+        value *
+        (habit === 'rosette' ? 0.37 + 0.6 * t + 0.18 * lift : 0.63 + 0.34 * t + 0.15 * lift);
       const v = 0.049 + 0.902 * t;
       if (j === 0 || j === steps) {
         const tip = vertex(center, face, midU, v, c, tone);
@@ -267,13 +273,16 @@ export function brambleMaps(n = 256, thin = false) {
           ? u * 103 + 0.14 * grain
           : v * 7.5 - 1.35 * distance + 0.34 * distance ** 2 + 0.045 * grain;
         const rib = line(wave - Math.round(wave), blade ? 29 : 117);
-        const tissue = 0.82 + 0.13 * grain + 0.13 * fleck + 0.11 * v + 0.066 * rib;
+        // Preserve the fine rib pattern under a warm key without making
+        // the whole lamina yellow or polishing it like the wet ground.
+        const tissue =
+          0.82 + 0.13 * grain + 0.13 * fleck + 0.11 * v + (blade ? 0.066 : 0.092) * rib;
         const rust = clamp((grain + 0.58 * fleck + 0.38 * distance - 0.87) * 2.4);
-        r = (blade ? 148 : 121) * tissue + 33 * mid + 33 * rust;
-        g = (blade ? 158 : 151) * tissue + 20 * mid - 23 * rust;
-        b = (blade ? 77 : 75) * tissue + 12 * mid - 8 * rust;
+        r = (blade ? 148 : 111) * tissue + 33 * mid + 33 * rust;
+        g = (blade ? 158 : 144) * tissue + 20 * mid - 23 * rust;
+        b = (blade ? 77 : 78) * tissue + 12 * mid - 8 * rust;
         ao = 201 + 49 * clamp(v * 2.2) - 11 * mid;
-        rough = (blade ? 164 : 139) + 27 * grain + 42 * rust + 24 * mid;
+        rough = (blade ? 164 : 153) + 27 * grain + 42 * rust + 24 * mid;
         // The midrib and basal tissue are thicker than the leaf margin.
         // Bark has zero scattering, even though the charts share a model.
         if (scatter) {

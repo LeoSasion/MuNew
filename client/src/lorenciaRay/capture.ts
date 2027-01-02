@@ -1,3 +1,4 @@
+import { leafBatch } from './leaves';
 import { keeperBatch } from './keeper';
 import type { Scene } from '../libs/babylon/exports';
 import type { Beacon } from './beacons';
@@ -9,6 +10,7 @@ import { bakeTerrain, type TerrainAtlas } from './terrain';
 type Draw = Pick<GeometryPart, 'positions' | 'normals' | 'indices' | 'uvs' | 'colors'> & {
   name: string;
   surface?: Surface;
+  foliage?: ReturnType<typeof leafBatch>;
   terrain?: TerrainAtlas;
   paving?: TerrainAtlas;
 };
@@ -136,6 +138,7 @@ export async function capture(scene: Scene, bindLiveDraw?: Bind): Promise<Shot> 
     bindLiveDraw?.(shot.draws.length, parts);
     shot.draws.push(join(parts, surface.name || 'prop', surface));
   }
+  for (const draw of shot.draws) draw.foliage = leafBatch(draw);
   if (!shot.draws.some((d) => d.terrain)) throw Error('Lorencia terrain is not visible');
   if (typeof window !== 'undefined' && engine.getRenderingCanvas()) {
     const { readBeacons } = await import('./beacons');

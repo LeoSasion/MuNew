@@ -91,6 +91,7 @@ it('keeps patch placement stable across batching and orients each sprig and gras
         expect(Math.hypot(...fans.normals.slice(index * 3, index * 3 + 3))).toBeCloseTo(1, 6);
       }
     }
+    expect(fans.colours[d * 4 + 1]).toBeCloseTo(fans.colours[a * 4 + 1] * 0.8, 6);
     expect(fans.positions[a * 3 + 1]).toBeLessThan(1.65);
     expect(fans.positions[a * 3 + 1]).toBeGreaterThan(1.63);
     expect(fans.positions[b * 3 + 1]).toBeGreaterThan(fans.positions[a * 3 + 1]);
