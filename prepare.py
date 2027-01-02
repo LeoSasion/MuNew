@@ -10,6 +10,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 
+import asset_refs
 import assets as guard
 from gear import pack_gear
 from grass import SUPPLEMENTS, bake_grass
@@ -26,6 +27,9 @@ REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
 PBR_MANIFEST = "Data/PBR/manifest.json"
 DARK_SOUL = "src/common/munew-dark-soul"
+DRAGON_FLAME = SOURCE / "dragon-flame"
+DRAGON_MODELS = {f"public/game-assets/Player/{part}Male22.glb": f"mudragon22{part.lower()}v1"
+                 for part in ("Helm", "Armor", "Glove", "Pant", "Boot")}
 PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui", "online", "graphics", "lifetime")
 BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
@@ -82,8 +86,34 @@ def overlay(directory):
     return files
 
 
-def stage_dark_soul_pbr(files, directory):
-    """Keep albedos in Vite, merge the six isolated keys into the live S6 manifest."""
+def stage_dragon_flame(files, merged):
+    """Stage the five self-contained S6 models and their authored maps as a unit."""
+    for path, label in DRAGON_MODELS.items():
+        model = guard.regular(DRAGON_FLAME / Path(path).name)
+        with model.open("rb") as stream:
+            doc, binary = asset_refs._document(stream, True)
+        if not binary or any("uri" in item for k in ("images", "buffers") for item in doc.get(k, [])):
+            raise ValueError(f"Expected an embedded Dragon Flame GLB in {model}")
+        if not any(len(skin.get("joints", [])) == 52 for skin in doc.get("skins", [])):
+            raise ValueError(f"Expected the S6 player skeleton in {model}")
+        if not any(image.get("name") == "Player/" + label for image in doc.get("images", [])):
+            raise ValueError(f"Missing Dragon Flame albedo {label} in {model}")
+        files[path] = model
+        emit = "mudragon22_black" if label in ("mudragon22glovev1", "mudragon22pantv1") else label + "_e"
+        entry = {}
+        for channel, name in (("normal", label + "_n"), ("metallicRoughness", label + "_mr35"), ("emissive", emit)):
+            source = guard.regular(DRAGON_FLAME / (name + ".png"))
+            if not source.is_file():
+                raise ValueError(f"Missing Dragon Flame map {source}")
+            entry[channel] = "munew-dragon-flame/" + source.name
+            files["Data/PBR/" + entry[channel]] = source
+        if label in merged and merged[label] != entry:
+            raise SystemExit(f"Conflicting PBR key {label} in {WORK / PBR_MANIFEST}")
+        merged[label] = entry
+
+
+def stage_equipment_pbr(files, directory):
+    """Merge isolated equipment keys into the live S6 manifest in one write."""
     source = guard.regular(SOURCE / DARK_SOUL / "manifest.json")
     entries = json.loads(source.read_text(encoding="utf-8"))
     target = WORK / PBR_MANIFEST
@@ -108,6 +138,7 @@ def stage_dark_soul_pbr(files, directory):
             if entries[label].get(channel) != path or f"{DARK_SOUL}/{name}" not in files:
                 raise SystemExit(f"Unexpected {channel} map for {label}")
             files["Data/PBR/" + path] = files.pop(f"{DARK_SOUL}/{name}")
+    stage_dragon_flame(files, merged)
     out = directory / "merged-pbr.json"
     # Leave the user's original formatting intact on subsequent prepares.
     if existing == merged:
@@ -188,8 +219,7 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
         files = overlay(Path(tmp))
         manifest_base = None
         if assets:
-            if "src/common/darkSoulGear.ts" in files:
-                manifest_base = stage_dark_soul_pbr(files, Path(tmp))
+            manifest_base = stage_equipment_pbr(files, Path(tmp))
             key = 'src/libs/mu/localGrass.ts'
             baked = Path(tmp) / 'localGrass.ts'
             exclude = frozenset(guard.read_rules()["independent"])
@@ -229,7 +259,7 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
         updates[name] = current
         # A new overlay may replace an untouched upstream file on an upgrade.
         # Reject changes in either the working tree or the staging area.
-        # stage_dark_soul_pbr preserved unrelated keys and rejected conflicting ones.
+        # stage_equipment_pbr preserved unrelated keys and rejected conflicting ones.
         changed = name != PBR_MANIFEST and old and current is not None and current != previous.get(name)
         if changed and name not in previous:
             changed = (not git("ls-files", "--", name) or
@@ -252,11 +282,10 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
         removed = [path.removeprefix("public/") for path in deleted if path]
         snapshot, _, problems = guard.inspect(WORK, allow_shared_change, removed, overlay=files)
         guard.require_clean(problems)
-        # The preflight describes the old files on disk. These independent
-        # maps will be installed below, before the asset snapshot is saved.
+        # These maps and self-contained models are installed after preflight.
         for name in updates:
-            if name.startswith("Data/PBR/munew-dark-soul/"):
-                snapshot["files"][name] = hashes[name]
+            if name in DRAGON_MODELS or name.startswith(("Data/PBR/munew-dark-soul/", "Data/PBR/munew-dragon-flame/")):
+                snapshot["files"][name.removeprefix("public/")] = hashes[name]
         exclude = frozenset(snapshot["rules"]["independent"])
         skip = {"exclude": exclude} if exclude else {}
         options = dict(isolated=isolate_assets, **skip)
