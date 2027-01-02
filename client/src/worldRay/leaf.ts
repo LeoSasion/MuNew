@@ -118,3 +118,31 @@ export function wrapLeafNormals(mesh: BladeMesh, woodU = Infinity) {
     if (a >= 0 && b >= 0 && c >= 0) indices.push(a, c, b);
   }
 }
+
+// Fern charts run from the thick base at V=0 to the thin tip at V=1.
+// Apply once to a wrapped prototype. Let both sides see some sky while
+// preserving the horizontal fold and the darker overlapping stems.
+export function softenFernBacklight(mesh: BladeMesh) {
+  const { normals, colours, uvs } = mesh;
+  const count = normals.length / 3;
+  for (let i = 0; i < count; i++) {
+    const v = uvs[i * 2 + 1];
+    if (!v) continue;
+    const k = i * 3,
+      j = i * 4;
+    const back = i >= count / 2;
+    const thin = v * (2 - v);
+    const wrap = thin * (back ? 1 : 0.72) * (1 - normals[k + 1]);
+    const y = normals[k + 1] + 2.25 * wrap;
+    const length = Math.hypot(normals[k], y, normals[k + 2]);
+    normals[k] /= length;
+    normals[k + 1] = y / length;
+    normals[k + 2] /= length;
+
+    // Compress the dark end of the vertex gradient. Leave the brightest
+    // tips alone and favour green so warm lamps do not bleach the blade.
+    colours[j] += 0.56 * wrap * (1 - colours[j]);
+    colours[j + 1] += 0.94 * wrap * (1 - colours[j + 1]);
+    colours[j + 2] += 0.64 * wrap * (1 - colours[j + 2]);
+  }
+}

@@ -1,8 +1,42 @@
 import { canopyFerns } from './grove';
 import { expect, it } from 'vitest';
-import { shoots } from './flora';
-import { foliageMaterial } from './leaf';
-import { place, type Plant } from './vegetation';
+import { grow, shoots } from './flora';
+import { foliageMaterial, softenFernBacklight, wrapLeafNormals } from './leaf';
+import { place, variations, type Plant } from './vegetation';
+
+it('wraps more sky onto fern undersides without changing geometry, alpha or stems', () => {
+  for (let variant = 0; variant < variations.fern; variant++) {
+    const { leaves } = grow('fern', variant);
+    wrapLeafNormals(leaves);
+    const before = structuredClone(leaves);
+    softenFernBacklight(leaves);
+    const { positions, uvs, indices, normals, colours } = leaves;
+    expect(positions).toEqual(before.positions);
+    expect(uvs).toEqual(before.uvs);
+    expect(indices).toEqual(before.indices);
+    expect(normals.length).toBe(before.normals.length);
+    expect(colours.length).toBe(before.colours.length);
+    expect(colours.every((c) => c >= 0 && c <= 1)).toBe(true);
+    const lift = [0, 0];
+    for (let i = 0; i < positions.length / 3; i++) {
+      const k = i * 3,
+        j = i * 4;
+      const [x, y, z] = normals.slice(k, k + 3);
+      expect(Math.hypot(x, y, z)).toBeCloseTo(1, 6);
+      expect(colours[j + 3]).toBe(before.colours[j + 3]);
+      if (!uvs[2 * i + 1]) {
+        expect([x, y, z]).toEqual(before.normals.slice(k, k + 3));
+        expect(colours.slice(j, j + 4)).toEqual(before.colours.slice(j, j + 4));
+      } else {
+        expect(y).toBeGreaterThanOrEqual(before.normals[k + 1] - 1e-6);
+        expect(x * before.normals[k] + z * before.normals[k + 2]).toBeGreaterThan(0);
+        lift[k < positions.length / 2 ? 0 : 1] += y - before.normals[k + 1];
+      }
+    }
+    expect(lift[0]).toBeGreaterThan(0);
+    expect(lift[1]).toBeGreaterThan(lift[0]);
+  }
+});
 
 it('keeps a dark green fern palette with a continuous rib and distinct folded pinnae', () => {
   const { n, rgba, normal } = shoots('fern');
@@ -102,6 +136,10 @@ it('fades the understory tint in world space without stacking trees or recolouri
   expect(green(a)).toBeGreaterThan(green(b));
   expect(green(b)).toBeGreaterThan(green(c));
   expect(green(a)).toBeLessThan(1.7);
+  expect(a.wrappedTint).toEqual(first.wrappedTint);
+  expect(a.wrappedTint).toBeDefined();
+  expect(b.wrappedTint).toBeDefined();
+  for (const plant of [c, above, shrub, tree]) expect(plant.wrappedTint).toBeUndefined();
   expect([c.transform, above.transform, shrub.transform, tree.transform]).toEqual(prior);
   expect(a.transform.position).toEqual([2, 0, 0]);
   const other = fern(2);

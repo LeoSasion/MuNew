@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { forestFloor, woodland, wilds, variations } from './wilds';
 import { grow, shoots, rings, type Species } from './wildsFlora';
 import { populate, type RayStage, type Draw } from './pipeline';
-import type { Renderer, Model } from 'raysynapse';
+import type { MeshInput, Renderer, Model, SpawnOptions } from 'raysynapse';
 import type { Shot } from './capture';
 
 vi.mock('raysynapse', () => ({}));
@@ -268,6 +268,9 @@ describe('Lorencia woodland', () => {
 it('binds the thin leaf map only when the reserved lobe programs are available', async () => {
   vi.stubGlobal('ImageData', class {});
   try {
+    const transform = { tint: [0.7, 0.93, 0.72] } satisfies SpawnOptions;
+    const wrappedTint: [number, number, number] = [1.1, 1.5, 1.2];
+    const fern = { species: 'fern' as const, variant: 0, transform };
     for (const [reserved, refused, missing, expected] of [
       [false, 0, 0, false],
       [true, 0, 0, true],
@@ -278,20 +281,28 @@ it('binds the thin leaf map only when the reserved lobe programs are available',
       const r = {
         objects: [],
         stats: { programs: { refused, missing } },
-        createMesh: vi.fn(() => ({ setTexture })),
-        spawn: vi.fn(),
+        createMesh: vi.fn((_mesh: MeshInput) => ({ setTexture })),
+        spawn: vi.fn((_model: Model, _options: SpawnOptions) => ({})),
       };
       await wilds(
         r as unknown as Renderer,
         { draws: [] } as unknown as Shot,
         [],
-        { hidden: new Set<number>(), plants: [{ species: 'fern', variant: 0, transform: {} }] },
+        { hidden: new Set<number>(), plants: [{ ...fern, wrappedTint }, fern] },
         reserved
       );
       expect(setTexture.mock.calls.map((args) => args[2] ?? 'colour')).toEqual(
         expected ? ['colour', 'normal', 'scatter'] : ['colour', 'normal']
       );
-      expect(r.spawn).toHaveBeenCalled();
+      expect(r.createMesh).toHaveBeenCalledTimes(1);
+      const mesh = r.createMesh.mock.calls[0][0];
+      expect(mesh.indices).toHaveLength(3 * (expected ? 90 : 180));
+      expect(mesh.material?.doubleSided).toBe(expected);
+      expect(mesh.material?.emissive).toBeUndefined();
+      expect(r.spawn).toHaveBeenCalledTimes(2);
+      expect(r.spawn.mock.calls[0][1].tint).toEqual(expected ? transform.tint : wrappedTint);
+      expect(r.spawn.mock.calls[1][1]).toBe(transform);
+      expect(transform.tint).toEqual([0.7, 0.93, 0.72]);
     }
   } finally {
     vi.unstubAllGlobals();

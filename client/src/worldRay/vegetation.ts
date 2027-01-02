@@ -1,11 +1,16 @@
 import type { Model, Renderer, SpawnOptions } from 'raysynapse';
 import { bark, dice, grow, rings, shoots, type Species } from './flora';
-import { foliageMaterial, leafThickness, wrapLeafNormals } from './leaf';
+import { foliageMaterial, leafThickness, softenFernBacklight, wrapLeafNormals } from './leaf';
 import { image } from './image';
 import { variation } from './material';
 
 export type Plot = { x: number; z: number; y: number; height: number; spread: number };
-export type Plant = { species: Species; variant: number; transform: SpawnOptions };
+export type Plant = {
+  species: Species;
+  variant: number;
+  transform: SpawnOptions;
+  wrappedTint?: SpawnOptions['tint'];
+};
 export type Ground = (x: number, z: number) => number | undefined;
 
 type Draw = {
@@ -208,7 +213,7 @@ export async function spawnVegetation(
   const barkMap = bark();
   const foliage = new Map<Species, ReturnType<typeof shoots> & { thickness?: Uint8Array }>();
   const library = new Map<string, Model[]>();
-  for (const [i, { species, variant, transform }] of plants.entries()) {
+  for (const [i, { species, variant, transform, wrappedTint }] of plants.entries()) {
     const key = species + ' ' + variant;
     let parts = library.get(key);
     if (!parts) {
@@ -229,6 +234,7 @@ export async function spawnVegetation(
         const material = foliageMaterial(species, scatter);
         if (!scatter && species !== 'stump' && species !== 'oak') {
           wrapLeafNormals(leaves);
+          if (species === 'fern') softenFernBacklight(leaves);
           material.doubleSided = false;
         }
         const m = r.createMesh({
@@ -253,8 +259,12 @@ export async function spawnVegetation(
       }
       library.set(key, parts);
     }
+    const instance =
+      !scatter && species === 'fern' && wrappedTint
+        ? { ...transform, tint: wrappedTint }
+        : transform;
     for (const part of parts) {
-      const object = r.spawn(part, transform);
+      const object = r.spawn(part, instance);
       visibility?.add(i, object);
     }
   }
