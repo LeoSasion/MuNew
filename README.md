@@ -24,6 +24,12 @@ bun run dev
 
 **编辑资源前**　请先阅读[模型和贴图的独立编辑](docs/asset-editing.md)，建立基线并核对依赖。
 
+### 离线试穿龙炎套装
+
+运行 `python3 prepare.py` 并启动开发服务器后，在 Season 6 打开[龙炎 +0](http://localhost:5173/offline?dragonFlame=0) 或[龙炎 +11](http://localhost:5173/offline?dragonFlame=11)。`dragonFlame` 接受 0 到 15 的整数，默认使用剑士。建议先在材质「角色」、细节 6 下看头角、胸甲和小腿金色折脊，再切到「经典」检查底色。
+
+[龙炎资源](client/dragon-flame)包含五个 Male22 模型和 14 张贴图。五张 `_mr35.png` 已将原图蓝通道按 `Math.round(B * 0.35)` 缩放，绿通道粗糙度保持原值。准备和渲染时无需再次缩放。手套和护腿共用一张纯黑自发光图。按[装备 PBR 验收流程](docs/equipment-pbr.md)核对胸甲时，金属粗糙度采样器应绑定 `pbr_munew-dragon-flame/mudragon22armorv1_mr35.png`。
+
 ### 离线试穿黑炎套装
 
 主线已包含黑炎 8 秒循环版。拉取更新后运行 `python3 prepare.py --isolate-assets`，启动开发服务器并完整刷新页面。装备强化保留原有的整件光效和独立计时。

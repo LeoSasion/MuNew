@@ -81,22 +81,29 @@ class InstallTests(unittest.TestCase):
     def stage_gear(self):
         folder = prepare.SOURCE / prepare.DARK_SOUL
         files = {f'{prepare.DARK_SOUL}/{f.name}': f for f in folder.glob('*.webp')}
-        return files, prepare.stage_dark_soul_pbr(files, self.root)
+        return files, prepare.stage_equipment_pbr(files, self.root)
 
     @patch('prepare.pack_art')
     @patch('prepare.pack_rig')
-    def test_dark_soul_manifest_preserves_other_keys_and_snapshot(self, *_):
+    def test_equipment_manifest_preserves_other_keys_and_snapshot(self, *_):
         target = self.work / prepare.PBR_MANIFEST
         target.parent.mkdir(parents=True)
         other = {'upper_15m': {'normal': 'original.png'}}
         target.write_text(json.dumps(other))
         files, before = self.stage_gear()
         self.assertEqual(sum(f.startswith('Data/PBR/munew-dark-soul/') for f in files), 18)
+        self.assertEqual(sum(f.startswith('Data/PBR/munew-dragon-flame/') for f in files), 14)
+        self.assertEqual({f for f in files if f.startswith('public/')}, set(prepare.DRAGON_MODELS))
         self.assertEqual(sum(f.startswith('src/') for f in files), 12)
         self.assertEqual(sum(f.endswith('-flow.webp') for f in files), 6)
         prepare.install(files, self.old, True, manifest_base=before)
         manifest = json.loads(target.read_text())
-        self.assertEqual(len(manifest), 7)
+        self.assertEqual(len(manifest), 12)
+        for path, key in prepare.DRAGON_MODELS.items():
+            self.assertEqual((self.work / path).read_bytes(), (prepare.DRAGON_FLAME / Path(path).name).read_bytes())
+            self.assertEqual(manifest[key]['metallicRoughness'], f'munew-dragon-flame/{key}_mr35.png')
+            self.assertEqual(manifest[key]['normal'], f'munew-dragon-flame/{key}_n.png')
+        self.assertEqual(manifest['mudragon22glovev1']['emissive'], manifest['mudragon22pantv1']['emissive'])
         self.assertEqual(manifest['upper_15m'], other['upper_15m'])
         for key, entry in manifest.items():
             if key in other:
@@ -110,6 +117,23 @@ class InstallTests(unittest.TestCase):
         prepare.install(files, json.loads(self.state.read_text()), True, manifest_base=before)
         self.assertEqual(saved, target.stat().st_mtime_ns)
         prepare.guard.verify(self.work)
+
+    def test_dragon_flame_rejects_local_model_or_manifest_conflict(self):
+        target = self.work / prepare.PBR_MANIFEST
+        target.parent.mkdir(parents=True)
+        target.write_text('{"mudragon22helmv1": {"normal": "mine.png"}}')
+        with self.assertRaisesRegex(SystemExit, 'Conflicting PBR key mudragon22helmv1'):
+            self.stage_gear()
+        target.unlink()
+        model = self.work / 'public/game-assets/Player/HelmMale22.glb'
+        model.parent.mkdir(parents=True)
+        model.write_bytes(b'local edit')
+        files, before = self.stage_gear()
+        with self.assertRaisesRegex(SystemExit, 'Local change'):
+            prepare.install(files, self.old, True, manifest_base=before)
+        self.assertEqual(model.read_bytes(), b'local edit')
+        self.assertFalse(target.exists())
+        self.assertFalse((target.parent / 'munew-dragon-flame').exists())
 
     def test_dark_soul_manifest_rejects_conflicts_and_concurrent_edits(self):
         target = self.work / prepare.PBR_MANIFEST
@@ -218,6 +242,7 @@ class CheckoutTests(unittest.TestCase):
         swap = patch.multiple(prepare, WORK=self.work, STATE=self.state,
                               UPSTREAM=origin.as_uri(), REV=revision,
                               overlay=lambda _: {'src/libs/mu/localGrass.ts': template},
+                              stage_equipment_pbr=lambda *_: None,
                               bake_grass=lambda _, src, out: out.write_bytes(src.read_bytes()),
                               pack_art=lambda _: None, pack_rig=lambda _: None)
         swap.start()
