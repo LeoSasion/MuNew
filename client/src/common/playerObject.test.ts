@@ -13,7 +13,7 @@ vi.mock('./darkSoulGear', () => ({ wearDarkSoulLava: lava, syncDarkSoulPlume: vi
 vi.mock('../scenes/sceneLook', () => ({ requestGlowProbe: glow }));
 vi.mock('../store', () => ({ Store: { world: {} } }));
 vi.mock('./pets', () => ({
-  IMP_BONE: 34, petSpec: (pet: unknown) => pet && { kind: 'imp', model: 'Player/Imp.glb' },
+  IMP_BONE: 34, petSpec: (pet: unknown) => pet && { kind: 'imp', model: 'Player/Helper02.glb' },
 }));
 vi.mock('./boneLink', () => ({ angleLinkMatrix: () => null }));
 vi.mock('../libs/babylon/exports', () => ({}));

@@ -26,7 +26,7 @@ export async function expandModels(index: AssetsIndex, indexUrl: string) {
       if (![g, d, r].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
       const row = index.groups[g]?.dirs[d]?.[1][r];
       if (!Array.isArray(row) || row.length > 3 || entries.has(row) || ids.length < 2 || ids.length > 66 ||
-          !ids.every(id => Number.isSafeInteger(id) && id >= first && id < first + extra.length))
+          !ids.every((id: number) => Number.isSafeInteger(id) && id >= first && id < first + extra.length))
         return false;
       entries.set(row, ids);
     }

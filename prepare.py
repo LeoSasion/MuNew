@@ -27,7 +27,7 @@ STATE = WORK / ".git" / "munew.json"
 PBR_MANIFEST = "Data/PBR/manifest.json"
 DARK_SOUL = "src/common/munew-dark-soul"
 PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui", "online", "graphics", "lifetime")
-BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
+BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json", "configuration_hex.md"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
 
 

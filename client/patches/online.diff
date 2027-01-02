@@ -342,9 +342,10 @@ diff --git a/src/logic.ts b/src/logic.ts
 index e766eab8..7f938b44 100644
 --- a/src/logic.ts
 +++ b/src/logic.ts
-@@ -254,4 +254,5 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
+@@ -254,4 +254,6 @@ import { startEmojiBubble } from './ecs/systems/emojiBubbleSystem';
  import { chatEmojiBubbleOf, type ChatEmojiBubble } from './common/chatEmojis';
  import { EMOJI_CATALOG } from './emojis';
++import { innkeeper } from './common/innkeeper';
 +import { replaceInventory } from './common/inventorySnapshot';
  import { fromChatWire } from './common/chatWire';
  import {
@@ -472,6 +473,36 @@ index e766eab8..7f938b44 100644
 +  if (keepWideCurrent()) return;
    const p = new CurrentManaAndAbilityPacket(packet);
  
+@@ -1006,4 +1033,29 @@
+     });
+   }
++});
++
++// Run after the dev NPC list so an explicit Lumen takes precedence.
++// The normal scope loader owns terrain height, idle, picking and disposal.
++EventBus.on('warpCompleted', ({ map }) => {
++  if (!Store.isOffline || map !== ENUM_WORLD.WD_0LORENCIA) return;
++  const world = Store.world;
++  if (!world) return;
++  const { netId, npcType, x, y } = innkeeper;
++  for (const actor of world.with('npcType')) {
++    if (actor.worldIndex === map && actor.npcType === npcType) return;
++  }
++
++  const keeper = addNpcToScope(world, {
++    Id: netId,
++    TypeNumber: npcType,
++    CurrentPositionX: x,
++    CurrentPositionY: y,
++    TargetPositionX: x,
++    TargetPositionY: y,
++    Rotation: 1, // -Z in Babylon, across the counter towards the stools.
++  });
++  innkeeper.instances.add(keeper);
++  keeper.transform.scale = innkeeper.scale;
++  keeper.attributeSystem.setValue('isFemale', 1);
+ });
+
 @@ -2329,5 +2355,5 @@ EventBus.on('AddLetter', packet => {
      index: p.LetterIndex,
      sender: cleanName(p.SenderName),
@@ -688,7 +719,13 @@ index ac65cd9..91a87f5 100644
 +import { devQuery } from './common/devSeams';
  import { ensureActiveVersion, gameVersion } from './version';
  import {
-@@ -1021,4 +1022,5 @@ export const Store = new (class _Store {
+@@ -76,4 +77,5 @@
+ import { EventBus } from './libs/eventBus';
+ import { Scalar } from './libs/babylon/exports';
++import { innkeeper } from './common/innkeeper';
+ import { InventoryConstants } from './common/inventoryConstants';
+ import { StatType } from './common/characterStats';
+@@ -1021,4 +1021,5 @@ export const Store = new (class _Store {
 
    sceneLoading = false;
 +  warpStalled = false;
@@ -747,6 +784,14 @@ index ac65cd9..91a87f5 100644
 -      password: this.password,
        remember: this.rememberLogin,
      });
+@@ -1984,5 +1990,6 @@
+
+     if (this.isOffline) {
+-      const which = this.offlineNpcWindow++ % 3;
++      const resident = npc.netId === innkeeper.netId && npc.npcType === innkeeper.npcType;
++      const which = resident ? 0 : this.offlineNpcWindow++ % 3;
+       // What the NpcWindowResponse handler plays for every window
+       // (ReceiveTalk, WSclient.cpp:6563-6564).
 diff --git a/src/ui/pages/preloaderPage/worldDetails.tsx b/src/ui/pages/preloaderPage/worldDetails.tsx
 index a2a62bd7..1cad1f33 100644
 --- a/src/ui/pages/preloaderPage/worldDetails.tsx

@@ -1,12 +1,21 @@
 diff --git a/src/i18n/bulgarian.ts b/src/i18n/bulgarian.ts
-index b84ec0d7..3fe2b4c3 100644
+index b84ec0d7..44cc0462 100644
 --- a/src/i18n/bulgarian.ts
 +++ b/src/i18n/bulgarian.ts
-@@ -191,4 +191,15 @@ export const bulgarianLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const bulgarianLayer: LanguageLayer = {
      'options.lightingQuality': 'Осветление',
      'options.materialQuality': 'Материали',
 +    'loading.mapStalled': 'Картата не е готова. Проверете връзката си или рестартирайте играта.',
 +    'renderer.testing': 'Проверка на графичната производителност…',
++    'options.qualityProfiles': 'Графични профили',
++    'options.help.qualityProfiles': '„Личен“ пази началните настройки. „Качество“ подобрява светлината, материалите и далечния план. При нужда презареди картата или играта.',
++    'options.customQuality': 'Личен',
++    'options.fidelityQuality': 'Качество',
++    'options.saveQuality': 'Запази',
++    'options.confirmQuality': 'Да се замени ли профилът „Личен“ с текущите графични настройки?',
++    'options.qualityStorageError': 'Браузърът не можа да запази профила. Можеш да го използваш до края на сесията.',
++    'options.fineLighting': 'Фино осветление',
++    'options.help.fineLighting': 'Повече проби за оклузия на околната светлина и по-фино филтриране на сенките. Изисква „Подобрено“ или „Ултра“.',
 +    'options.renderer': 'Рендер при следващ старт',
 +    'options.rendererActive': 'Активен · {renderer}',
 +    'options.rendererAuto': 'Авто',
@@ -19,14 +28,23 @@ index b84ec0d7..3fe2b4c3 100644
      'options.renderScale': 'Мащаб на рендиране',
      'options.upscale': 'Мащабиране',
 diff --git a/src/i18n/chinese.ts b/src/i18n/chinese.ts
-index 1c2818be..7e1fb806 100644
+index 1c2818be..4371c254 100644
 --- a/src/i18n/chinese.ts
 +++ b/src/i18n/chinese.ts
-@@ -192,4 +192,15 @@ export const chineseLayer: LanguageLayer = {
+@@ -192,4 +192,24 @@ export const chineseLayer: LanguageLayer = {
      'options.lightingQuality': '光照',
      'options.materialQuality': '材质',
 +    'loading.mapStalled': '地图尚未就绪。请检查网络连接，或重启游戏。',
 +    'renderer.testing': '正在测试图形性能…',
++    'options.qualityProfiles': '画质模板',
++    'options.help.qualityProfiles': '自定义保留首次启动时的画质。画质优先提升光影、材质和远景细节。部分效果需重新进图或重启游戏。',
++    'options.customQuality': '自定义',
++    'options.fidelityQuality': '画质优先',
++    'options.saveQuality': '保存当前',
++    'options.confirmQuality': '用当前画面设置覆盖自定义模板？',
++    'options.qualityStorageError': '浏览器无法保存画质模板，本次会话仍可使用。',
++    'options.fineLighting': '精细光影',
++    'options.help.fineLighting': '增加环境光遮蔽采样，提高阴影过滤精度。需要增强或极致光照。',
 +    'options.renderer': '下次启动的渲染方式',
 +    'options.rendererActive': '当前使用 · {renderer}',
 +    'options.rendererAuto': '自动',
@@ -59,14 +77,23 @@ index 59cf7587..57c678cf 100644
        const missing = KEYS.filter(key => layer.strings[key] === undefined);
        expect(missing).toEqual([]);
 diff --git a/src/i18n/french.ts b/src/i18n/french.ts
-index 8c3c54e1..8a4fc43a 100644
+index 8c3c54e1..d1fb5694 100644
 --- a/src/i18n/french.ts
 +++ b/src/i18n/french.ts
-@@ -191,4 +191,15 @@ export const frenchLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const frenchLayer: LanguageLayer = {
      'options.lightingQuality': 'Éclairage',
      'options.materialQuality': 'Matériaux',
 +    'loading.mapStalled': 'La carte n’est pas prête. Vérifiez votre connexion ou redémarrez le jeu.',
 +    'renderer.testing': 'Test des performances graphiques…',
++    'options.qualityProfiles': 'Profils graphiques',
++    'options.help.qualityProfiles': 'Perso garde vos réglages initiaux. Fidélité affine lumière, matériaux et arrière-plans. Si besoin, rechargez la carte ou le jeu.',
++    'options.customQuality': 'Perso',
++    'options.fidelityQuality': 'Fidélité',
++    'options.saveQuality': 'Enregistrer',
++    'options.confirmQuality': 'Remplacer le profil Perso par vos réglages graphiques actuels ?',
++    'options.qualityStorageError': 'Le navigateur ne peut pas enregistrer le profil. Il reste utilisable pour cette session.',
++    'options.fineLighting': 'Éclairage précis',
++    'options.help.fineLighting': 'Plus d’échantillons pour l’occlusion ambiante et filtrage plus fin des ombres. Nécessite la qualité Améliorée ou Ultra.',
 +    'options.renderer': 'Moteur au prochain lancement',
 +    'options.rendererActive': 'Actif · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -79,14 +106,23 @@ index 8c3c54e1..8a4fc43a 100644
      'options.renderScale': 'Échelle de rendu',
      'options.upscale': "Mise à l'échelle",
 diff --git a/src/i18n/german.ts b/src/i18n/german.ts
-index 6ccc5537..d7ac5b13 100644
+index 6ccc5537..ac59470a 100644
 --- a/src/i18n/german.ts
 +++ b/src/i18n/german.ts
-@@ -191,4 +191,15 @@ export const germanLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const germanLayer: LanguageLayer = {
      'options.lightingQuality': 'Beleuchtung',
      'options.materialQuality': 'Materialien',
 +    'loading.mapStalled': 'Karte noch nicht bereit. Überprüfe deine Verbindung oder starte das Spiel neu.',
 +    'renderer.testing': 'Grafikleistung wird getestet…',
++    'options.qualityProfiles': 'Grafikprofile',
++    'options.help.qualityProfiles': 'Eigen behält die Startwerte. Qualität verfeinert Licht, Materialien und Fernsicht. Teils ist ein Kartenwechsel oder Neustart nötig.',
++    'options.customQuality': 'Eigen',
++    'options.fidelityQuality': 'Qualität',
++    'options.saveQuality': 'Speichern',
++    'options.confirmQuality': 'Das Profil „Eigen“ mit den aktuellen Grafikeinstellungen überschreiben?',
++    'options.qualityStorageError': 'Der Browser konnte das Profil nicht speichern. Du kannst es in dieser Sitzung weiter nutzen.',
++    'options.fineLighting': 'Feine Beleuchtung',
++    'options.help.fineLighting': 'Mehr Abtastungen für die Umgebungsverdeckung und feinere Schattenfilter. Erfordert „Verbessert“ oder „Ultra“.',
 +    'options.renderer': 'Renderer beim nächsten Start',
 +    'options.rendererActive': 'Aktiv · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -284,14 +320,23 @@ index b6decd22..42efddc3 100644
    }
  }
 diff --git a/src/i18n/italian.ts b/src/i18n/italian.ts
-index f4cd7cb9..093d0b25 100644
+index f4cd7cb9..de552700 100644
 --- a/src/i18n/italian.ts
 +++ b/src/i18n/italian.ts
-@@ -191,4 +191,15 @@ export const italianLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const italianLayer: LanguageLayer = {
      'options.lightingQuality': 'Illuminazione',
      'options.materialQuality': 'Materiali',
 +    'loading.mapStalled': 'La mappa non è pronta. Controlla la connessione o riavvia il gioco.',
 +    'renderer.testing': 'Test delle prestazioni grafiche…',
++    'options.qualityProfiles': 'Profili grafici',
++    'options.help.qualityProfiles': 'Personale salva i valori iniziali. Qualità migliora luce, materiali e sfondi. Se serve, ricarica la mappa o riavvia il gioco.',
++    'options.customQuality': 'Personale',
++    'options.fidelityQuality': 'Qualità',
++    'options.saveQuality': 'Salva',
++    'options.confirmQuality': 'Sovrascrivere il profilo Personale con le impostazioni grafiche attuali?',
++    'options.qualityStorageError': 'Il browser non può salvare il profilo. Puoi ancora usarlo in questa sessione.',
++    'options.fineLighting': 'Illuminazione precisa',
++    'options.help.fineLighting': 'Più campioni per l’occlusione ambientale e filtri delle ombre più precisi. Richiede illuminazione Migliorata o Ultra.',
 +    'options.renderer': 'Motore al prossimo avvio',
 +    'options.rendererActive': 'In uso · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -317,14 +362,23 @@ index defcf016..7a1b438a 100644
 
    it('is wired into the layer', () => {
 diff --git a/src/i18n/japanese.ts b/src/i18n/japanese.ts
-index 811cb01e..9607568e 100644
+index 811cb01e..dbb7e962 100644
 --- a/src/i18n/japanese.ts
 +++ b/src/i18n/japanese.ts
-@@ -194,4 +194,15 @@ export const japaneseLayer: LanguageLayer = {
+@@ -194,4 +194,24 @@ export const japaneseLayer: LanguageLayer = {
      'options.lightingQuality': 'ライティング',
      'options.materialQuality': 'マテリアル',
 +    'loading.mapStalled': 'マップの準備ができていません。接続を確認するか、ゲームを再起動してください。',
 +    'renderer.testing': '描画性能を測定中…',
++    'options.qualityProfiles': '画質プロファイル',
++    'options.help.qualityProfiles': '「カスタム」は初回の設定を保存。「画質優先」は光と影、質感、遠景を改善します。一部の効果はマップの再読み込みや再起動で反映されます。',
++    'options.customQuality': 'カスタム',
++    'options.fidelityQuality': '画質優先',
++    'options.saveQuality': '現在値を保存',
++    'options.confirmQuality': '現在の画質設定で「カスタム」を上書きしますか？',
++    'options.qualityStorageError': 'ブラウザーに画質設定を保存できません。今回のプレイ中は使用できます。',
++    'options.fineLighting': '高精度な陰影',
++    'options.help.fineLighting': '環境遮蔽のサンプル数を増やし、影のフィルター精度を高めます。「強化」か「ウルトラ」のライティングが必要です。',
 +    'options.renderer': '次回起動時の描画方式',
 +    'options.rendererActive': '使用中 · {renderer}',
 +    'options.rendererAuto': '自動',
@@ -337,14 +391,23 @@ index 811cb01e..9607568e 100644
      'options.renderScale': 'レンダリング解像度',
      'options.upscale': 'アップスケール',
 diff --git a/src/i18n/korean.ts b/src/i18n/korean.ts
-index 49e96eb3..634b8dae 100644
+index 49e96eb3..1186f482 100644
 --- a/src/i18n/korean.ts
 +++ b/src/i18n/korean.ts
-@@ -193,4 +193,15 @@ export const koreanLayer: LanguageLayer = {
+@@ -193,4 +193,24 @@ export const koreanLayer: LanguageLayer = {
      'options.lightingQuality': '조명',
      'options.materialQuality': '재질',
 +    'loading.mapStalled': '아직 지도가 준비되지 않았습니다. 연결을 확인하거나 게임을 다시 시작하세요.',
 +    'renderer.testing': '그래픽 성능 측정 중…',
++    'options.qualityProfiles': '화질 프로필',
++    'options.help.qualityProfiles': '사용자 설정은 첫 실행 시 화질을 저장합니다. 화질 우선은 빛과 그림자, 재질, 원경을 개선합니다. 일부 효과는 맵 재입장이나 재시작 후 적용됩니다.',
++    'options.customQuality': '사용자 설정',
++    'options.fidelityQuality': '화질 우선',
++    'options.saveQuality': '현재 값 저장',
++    'options.confirmQuality': '현재 그래픽 설정으로 사용자 설정을 덮어쓸까요?',
++    'options.qualityStorageError': '브라우저에 화질 프로필을 저장할 수 없습니다. 이번 게임에서는 계속 사용할 수 있습니다.',
++    'options.fineLighting': '정밀 조명',
++    'options.help.fineLighting': '앰비언트 오클루전 샘플 수와 그림자 필터링 정밀도를 높입니다. 향상 또는 울트라 조명이 필요합니다.',
 +    'options.renderer': '다음 실행 시 렌더러',
 +    'options.rendererActive': '사용 중 · {renderer}',
 +    'options.rendererAuto': '자동',
@@ -461,14 +524,23 @@ index 848c49d4..a55aac4d 100644
 +    () => import('./vietnamese').then(m => m.vietnameseLayer)),
  ];
 diff --git a/src/i18n/polish.ts b/src/i18n/polish.ts
-index e1d44be9..e2f75b79 100644
+index e1d44be9..8d977aa9 100644
 --- a/src/i18n/polish.ts
 +++ b/src/i18n/polish.ts
-@@ -304,4 +304,15 @@ export const polishLayer: LanguageLayer = {
+@@ -304,4 +304,24 @@ export const polishLayer: LanguageLayer = {
      'options.lightingQuality': 'Oświetlenie',
      'options.materialQuality': 'Materiały',
 +    'loading.mapStalled': 'Mapa nie jest gotowa. Sprawdź połączenie lub uruchom grę ponownie.',
 +    'renderer.testing': 'Testowanie wydajności grafiki…',
++    'options.qualityProfiles': 'Profile grafiki',
++    'options.help.qualityProfiles': 'Własny zachowuje ustawienia startowe. Jakość poprawia światło, materiały i tło. W razie potrzeby wczytaj mapę lub grę ponownie.',
++    'options.customQuality': 'Własny',
++    'options.fidelityQuality': 'Jakość',
++    'options.saveQuality': 'Zapisz',
++    'options.confirmQuality': 'Czy zastąpić profil Własny bieżącymi ustawieniami grafiki?',
++    'options.qualityStorageError': 'Przeglądarka nie zapisała profilu. Nadal możesz go używać do końca tej sesji.',
++    'options.fineLighting': 'Dokładne oświetlenie',
++    'options.help.fineLighting': 'Więcej próbek okluzji otoczenia i dokładniejsze filtrowanie cieni. Wymaga oświetlenia Ulepszone lub Ultra.',
 +    'options.renderer': 'Renderer po uruchomieniu',
 +    'options.rendererActive': 'Aktywny · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -481,14 +553,23 @@ index e1d44be9..e2f75b79 100644
      'options.renderScale': 'Skala renderowania',
      'options.upscale': 'Skalowanie',
 diff --git a/src/i18n/portuguese.ts b/src/i18n/portuguese.ts
-index 9a6d85a8..8f3d7de0 100644
+index 9a6d85a8..513964d3 100644
 --- a/src/i18n/portuguese.ts
 +++ b/src/i18n/portuguese.ts
-@@ -201,4 +201,15 @@ export const portugueseLayer: LanguageLayer = {
+@@ -201,4 +201,24 @@ export const portugueseLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminação',
      'options.materialQuality': 'Materiais',
 +    'loading.mapStalled': 'O mapa ainda não está pronto. Verifique a conexão ou reinicie o jogo.',
 +    'renderer.testing': 'Testando o desempenho gráfico…',
++    'options.qualityProfiles': 'Perfis gráficos',
++    'options.help.qualityProfiles': 'Pessoal guarda os ajustes iniciais. Qualidade melhora luz, materiais e cenas distantes. Se preciso, recarregue o mapa ou reinicie.',
++    'options.customQuality': 'Pessoal',
++    'options.fidelityQuality': 'Qualidade',
++    'options.saveQuality': 'Salvar',
++    'options.confirmQuality': 'Substituir o perfil Pessoal pelas configurações gráficas atuais?',
++    'options.qualityStorageError': 'O navegador não conseguiu salvar o perfil. Você ainda pode usá-lo nesta sessão.',
++    'options.fineLighting': 'Iluminação precisa',
++    'options.help.fineLighting': 'Mais amostras de oclusão de ambiente e filtragem de sombras mais precisa. Requer iluminação Melhorada ou Ultra.',
 +    'options.renderer': 'Renderizador na próxima abertura',
 +    'options.rendererActive': 'Em uso · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -501,14 +582,23 @@ index 9a6d85a8..8f3d7de0 100644
      'options.renderScale': 'Escala de renderização',
      'options.upscale': 'Escalonamento',
 diff --git a/src/i18n/recipes.ts b/src/i18n/recipes.ts
-index e9c161f2..8dbf9b1f 100644
+index e9c161f2..321a549c 100644
 --- a/src/i18n/recipes.ts
 +++ b/src/i18n/recipes.ts
-@@ -340,4 +340,15 @@ export const EN_TEXT = {
+@@ -340,4 +340,24 @@ export const EN_TEXT = {
    'options.lightingQuality': 'Lighting',
    'options.materialQuality': 'Materials',
 +  'loading.mapStalled': 'Map not ready. Check your connection or restart the game.',
 +  'renderer.testing': 'Testing graphics performance…',
++  'options.qualityProfiles': 'Graphics profiles',
++  'options.help.qualityProfiles': 'Custom keeps your initial settings. Fidelity improves lighting, materials and distant detail. Reload the map or restart if needed.',
++  'options.customQuality': 'Custom',
++  'options.fidelityQuality': 'Fidelity',
++  'options.saveQuality': 'Save',
++  'options.confirmQuality': 'Replace the Custom profile with your current graphics settings?',
++  'options.qualityStorageError': 'Your browser could not save the profile. You can still use it this session.',
++  'options.fineLighting': 'Fine lighting',
++  'options.help.fineLighting': 'Uses more ambient occlusion samples and finer shadow filtering. Requires Enhanced or Ultra lighting.',
 +  'options.renderer': 'Renderer on next launch',
 +  'options.rendererActive': 'Active · {renderer}',
 +  'options.rendererAuto': 'Auto',
@@ -521,14 +611,23 @@ index e9c161f2..8dbf9b1f 100644
    'options.renderScale': 'Render scale',
    'options.upscale': 'Upscaling',
 diff --git a/src/i18n/romanian.ts b/src/i18n/romanian.ts
-index 0bf10f3e..116e7e18 100644
+index 0bf10f3e..9b927a05 100644
 --- a/src/i18n/romanian.ts
 +++ b/src/i18n/romanian.ts
-@@ -191,4 +191,15 @@ export const romanianLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const romanianLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminare',
      'options.materialQuality': 'Materiale',
 +    'loading.mapStalled': 'Harta nu este gata. Verifică conexiunea sau repornește jocul.',
 +    'renderer.testing': 'Se testează performanța grafică…',
++    'options.qualityProfiles': 'Profiluri grafice',
++    'options.help.qualityProfiles': 'Personal păstrează setările inițiale. Calitate îmbunătățește lumina, materialele și fundalul. La nevoie, reîncarcă harta sau jocul.',
++    'options.customQuality': 'Personal',
++    'options.fidelityQuality': 'Calitate',
++    'options.saveQuality': 'Salvează',
++    'options.confirmQuality': 'Înlocuiești profilul Personal cu setările grafice actuale?',
++    'options.qualityStorageError': 'Browserul nu a putut salva profilul. Îl poți folosi în continuare în această sesiune.',
++    'options.fineLighting': 'Iluminare precisă',
++    'options.help.fineLighting': 'Mai multe eșantioane pentru ocluzia ambientală și filtrare mai precisă a umbrelor. Necesită iluminare Îmbunătățită sau Ultra.',
 +    'options.renderer': 'Motor grafic la următoarea pornire',
 +    'options.rendererActive': 'Activ · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -541,14 +640,23 @@ index 0bf10f3e..116e7e18 100644
      'options.renderScale': 'Scalare randare',
      'options.upscale': 'Scalare imagine',
 diff --git a/src/i18n/russian.ts b/src/i18n/russian.ts
-index 2ffc17b2..ee146547 100644
+index 2ffc17b2..1826d569 100644
 --- a/src/i18n/russian.ts
 +++ b/src/i18n/russian.ts
-@@ -191,4 +191,15 @@ export const russianLayer: LanguageLayer = {
+@@ -191,4 +191,24 @@ export const russianLayer: LanguageLayer = {
      'options.lightingQuality': 'Освещение',
      'options.materialQuality': 'Материалы',
 +    'loading.mapStalled': 'Карта ещё не готова. Проверьте соединение или перезапустите игру.',
 +    'renderer.testing': 'Проверка производительности графики…',
++    'options.qualityProfiles': 'Профили графики',
++    'options.help.qualityProfiles': '«Свой» хранит начальные настройки. «Качество» улучшает свет, материалы и дальний план. Иногда нужно перезагрузить карту или игру.',
++    'options.customQuality': 'Свой',
++    'options.fidelityQuality': 'Качество',
++    'options.saveQuality': 'Сохранить',
++    'options.confirmQuality': 'Заменить настройки профиля «Свой» текущими настройками графики?',
++    'options.qualityStorageError': 'Браузеру не удалось сохранить профиль. Им можно пользоваться до конца сеанса.',
++    'options.fineLighting': 'Точное освещение',
++    'options.help.fineLighting': 'Больше выборок для фонового затенения и точнее фильтрация теней. Нужно освещение «Улучшенное» или «Ультра».',
 +    'options.renderer': 'Рендерер при следующем запуске',
 +    'options.rendererActive': 'Сейчас · {renderer}',
 +    'options.rendererAuto': 'Авто',
@@ -592,14 +700,23 @@ index 4bc56e7c..7f2a90cc 100644
 
      expect(translateServerText('You got killed by Ann')).toContain('Ann');
 diff --git a/src/i18n/spanish.ts b/src/i18n/spanish.ts
-index 2eceaa80..526ebb18 100644
+index 2eceaa80..7036245d 100644
 --- a/src/i18n/spanish.ts
 +++ b/src/i18n/spanish.ts
-@@ -203,4 +203,15 @@ export const spanishLayer: LanguageLayer = {
+@@ -203,4 +203,24 @@ export const spanishLayer: LanguageLayer = {
      'options.lightingQuality': 'Iluminación',
      'options.materialQuality': 'Materiales',
 +    'loading.mapStalled': 'El mapa aún no está listo. Comprueba la conexión o reinicia el juego.',
 +    'renderer.testing': 'Midiendo el rendimiento gráfico…',
++    'options.qualityProfiles': 'Perfiles gráficos',
++    'options.help.qualityProfiles': 'Personal guarda los ajustes iniciales. Calidad mejora luz, materiales y vistas lejanas. Si hace falta, recarga el mapa o reinicia.',
++    'options.customQuality': 'Personal',
++    'options.fidelityQuality': 'Calidad',
++    'options.saveQuality': 'Guardar',
++    'options.confirmQuality': '¿Sobrescribir el perfil Personal con los ajustes gráficos actuales?',
++    'options.qualityStorageError': 'El navegador no pudo guardar el perfil. Puedes seguir usándolo durante esta sesión.',
++    'options.fineLighting': 'Iluminación precisa',
++    'options.help.fineLighting': 'Más muestras de oclusión ambiental y filtrado de sombras más preciso. Requiere iluminación Mejorada o Ultra.',
 +    'options.renderer': 'Motor gráfico al volver a iniciar',
 +    'options.rendererActive': 'En uso · {renderer}',
 +    'options.rendererAuto': 'Auto',
@@ -612,14 +729,23 @@ index 2eceaa80..526ebb18 100644
      'options.renderScale': 'Escala de renderizado',
      'options.upscale': 'Escalado',
 diff --git a/src/i18n/thai.ts b/src/i18n/thai.ts
-index 8afb1bd9..a6d7fe9b 100644
+index 8afb1bd9..6862f730 100644
 --- a/src/i18n/thai.ts
 +++ b/src/i18n/thai.ts
-@@ -193,4 +193,15 @@ export const thaiLayer: LanguageLayer = {
+@@ -193,4 +193,24 @@ export const thaiLayer: LanguageLayer = {
      'options.lightingQuality': 'แสง',
      'options.materialQuality': 'วัสดุ',
 +    'loading.mapStalled': 'แผนที่ยังไม่พร้อม โปรดตรวจสอบการเชื่อมต่อหรือเริ่มเกมใหม่',
 +    'renderer.testing': 'กำลังทดสอบประสิทธิภาพกราฟิก…',
++    'options.qualityProfiles': 'โปรไฟล์กราฟิก',
++    'options.help.qualityProfiles': 'กำหนดเองเก็บค่าเมื่อเปิดครั้งแรก เน้นภาพช่วยปรับแสงเงา วัสดุ และวิวไกล บางเอฟเฟกต์ต้องเข้าแผนที่หรือเปิดเกมใหม่',
++    'options.customQuality': 'กำหนดเอง',
++    'options.fidelityQuality': 'เน้นภาพ',
++    'options.saveQuality': 'บันทึก',
++    'options.confirmQuality': 'เขียนทับโปรไฟล์กำหนดเองด้วยการตั้งค่ากราฟิกปัจจุบันหรือไม่?',
++    'options.qualityStorageError': 'เบราว์เซอร์บันทึกโปรไฟล์ไม่ได้ แต่ยังใช้ได้จนกว่าจะจบเซสชันนี้',
++    'options.fineLighting': 'แสงเงาละเอียด',
++    'options.help.fineLighting': 'เพิ่มจำนวนตัวอย่างการบดบังแสงแวดล้อมและกรองเงาให้ละเอียดขึ้น ต้องใช้แสงระดับปรับปรุงหรืออัลตรา',
 +    'options.renderer': 'ระบบแสดงผลเมื่อเปิดเกมครั้งถัดไป',
 +    'options.rendererActive': 'ใช้อยู่ · {renderer}',
 +    'options.rendererAuto': 'อัตโนมัติ',
@@ -632,14 +758,23 @@ index 8afb1bd9..a6d7fe9b 100644
      'options.renderScale': 'สเกลการเรนเดอร์',
      'options.upscale': 'การขยายภาพ',
 diff --git a/src/i18n/vietnamese.ts b/src/i18n/vietnamese.ts
-index 99fab329..52193d5d 100644
+index 99fab329..7f9412f8 100644
 --- a/src/i18n/vietnamese.ts
 +++ b/src/i18n/vietnamese.ts
-@@ -304,4 +304,15 @@ export const vietnameseLayer: LanguageLayer = {
+@@ -304,4 +304,24 @@ export const vietnameseLayer: LanguageLayer = {
      'options.lightingQuality': 'Ánh sáng',
      'options.materialQuality': 'Chất liệu',
 +    'loading.mapStalled': 'Bản đồ chưa sẵn sàng. Hãy kiểm tra kết nối hoặc khởi động lại trò chơi.',
 +    'renderer.testing': 'Đang kiểm tra hiệu năng đồ họa…',
++    'options.qualityProfiles': 'Cấu hình đồ họa',
++    'options.help.qualityProfiles': 'Tùy chỉnh lưu cài đặt ban đầu. Chất lượng cải thiện ánh sáng, chất liệu và cảnh xa. Có thể cần tải lại bản đồ hoặc khởi động lại.',
++    'options.customQuality': 'Tùy chỉnh',
++    'options.fidelityQuality': 'Chất lượng',
++    'options.saveQuality': 'Lưu',
++    'options.confirmQuality': 'Ghi đè cấu hình Tùy chỉnh bằng thiết lập đồ họa hiện tại?',
++    'options.qualityStorageError': 'Trình duyệt không thể lưu cấu hình. Bạn vẫn có thể dùng trong phiên này.',
++    'options.fineLighting': 'Ánh sáng chi tiết',
++    'options.help.fineLighting': 'Tăng số mẫu che khuất môi trường và độ chính xác khi lọc bóng. Cần ánh sáng Nâng cao hoặc Ultra.',
 +    'options.renderer': 'Bộ kết xuất khi mở lại trò chơi',
 +    'options.rendererActive': 'Đang dùng · {renderer}',
 +    'options.rendererAuto': 'Tự động',
@@ -652,17 +787,17 @@ index 99fab329..52193d5d 100644
      'options.renderScale': 'Tỉ lệ kết xuất',
      'options.upscale': 'Nâng độ phân giải',
 diff --git a/src/ui/components/optionsWindow/catalogue.ts b/src/ui/components/optionsWindow/catalogue.ts
-index cecd2651..171dd214 100644
+index cecd2651..331d0f21 100644
 --- a/src/ui/components/optionsWindow/catalogue.ts
 +++ b/src/ui/components/optionsWindow/catalogue.ts
 @@ -121,5 +121,5 @@ export type ButtonRow = RowBase & {
 
  export type WidgetRow = RowBase & {
 -  kind: 'presets' | 'language' | 'texturePack' | 'fullscreen';
-+  kind: 'presets' | 'language' | 'texturePack' | 'fullscreen' | 'renderer';
++  kind: 'presets' | 'qualityProfiles' | 'language' | 'texturePack' | 'fullscreen' | 'renderer';
  };
 
-@@ -436,4 +436,9 @@ export const CATEGORIES: Category[] = [
+@@ -436,4 +436,14 @@ export const CATEGORIES: Category[] = [
            {
              rows: [
 +              {
@@ -670,8 +805,19 @@ index cecd2651..171dd214 100644
 +                labelKey: 'options.renderer',
 +                helpKey: 'options.help.renderer',
 +              },
++              {
++                kind: 'qualityProfiles',
++                labelKey: 'options.qualityProfiles',
++                helpKey: 'options.help.qualityProfiles',
++              },
                {
                  kind: 'presets',
+@@ -452,4 +462,5 @@ export const CATEGORIES: Category[] = [
+                 { appliesKey: 'options.applies.partlyMapLoad' }
+               ),
++              toggle('fineLighting', { indent: true, needs: [NEED_TIER] }),
+               choice(
+                 'materialQuality',
 diff --git a/src/ui/components/optionsWindow/dialogs.tsx b/src/ui/components/optionsWindow/dialogs.tsx
 index bc379aff..30f7ae89 100644
 --- a/src/ui/components/optionsWindow/dialogs.tsx
@@ -685,24 +831,38 @@ index bc379aff..30f7ae89 100644
      };
      document.addEventListener('keydown', onKeyDown, true);
 diff --git a/src/ui/components/optionsWindow/index.tsx b/src/ui/components/optionsWindow/index.tsx
-index 9d50a49c..a16162ad 100644
+index 9d50a49c..0fbd8ab3 100644
 --- a/src/ui/components/optionsWindow/index.tsx
 +++ b/src/ui/components/optionsWindow/index.tsx
-@@ -27,4 +27,6 @@ import {
+@@ -27,7 +27,10 @@ import {
  } from '../../../common/keyBindings';
  import { SessionExit, type ExitKind } from '../../../common/sessionExit';
 +import { allowUnload } from '../../../common/browserHotkeys';
 +import { rendererMode, setRendererMode, type Renderer } from '../../../libs/babylon/renderer';
  import { t, type TextKey } from '../../../i18n';
  import { EN_TEXT } from '../../../i18n/recipes';
-@@ -206,4 +208,6 @@ export const OptionsWindow = observer(() => {
+ import { applyTierPreset, type TierPreset } from './presets';
++import { qualityProfile, saveCustomQuality } from './qualityProfiles';
+ import {
+   ALL_PAGES,
+@@ -136,4 +139,7 @@ function searchTexts(row: Row, page: Page, section: Section): string[] {
+   const keys: TextKey[] = [row.labelKey, helpKeyOf(row), page.labelKey];
+   if (section.titleKey) keys.push(section.titleKey);
++  if (row.kind === 'qualityProfiles') {
++    keys.push('options.customQuality', 'options.fidelityQuality', 'options.saveQuality');
++  }
+   keys.push(categoryOf(page).labelKey);
+
+@@ -205,5 +211,8 @@ export const OptionsWindow = observer(() => {
+   const [capturing, setCapturing] = useState<KeyAction | null>(null);
    const [confirming, setConfirming] = useState<ExitKind | null>(null);
++  const [confirmingQuality, setConfirmingQuality] = useState(false);
    const [confirmingDefaults, setConfirmingDefaults] = useState(false);
 +  const [renderer, setRenderer] = useState(() => rendererMode(location.search));
 +  const [restart, setRestart] = useState<'retest' | 'reload' | null>(null);
    const [notice, setNotice] = useState<TextKey | null>(null);
 
-@@ -247,7 +251,11 @@ export const OptionsWindow = observer(() => {
+@@ -247,7 +256,12 @@ export const OptionsWindow = observer(() => {
 
    useEffect(() => {
 -    if (Store.optionsEnabled) return;
@@ -713,9 +873,16 @@ index 9d50a49c..a16162ad 100644
      setCapturing(null);
      setConfirming(null);
 +    setRestart(null);
++    setConfirmingQuality(false);
      setConfirmingDefaults(false);
      setNotice(null);
-@@ -335,6 +343,21 @@ export const OptionsWindow = observer(() => {
+@@ -306,4 +320,5 @@ export const OptionsWindow = observer(() => {
+
+   const applyPreset = (preset: TierPreset) => {
++    if (!qualityProfile.persistent) setNotice('options.qualityStorageError');
+     applyTierPreset(preset);
+     invalidateShadowState();
+@@ -335,7 +350,26 @@ export const OptionsWindow = observer(() => {
    };
 
 +  const saveRenderer = (mode: Renderer, retest = false) => {
@@ -736,14 +903,19 @@ index 9d50a49c..a16162ad 100644
 +      setRestart(action);
 +    },
      applyPreset,
++    saveQuality: () => {
++      setCapturing(null);
++      setConfirmingQuality(true);
++    },
      capturing,
-@@ -357,4 +380,5 @@ export const OptionsWindow = observer(() => {
+     capture: setCapturing,
+@@ -357,4 +391,5 @@ export const OptionsWindow = observer(() => {
    const restoreDefaults = () => {
      if (isKeysPage) resetKeyBindings();
 +    if (page.id === 'quality') saveRenderer('auto');
      for (const key of optionKeys) set(key, defaultGameOption(key));
    };
-@@ -566,4 +590,16 @@ export const OptionsWindow = observer(() => {
+@@ -566,4 +601,26 @@ export const OptionsWindow = observer(() => {
        )}
 
 +      {restart && (
@@ -758,10 +930,20 @@ index 9d50a49c..a16162ad 100644
 +        />
 +      )}
 +
++      {confirmingQuality && (
++        <ConfirmBox
++          text={t('options.confirmQuality')}
++          onAnswer={yes => {
++            setConfirmingQuality(false);
++            if (yes && !saveCustomQuality()) setNotice('options.qualityStorageError');
++          }}
++        />
++      )}
++
        {confirmingDefaults && (
          <ConfirmBox
 diff --git a/src/ui/components/optionsWindow/rows.tsx b/src/ui/components/optionsWindow/rows.tsx
-index e24a155b..f5b53056 100644
+index e24a155b..f9788a27 100644
 --- a/src/ui/components/optionsWindow/rows.tsx
 +++ b/src/ui/components/optionsWindow/rows.tsx
 @@ -3,4 +3,5 @@ import { observer } from 'mobx-react-lite';
@@ -770,7 +952,13 @@ index e24a155b..f5b53056 100644
 +import type { Renderer } from '../../../libs/babylon/renderer';
  import { t } from '../../../i18n';
  import {
-@@ -34,4 +35,7 @@ const SELECT_ROWS = 7;
+@@ -21,4 +22,5 @@ import {
+   type TierPreset,
+ } from './presets';
++import { FIDELITY, qualityProfile, matchesQuality } from './qualityProfiles';
+ import { LanguageSelect } from './languageSelect';
+ import { TexturePackSelect } from './texturePackSelect';
+@@ -34,6 +36,10 @@ const SELECT_ROWS = 7;
 
  export type RowActions = {
 +  renderer: Renderer;
@@ -778,9 +966,47 @@ index e24a155b..f5b53056 100644
 +  restart: (action: 'retest' | 'reload') => void;
    set: <K extends keyof GameOptionsType>(key: K, value: GameOptionsType[K]) => void;
    applyPreset: (preset: TierPreset) => void;
-@@ -84,4 +88,37 @@ const Presets = observer(({ actions }: { actions: RowActions }) => {
++  saveQuality: () => void;
+   capturing: KeyAction | null;
+   capture: (action: KeyAction | null) => void;
+@@ -84,4 +90,72 @@ const Presets = observer(({ actions }: { actions: RowActions }) => {
  });
 
++const QualityProfiles = observer(({ actions }: { actions: RowActions }) => {
++  const profiles = [
++    ['options.customQuality', qualityProfile.custom],
++    ['options.fidelityQuality', FIDELITY],
++  ] as const;
++
++  return (
++    <div className="options-profiles" role="group" aria-label={t('options.qualityProfiles')}>
++      {profiles.map(([key, profile]) => {
++        const active = matchesQuality(profile);
++        return (
++          <button
++            key={key}
++            type="button"
++            data-quality={key}
++            aria-pressed={active}
++            className={`options-plate options-preset${active ? ' is-active' : ''}`}
++            onClick={uiClick(() => actions.applyPreset(profile))}
++          >
++            <FitText style={{ width: '100%' }}>{t(key)}</FitText>
++          </button>
++        );
++      })}
++      <button
++        type="button"
++        data-quality="save"
++        className="options-plate"
++        onClick={uiClick(actions.saveQuality)}
++      >
++        <FitText style={{ width: '100%' }}>{t('options.saveQuality')}</FitText>
++      </button>
++    </div>
++  );
++});
++
 +const backendName = (mode: string | undefined) =>
 +  mode === 'webgpu' ? 'WebGPU' : mode === 'webgl' ? 'WebGL' : t('options.rendererAuto');
 +
@@ -816,15 +1042,18 @@ index e24a155b..f5b53056 100644
 +
  const Control = observer(
    ({ row, inert, actions }: { row: Row; inert: boolean; actions: RowActions }) => {
-@@ -172,4 +209,7 @@ const Control = observer(
+@@ -172,4 +246,10 @@ const Control = observer(
          return <Presets actions={actions} />;
 
++      case 'qualityProfiles':
++        return <QualityProfiles actions={actions} />;
++
 +      case 'renderer':
 +        return <RendererControl actions={actions} />;
 +
        case 'language':
          return (
-@@ -251,5 +291,14 @@ export const OptionRow = observer(
+@@ -251,5 +331,14 @@ export const OptionRow = observer(
            className="options-row-bullet"
          />
 -        <span className="options-row-label">{t(row.labelKey)}</span>
@@ -841,12 +1070,13 @@ index e24a155b..f5b53056 100644
          <div className="options-row-control" style={{ width: CONTROL_WIDTH }}>
            <Control row={row} inert={inert} actions={actions} />
 diff --git a/src/ui/components/optionsWindow/style.less b/src/ui/components/optionsWindow/style.less
-index 96599589..7b4b1807 100644
+index 96599589..499b73f7 100644
 --- a/src/ui/components/optionsWindow/style.less
 +++ b/src/ui/components/optionsWindow/style.less
-@@ -374,4 +374,31 @@
+@@ -374,4 +374,33 @@
    }
 
++  [data-row-id='qualityProfiles'] .options-row-control,
 +  [data-row-id='renderer'] .options-row-control {
 +    height: auto;
 +  }
@@ -856,6 +1086,7 @@ index 96599589..7b4b1807 100644
 +    margin-top: 5px;
 +  }
 +
++  .options-profiles,
 +  .options-renderer {
 +    display: grid;
 +    grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -876,7 +1107,7 @@ index 96599589..7b4b1807 100644
 +
    // The preset every stored value matches is lit.
    .options-preset.is-active {
-@@ -562,4 +589,5 @@
+@@ -562,4 +591,5 @@
    position: absolute;
    inset: 0;
 +  pointer-events: auto;
@@ -1195,3 +1426,33 @@ index eb170116..4f9a7920 100644
 +      )}
      </div>
    );
+diff --git a/src/ui/components/optionsWindow/presets.ts b/src/ui/components/optionsWindow/presets.ts
+index 8a838b8a..dc281559 100644
+--- a/src/ui/components/optionsWindow/presets.ts
++++ b/src/ui/components/optionsWindow/presets.ts
+@@ -1,5 +1,5 @@
+ import {
+   GameOptions,
+-  setGameOption,
++  setGameOptions,
+   type GameOptions as GameOptionsType,
+ } from '../../../common/gameOptions';
+@@ -18,4 +18,5 @@ export type TierPreset = Pick<
+   GameOptionsType,
+   | 'lightingQuality'
++  | 'fineLighting'
+   | 'materialQuality'
+   | 'materialDetail'
+@@ -32,4 +33,5 @@ export type TierPreset = Pick<
+
+ const IMAGE_DEFAULTS = {
++  fineLighting: false,
+   toneMapper: 1,
+   brightness: 0,
+@@ -55,5 +57,5 @@ const PRESET_KEYS = Object.keys(TIER_PRESETS[0]) as (keyof TierPreset)[];
+
+ export function applyTierPreset(preset: TierPreset): void {
+-  for (const key of PRESET_KEYS) setGameOption(key, preset[key]);
++  setGameOptions(preset);
+ }
+

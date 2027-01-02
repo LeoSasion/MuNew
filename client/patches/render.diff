@@ -1561,7 +1561,7 @@ index c11b70b9..6acfde9c 100644
 +  if (look.glow.isEnabled !== look.hasSources) look.glow.isEnabled = look.hasSources;
  }
 diff --git a/src/scenes/shadows.ts b/src/scenes/shadows.ts
-index 1755a921..b617b0c3 100644
+index 1755a921..2f24a096 100644
 --- a/src/scenes/shadows.ts
 +++ b/src/scenes/shadows.ts
 @@ -13,9 +13,11 @@ import {
@@ -1584,7 +1584,15 @@ index 1755a921..b617b0c3 100644
 +  if (!lightingTier()) defines.push('#define MU_CLASSIC_GROUND');
 
    const csm = runtime?.csm;
-@@ -167,15 +171,18 @@ export function registerTerrainMaterial(material: ShaderMaterial): void {
+@@ -157,4 +161,7 @@ export function terrainCsmDefines(): string[] {
+         : '#define CSM_PCF'
+     );
++    if (csm.filter !== ShadowGenerator.FILTER_NONE && runtime?.tier.fineFiltering) {
++      defines.push('#define CSM_FINE_PCF');
++    }
+   }
+
+@@ -167,15 +174,19 @@ export function registerTerrainMaterial(material: ShaderMaterial): void {
  }
 
 -/** What the ground and the grass compile: the cascades' defines and the style's (`terrainLightDefines`). */
@@ -1596,7 +1604,8 @@ index 1755a921..b617b0c3 100644
 +  const csm = runtime?.csm;
 +  const mode = !csm ? 0 : csm.filter === ShadowGenerator.FILTER_NONE ? 1 : 2;
 +  return mode | (lightingTier() ? 0 : 4) |
-+    (toonFlatActive() ? 8 : 0) | (toonGrassActive() ? 16 : 0);
++    (toonFlatActive() ? 8 : 0) | (toonGrassActive() ? 16 : 0) |
++    (mode === 2 && runtime?.tier.fineFiltering ? 32 : 0);
  }
 
 -let compiledTerrainDefines = '';
@@ -1611,7 +1620,7 @@ index 1755a921..b617b0c3 100644
 +  const defines = [...terrainCsmDefines(), ...toonTerrainDefines()];
 
    for (const material of terrainMaterials) {
-@@ -190,7 +197,6 @@ function recompileTerrainMaterials(): void {
+@@ -190,12 +201,11 @@ function recompileTerrainMaterials(): void {
   */
  export function syncTerrainDefines(): void {
 -  if (terrainDefines().join() !== compiledTerrainDefines) {
@@ -1621,7 +1630,14 @@ index 1755a921..b617b0c3 100644
 +  if (variant !== compiledVariant) recompileTerrainMaterials(variant);
  }
 
-@@ -223,10 +229,22 @@ export function terrainCsmGlsl(): string {
+ /**
+- * GLSL for the terrain fragment: a PCF 3x3 lookup into the sun's cascades,
+- * mirroring Babylon's `computeShadowWithCSMPCF3`; see `terrainCsmDefines`
++ * GLSL for the terrain fragment: a PCF 3x3 or 5x5 lookup into the sun's cascades,
++ * matching Babylon's medium and high PCF kernels. See `terrainCsmDefines`
+  * for the variants. Returns the sun factor, 1 lit .. 0 fully shadowed; the
+  * caller applies the policy floor.
+@@ -223,10 +233,22 @@ export function terrainCsmGlsl(): string {
        if (csmFrustumZ[i] - viewZ >= 0.0) { cascade = i; break; }
      }
 +#ifdef WEBGPU
@@ -1645,7 +1661,47 @@ index 1755a921..b617b0c3 100644
 +#endif
      uvDepth.z = clamp(uvDepth.z, 0.0, 0.99999994);
 
-@@ -258,4 +276,7 @@ export function terrainCsmGlsl(): string {
+@@ -234,10 +256,13 @@ export function terrainCsmGlsl(): string {
+     vec2 st = fract(uv);
+     vec2 baseUv = (floor(uv) - 0.5) * csmMapSize.y;
++    float layer = float(cascade);
++    float shadow = 0.0;
++
++#ifndef CSM_FINE_PCF
+     vec2 uvw0 = 3.0 - 2.0 * st;
+     vec2 uvw1 = 1.0 + 2.0 * st;
+     vec2 u = vec2((2.0 - st.x) / uvw0.x - 1.0, st.x / uvw1.x + 1.0) * csmMapSize.y;
+     vec2 v = vec2((2.0 - st.y) / uvw0.y - 1.0, st.y / uvw1.y + 1.0) * csmMapSize.y;
+-    float layer = float(cascade);
+-    float shadow = 0.0;
++#endif
+
+ #ifdef CSM_FLOAT
+@@ -250,4 +275,23 @@ export function terrainCsmGlsl(): string {
+     }
+     shadow /= 9.0;
++#elif defined(CSM_FINE_PCF)
++    // Separable [1 3 4 3 1] tent, packed into three bilinear pairs per
++    // axis. The weights sum to 12 regardless of sub-texel alignment.
++    vec2 left = 4.0 - 3.0 * st;
++    vec2 right = 1.0 + 3.0 * st;
++    vec2 lo = (3.0 - 2.0 * st) / left - 2.0;
++    vec2 mid = (3.0 + st) / 7.0;
++    vec2 hi = st / right + 2.0;
++    vec3 dx = vec3(lo.x, mid.x, hi.x) * csmMapSize.y;
++    vec3 dy = vec3(lo.y, mid.y, hi.y) * csmMapSize.y;
++    vec3 wx = vec3(left.x, 7.0, right.x);
++    vec3 wy = vec3(left.y, 7.0, right.y);
++    for (int y = 0; y < 3; y++) {
++      for (int x = 0; x < 3; x++) {
++        vec2 pos = baseUv + vec2(dx[x], dy[y]);
++        shadow += wx[x] * wy[y] * texture2D(csmShadowMap, vec4(pos, layer, uvDepth.z));
++      }
++    }
++    shadow /= 144.0;
+ #else
+     shadow += uvw0.x * uvw0.y * texture2D(csmShadowMap, vec4(baseUv + vec2(u[0], v[0]), layer, uvDepth.z));
+@@ -258,4 +302,7 @@ export function terrainCsmGlsl(): string {
  #endif
 
 +#ifdef WEBGPU
@@ -1653,7 +1709,7 @@ index 1755a921..b617b0c3 100644
 +#endif
      // Soft edge at the last cascade's far end instead of a hard cut.
      float edge = smoothstep(0.8, 1.0, clamp(dot(clipSpace.xy, clipSpace.xy), 0.0, 1.0));
-@@ -343,21 +364,4 @@ const CSM_CASTER_RANGE_SQ = CSM_CASTER_REACH ** 2;
+@@ -343,21 +390,4 @@ const CSM_CASTER_RANGE_SQ = CSM_CASTER_REACH ** 2;
  const CLUTTER_HEIGHT = 1;
 
 -function isGroundClutter(mesh: AbstractMesh): boolean {
@@ -1675,7 +1731,7 @@ index 1755a921..b617b0c3 100644
 -
  function castsSunShadow(mesh: AbstractMesh): boolean {
    const meta = mesh.metadata;
-@@ -373,11 +377,17 @@ function castsSunShadow(mesh: AbstractMesh): boolean {
+@@ -373,11 +403,17 @@ function castsSunShadow(mesh: AbstractMesh): boolean {
    if (meta.brightMesh && !blendCaster) return false;
 
 -  if (!drawsSolidGeometry(mesh, blendCaster)) return false;
@@ -1699,7 +1755,7 @@ index 1755a921..b617b0c3 100644
 +  return !(box.maximumWorld.y - box.minimumWorld.y < threshold);
  }
 
-@@ -517,5 +527,6 @@ function cullPerCascade(
+@@ -517,5 +553,6 @@ function cullPerCascade(
  ): void {
    const planes = [0, 1, 2, 3, 4, 5].map(() => new Plane(0, 0, 0, 0));
 -  const sides = [PASS_PLANE, PASS_PLANE, planes[2], planes[3], planes[4], planes[5]];
@@ -1707,7 +1763,7 @@ index 1755a921..b617b0c3 100644
 +  const sides = [PASS_PLANE, PASS_PLANE, ...lateral];
    const lists: AbstractMesh[][] = [];
 
-@@ -533,15 +544,7 @@ function cullPerCascade(
+@@ -533,15 +570,7 @@ function cullPerCascade(
      Frustum.GetPlanesToRef(transform, planes);
 
 -    const out = (lists[cascade] ??= []);
@@ -1726,7 +1782,16 @@ index 1755a921..b617b0c3 100644
 +    );
    };
  }
-@@ -673,15 +676,4 @@ export function syncShadows(
+@@ -579,5 +608,7 @@ function createCsm(
+     ? ShadowGenerator.FILTER_PCSS
+     : ShadowGenerator.FILTER_PCF;
+-  csm.filteringQuality = ShadowGenerator.QUALITY_MEDIUM;
++  csm.filteringQuality = tier.fineFiltering
++    ? ShadowGenerator.QUALITY_HIGH
++    : ShadowGenerator.QUALITY_MEDIUM;
+   csm.contactHardeningLightSizeUVRatio = softnessDev ?? policy.softness;
+   csm.bias = biasDev ?? CSM_BIAS;
+@@ -673,15 +704,4 @@ export function syncShadows(
    casters = policy.casters;
 
 -  if (runtime?.csm) {
@@ -1742,7 +1807,7 @@ index 1755a921..b617b0c3 100644
 -
    if (!tier) {
      disposeShadows();
-@@ -699,4 +691,15 @@ export function syncShadows(
+@@ -699,4 +719,15 @@ export function syncShadows(
    const want = GameOptions.shadows;
 
 +  // Only resize the map if the same generator will actually be used.

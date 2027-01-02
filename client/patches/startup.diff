@@ -1,5 +1,5 @@
 diff --git a/package.json b/package.json
-index d522b887..55d194b3 100644
+index d522b887..cda0a39f 100644
 --- a/package.json
 +++ b/package.json
 @@ -6,8 +6,8 @@
@@ -13,6 +13,12 @@ index d522b887..55d194b3 100644
 +    "assets-index": "bun run tools/assetsIndex.ts && bun run tools/assetsIndex.ts --v097d",
      "preview": "vite preview --port 4173 --strictPort",
      "proxy": "bun run --watch proxy/main.ts",
+@@ -68,4 +68,5 @@
+     "postgres": "^3.4.9",
+     "react": "18.3.1",
++    "raysynapse": "0.1.0-alpha.14",
+     "react-dom": "18.3.1"
+   },
 diff --git a/public/sw.js b/public/sw.js
 index 55161e46..d027d2de 100644
 --- a/public/sw.js
@@ -57,7 +63,7 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..3a5da780 100644
+index 585df385..b3b31e83 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
 @@ -1,5 +1,7 @@
@@ -143,7 +149,7 @@ index 585df385..3a5da780 100644
  // The sound facade, for the headless verification scripts (`sound.unlocked`,
  // `sound.isPlaying(key)`, `sound.crackling`).
  (window as any).__sound = sound;
-@@ -242,8 +248,8 @@ let lastFrameErrorAt = -Infinity;
+@@ -242,15 +248,38 @@ let lastFrameErrorAt = -Infinity;
  let frameErrorsSinceLog = 0;
  
  /**
@@ -154,7 +160,37 @@ index 585df385..3a5da780 100644
   */
  const COVERED_RENDER_EVERY = 6;
  let coveredFrames = 0;
-@@ -265,9 +271,9 @@ engine.runRenderLoop(() => {
+ 
++let comparePaused = false;
++let liveTick: ((dtSeconds: number) => void) | undefined;
++const rayMode = new URLSearchParams(location.search).get('ray');
++const lorenciaReady = () => Store.isOffline && world.mapIndex === 0 &&
++  !Store.sceneLoading && !Store.spritesLoading && !!world.playerEntity?.modelObject?.Ready;
++if (import.meta.env.DEV && Store.isOffline && rayMode === 'lorencia') {
++  void import('./lorenciaRay/compare').then(({ installComparison }) => {
++    installComparison({
++      scene,
++      available: lorenciaReady,
++      pause: value => { comparePaused = value; },
++    });
++  }).catch(error => console.error('Lorencia comparison unavailable', error));
++} else if (Store.isOffline && rayMode !== 'legacy' && rayMode !== 'lorencia' && 'gpu' in navigator) {
++  void import('./lorenciaRay/live').then(({ installLive }) => {
++    if (!scene.isDisposed) liveTick = installLive(scene, lorenciaReady);
++  }).catch(error => console.warn('Lorencia live rendering unavailable', error));
++}
++
+ let lastTime = performance.now();
+ engine.runRenderLoop(() => {
+   const now = performance.now();
++  if (comparePaused) {
++    lastTime = now;
++    return;
++  }
+ 
+   const frameMs = now - lastTime;
+   const deltaTime = Math.min(frameMs / 1000, MAX_FRAME_DELTA);
+@@ -265,9 +294,10 @@ engine.runRenderLoop(() => {
      updateSystems(deltaTime);
      const updateEnded = performance.now();
  
@@ -164,26 +200,27 @@ index 585df385..3a5da780 100644
 -    if (!idle || ++coveredFrames % COVERED_RENDER_EVERY === 0) {
 +    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
        scene.render();
++      liveTick?.(deltaTime);
      }
  
-@@ -298,21 +304,27 @@ window.addEventListener('resize', onResize);
+@@ -298,21 +328,27 @@ window.addEventListener('resize', onResize);
  onResize();
-
+ 
  EventBus.on('requestWarp', ({ map, pos }) => {
 -  // Every warp, the step from the login backdrop to the character one
 -  // included: that one is a full terrain swap plus the character line-up, and
 -  // skipping the screen for it meant watching both load on an open scene.
 -  Store.setSceneLoading(true);
 +  if (!canWarpInPlace(world, map)) Store.setSceneLoading(true);
-
+ 
    // The terrain files go out together, before the loader's first await; the
    // loader picks up the same promises (prefetchWorld.ts).
 -  if (map !== world.mapIndex) prefetchWorldTerrain(map);
 +  if (map !== world.mapIndex) prefetchWorldTerrain(map, pos);
-
+ 
    loadMapIntoScene(world, map, pos);
  });
-
+ 
 -preloadPregameSprites()
 -  .finally(() => Store.setSpritesLoading(false))
 -  .then(() => preloadWorldSprites());
@@ -199,7 +236,7 @@ index 585df385..3a5da780 100644
 +  },
 +  { fireImmediately: true }
 +);
-
+ 
  // The published server list (`common/serverList.ts`), once per launch. Nothing
  // waits on it: it fills the picker when it lands, and the saved servers are
 diff --git a/src/main.tsx b/src/main.tsx
@@ -397,27 +434,28 @@ index dd69033..4a5e4a2 100644
 
  const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 diff --git a/vite.config.ts b/vite.config.ts
-index d0b5b221..71b315ea 100644
+index d0b5b221..22d7e6b7 100644
 --- a/vite.config.ts
 +++ b/vite.config.ts
-@@ -1,11 +1,15 @@
+@@ -1,11 +1,16 @@
  /// <reference types="vitest/config" />
  import { defineConfig } from 'vite';
 +import { clientChunk, preloadBoot } from './src/build/startup';
++import { rayShaders } from './src/build/rayShaders';
 +import { compactLocales } from './src/i18n/packLocale';
-
+ 
  // Game versions are selected at runtime (versions/registry.ts, loaded by
  // src/main.tsx before the app boots); one build carries all of them.
-
+ 
 +const optimizeStartup = process.env.MU_STARTUP !== 'legacy';
 +
  export default defineConfig({
    base: './',
 -  plugins: [],
-+  plugins: [compactLocales, optimizeStartup && preloadBoot],
++  plugins: [compactLocales, optimizeStartup && preloadBoot, rayShaders()],
    /**
     * The two services the UI talks to, each its own process. Proxied here so
-@@ -40,15 +44,6 @@ export default defineConfig({
+@@ -40,15 +45,6 @@ export default defineConfig({
      rollupOptions: {
        output: {
 -        // Function form: assigns exactly these modules, nothing rides along.
@@ -435,3 +473,9 @@ index d0b5b221..71b315ea 100644
 +          return clientChunk(id, graph, optimizeStartup);
          },
        },
+@@ -65,4 +61,5 @@ export default defineConfig({
+   optimizeDeps: {
+     force: true,
++    exclude: ['raysynapse'],
+   },
+   test: {
