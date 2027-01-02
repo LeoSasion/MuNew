@@ -67,7 +67,7 @@ export function leafThickness(species: Species, rgba: Uint8Array, n: number) {
 
 // One reflectance rule for every living leaf. Colours here are linear;
 // this is a ratio of pigments, not a clamp on the final, lit pixels.
-export const LEAF_BACK = 0.8;
+export const LEAF_BACK = 0.5;
 
 type BladeMesh = {
   positions: ArrayLike<number>;

@@ -86,9 +86,8 @@ it('retains the leaf silhouette, UVs, cutout and fold on both sides without copy
   }
 });
 
-it('keeps both faces coincident with a darker linear underside across cultivars and atlases', () => {
-  expect(LEAF_BACK).toBeGreaterThanOrEqual(0.72);
-  expect(LEAF_BACK).toBeLessThanOrEqual(0.88);
+it('keeps both faces coincident with half the linear albedo underneath across cultivars and atlases', () => {
+  expect(LEAF_BACK).toBe(0.5);
   for (const kind of ['rosette', 'bush', 'tuft', 'fern', 'thorn', 'sedge', 'pine'] as const) {
     const garden = kind === 'rosette' || kind === 'bush' || kind === 'tuft';
     for (let i = 0; i < (garden ? 3 : variations[kind]); i++) {

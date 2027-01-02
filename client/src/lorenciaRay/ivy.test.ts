@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { lorenciaIvy } from './ivy';
 import { woodland, wilds } from './wilds';
 import { plantIvy } from '../worldRay/ivy';
+import { LEAF_BACK } from '../worldRay/leaf';
 import { populate, releaseReplaced, type RayStage } from '../worldRay/source';
 import type { Renderer } from 'raysynapse';
 import type { Draw } from './pipeline';
@@ -86,12 +87,17 @@ it('keeps patch placement stable across batching and orients each sprig and gras
       expect(fans.positions.slice(p * 3, p * 3 + 3)).toEqual(
         fans.positions.slice(q * 3, q * 3 + 3)
       );
+      for (let channel = 0; channel < 3; channel++)
+        expect(fans.colours[q * 4 + channel]).toBeCloseTo(
+          fans.colours[p * 4 + channel] * LEAF_BACK,
+          6
+        );
+      expect(fans.colours[q * 4 + 3]).toBe(fans.colours[p * 4 + 3]);
       for (const index of [p, q]) {
         expect(fans.normals[index * 3 + 1]).toBeGreaterThan(0);
         expect(Math.hypot(...fans.normals.slice(index * 3, index * 3 + 3))).toBeCloseTo(1, 6);
       }
     }
-    expect(fans.colours[d * 4 + 1]).toBeCloseTo(fans.colours[a * 4 + 1] * 0.8, 6);
     expect(fans.positions[a * 3 + 1]).toBeLessThan(1.65);
     expect(fans.positions[a * 3 + 1]).toBeGreaterThan(1.63);
     expect(fans.positions[b * 3 + 1]).toBeGreaterThan(fans.positions[a * 3 + 1]);
