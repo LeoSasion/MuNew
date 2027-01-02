@@ -4,11 +4,12 @@ import type { ItemVisualTier } from './itemVisualTier';
 import type { LoadedModel } from './modelLoader';
 import { PlayerObject } from './playerObject';
 
-const { load, release, glow } = vi.hoisted(() => ({
-  load: vi.fn(), release: vi.fn(), glow: vi.fn(),
+const { load, release, glow, lava } = vi.hoisted(() => ({
+  load: vi.fn(), release: vi.fn(), glow: vi.fn(), lava: vi.fn(),
 }));
 vi.mock('./modelLoader', () => ({ loadGLTF: load }));
 vi.mock('./modelObject', () => ({ ModelObject: class { async init() {} }, disposeGltf: release }));
+vi.mock('./darkSoulGear', () => ({ wearDarkSoulLava: lava, syncDarkSoulPlume: vi.fn() }));
 vi.mock('../scenes/sceneLook', () => ({ requestGlowProbe: glow }));
 vi.mock('../store', () => ({ Store: { world: {} } }));
 vi.mock('./pets', () => ({
@@ -38,6 +39,7 @@ beforeEach(() => {
   load.mockReset().mockImplementation(async () => clone());
   release.mockClear();
   glow.mockClear();
+  lava.mockReset().mockReturnValue(false);
 });
 
 function fixture() {
@@ -78,6 +80,19 @@ it('reapplies effects and picking without cloning unchanged armour', async () =>
   expect(release).not.toHaveBeenCalled();
 });
 
+it('marks only an installed armour clone and probes its glow at +0', async () => {
+  const p = fixture();
+  lava.mockReturnValueOnce(true);
+  await p.loadPartAsync('Player/', p.Armor, 'ArmorMale23.glb', 0);
+  const first = p.Armor.gltf!;
+  expect(lava).toHaveBeenCalledWith(first.mesh, 'Player/ArmorMale23.glb');
+  expect(glow).toHaveBeenCalledTimes(1);
+  await p.loadPartAsync('Player/', p.Armor, 'ArmorMale23.glb', 1);
+  await p.loadPartAsync('Item/', p.Weapon1, 'other.glb');
+  expect(lava).toHaveBeenCalledTimes(1);
+  expect(p.Armor.gltf).toBe(first);
+});
+
 it('reloads after unload, rig or path changes and keeps attachments independent', async () => {
   const p = fixture();
   const wear = (dir = 'Player/') => p.loadPartAsync(dir, p.Armor, 'a.glb');
@@ -112,6 +127,7 @@ it('a cache hit supersedes an in-flight change and releases only its late clone'
   expect(p.PartsPending).toBe(0);
   expect(release).toHaveBeenCalledTimes(1);
   expect(release.mock.calls[0]![0]).toBe(late);
+  expect(lava).toHaveBeenCalledTimes(1);
 });
 
 it('releases an imp removed during load and balances failed armour loads', async () => {

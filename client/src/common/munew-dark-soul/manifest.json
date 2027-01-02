@@ -1,0 +1,32 @@
+{
+  "munew-dark-soul-helm.webp": {
+    "normal": "munew-dark-soul/helm-normal.webp",
+    "metallicRoughness": "munew-dark-soul/helm-mr.webp",
+    "emissive": "munew-dark-soul/helm-emit.webp"
+  },
+  "munew-dark-soul-armor.webp": {
+    "normal": "munew-dark-soul/armor-normal.webp",
+    "metallicRoughness": "munew-dark-soul/armor-mr.webp",
+    "emissive": "munew-dark-soul/armor-emit.webp"
+  },
+  "munew-dark-soul-gloves.webp": {
+    "normal": "munew-dark-soul/gloves-normal.webp",
+    "metallicRoughness": "munew-dark-soul/gloves-mr.webp",
+    "emissive": "munew-dark-soul/gloves-emit.webp"
+  },
+  "munew-dark-soul-pants.webp": {
+    "normal": "munew-dark-soul/pants-normal.webp",
+    "metallicRoughness": "munew-dark-soul/pants-mr.webp",
+    "emissive": "munew-dark-soul/pants-emit.webp"
+  },
+  "munew-dark-soul-boots.webp": {
+    "normal": "munew-dark-soul/boots-normal.webp",
+    "metallicRoughness": "munew-dark-soul/boots-mr.webp",
+    "emissive": "munew-dark-soul/boots-emit.webp"
+  },
+  "munew-dark-soul-mantle.webp": {
+    "normal": "munew-dark-soul/mantle-normal.webp",
+    "metallicRoughness": "munew-dark-soul/mantle-mr.webp",
+    "emissive": "munew-dark-soul/mantle-emit.webp"
+  }
+}

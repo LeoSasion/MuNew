@@ -24,6 +24,8 @@ WORK = ROOT / "runtime" / "client"
 UPSTREAM = "https://github.com/Ignies/OpenMu-Client-Babylon.git"
 REV = "41147b8171fae04825eb6ad59b0b6a973cf928f3"
 STATE = WORK / ".git" / "munew.json"
+PBR_MANIFEST = "Data/PBR/manifest.json"
+DARK_SOUL = "src/common/munew-dark-soul"
 PATCH_GROUPS = ("startup", "common", "ecs", "terrain", "render", "ui", "online", "graphics", "lifetime")
 BUILD_FILES = {"vite.config.ts", "public/sw.js", "tools/assetsIndex.ts", "package.json"}
 REMOVED = ("characterLightSystem", "monsterGlowSystem", "monsterVisualSystem")
@@ -70,9 +72,50 @@ def overlay(directory):
     subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--no-index", *patches], cwd=directory, check=True,
                    env={**os.environ, "GIT_CEILING_DIRECTORIES": str(directory.parent.resolve())})
     files.update({p.relative_to(SOURCE).as_posix(): p for p in (SOURCE / "src").rglob("*.ts")})
+    # Stage the isolated panel sources. Runtime preparation routes the data maps to PBR.
+    maps = SOURCE / DARK_SOUL
+    if not maps.is_symlink():
+        files.update({p.relative_to(SOURCE).as_posix(): p for p in maps.glob("*.webp")
+                      if not p.is_symlink() and p.is_file()})
     files["tools/trimDist.mjs"] = SOURCE / "tools/trimDist.mjs"
     files["tools/downloadCatalog.ts"] = SOURCE / "tools/downloadCatalog.ts"
     return files
+
+
+def stage_dark_soul_pbr(files, directory):
+    """Keep albedos in Vite, merge the six isolated keys into the live S6 manifest."""
+    source = guard.regular(SOURCE / DARK_SOUL / "manifest.json")
+    entries = json.loads(source.read_text(encoding="utf-8"))
+    target = WORK / PBR_MANIFEST
+    before = installed_digest(target)
+    raw = target.read_bytes() if before is not None else b"{}"
+    if before is not None and hashlib.sha256(raw).hexdigest() != before:
+        raise SystemExit(f"Local change in {target} during manifest merge.")
+    existing = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(existing, dict):
+        raise SystemExit(f"Expected a PBR manifest object in {target}")
+    merged = existing.copy()
+    for panel in ("helm", "armor", "gloves", "pants", "boots", "mantle"):
+        label = f"munew-dark-soul-{panel}.webp"
+        if f"{DARK_SOUL}/{panel}.webp" not in files or label not in entries:
+            raise SystemExit(f"Missing Dark Soul albedo or manifest key for {label}")
+        if label in merged and merged[label] != entries[label]:
+            raise SystemExit(f"Conflicting PBR key {label} in {target}")
+        merged[label] = entries[label]
+        for channel, suffix in (("normal", "normal"), ("metallicRoughness", "mr"), ("emissive", "emit")):
+            name = f"{panel}-{suffix}.webp"
+            path = f"munew-dark-soul/{name}"
+            if entries[label].get(channel) != path or f"{DARK_SOUL}/{name}" not in files:
+                raise SystemExit(f"Unexpected {channel} map for {label}")
+            files["Data/PBR/" + path] = files.pop(f"{DARK_SOUL}/{name}")
+    out = directory / "merged-pbr.json"
+    # Leave the user's original formatting intact on subsequent prepares.
+    if existing == merged:
+        out.write_bytes(raw)
+    else:
+        out.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    files[PBR_MANIFEST] = out
+    return before
 
 
 def checkout_patterns(assets, full_data):
@@ -143,14 +186,17 @@ def prepare(source_only, shared_models=False, shared_terrain=False, shared_gear=
 
     with TemporaryDirectory(dir=WORK / ".git") as tmp:
         files = overlay(Path(tmp))
+        manifest_base = None
         if assets:
+            if "src/common/darkSoulGear.ts" in files:
+                manifest_base = stage_dark_soul_pbr(files, Path(tmp))
             key = 'src/libs/mu/localGrass.ts'
             baked = Path(tmp) / 'localGrass.ts'
             exclude = frozenset(guard.read_rules()["independent"])
             bake_grass(WORK / 'public/game-assets', files[key], baked, **({"exclude": exclude} if exclude else {}))
             files[key] = baked
         install(files, old, assets, shared_models, shared_terrain, shared_gear, full_data, shared_core,
-                isolate_assets, allow_shared_change)
+                isolate_assets, allow_shared_change, manifest_base=manifest_base)
 
 
 def installed_digest(target):
@@ -166,7 +212,7 @@ def installed_digest(target):
 
 
 def install(files, old, assets, shared_models=False, shared_terrain=False, shared_gear=False, full_data=False,
-            shared_core=None, isolate_assets=None, allow_shared_change=()):
+            shared_core=None, isolate_assets=None, allow_shared_change=(), *, manifest_base=None):
     previous = old.get("files", {})
     hashes = {name: digest(p) for name, p in files.items()}
     staged = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD").split("\0"))
@@ -176,12 +222,15 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
         if name in staged:
             raise SystemExit(f"Staged change in {target}. Save it before re-running.")
         current = installed_digest(target)
+        if name == PBR_MANIFEST and current != manifest_base:
+            raise SystemExit(f"Local change in {target} during manifest merge.")
         if current == hashes[name]:
             continue
         updates[name] = current
         # A new overlay may replace an untouched upstream file on an upgrade.
         # Reject changes in either the working tree or the staging area.
-        changed = old and current is not None and current != previous.get(name)
+        # stage_dark_soul_pbr preserved unrelated keys and rejected conflicting ones.
+        changed = name != PBR_MANIFEST and old and current is not None and current != previous.get(name)
         if changed and name not in previous:
             changed = (not git("ls-files", "--", name) or
                        bool(git("diff", "--name-only", "HEAD", "--", name)))
@@ -203,6 +252,11 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
         removed = [path.removeprefix("public/") for path in deleted if path]
         snapshot, _, problems = guard.inspect(WORK, allow_shared_change, removed, overlay=files)
         guard.require_clean(problems)
+        # The preflight describes the old files on disk. These independent
+        # maps will be installed below, before the asset snapshot is saved.
+        for name in updates:
+            if name.startswith("Data/PBR/munew-dark-soul/"):
+                snapshot["files"][name] = hashes[name]
         exclude = frozenset(snapshot["rules"]["independent"])
         skip = {"exclude": exclude} if exclude else {}
         options = dict(isolated=isolate_assets, **skip)
@@ -221,7 +275,10 @@ def install(files, old, assets, shared_models=False, shared_terrain=False, share
     for name in updates:
         target = WORK / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(files[name], target)
+        if name == PBR_MANIFEST:
+            publish(target, files[name].read_bytes())
+        else:
+            shutil.copyfile(files[name], target)
     if assets:
         if guard.PLAYER in exclude:
             pack_rig(WORK, disabled=True)

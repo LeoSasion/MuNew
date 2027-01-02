@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { NullEngine } from '@babylonjs/core/Engines/nullEngine';
 import { Mesh, RawTexture, Scene, type Effect } from '../libs/babylon/exports';
 import { bindCloudTexture, disposeClouds } from '../lighting/clouds';
+import { itemVisualTier, setItemGlowClock } from './itemVisualTier';
+import * as effects from './itemEffectMode';
 import { createItemMaterial, createItemPbrMaterial, livePbrMaterials } from './itemMaterial';
 
 vi.mock('../libs/mu/sprites', () => ({ loadMuSprite: () => new Promise(() => {}) }));
@@ -9,7 +11,6 @@ vi.mock('../lighting/director', () => ({ lookDirector: () => null }));
 vi.mock('../lighting/keyRig', () => ({ skyLightOf: () => null, sunLightOf: () => null }));
 vi.mock('../lighting/profiles', () => ({ SKY_CLOUDS_DEFAULT: 0 }));
 vi.mock('./pointLightPool', () => ({ pointLightPoolSize: () => 0 }));
-vi.mock('./itemVisualTier', () => ({}));
 vi.mock('../weather/snowCaps', () => ({
   SNOW_CAP_COLOUR: [0.97, 0.975, 0.99], SNOW_CAP_KNEE_FULL: 0.45, SNOW_CAP_KNEE_THIN: 0.85,
 }));
@@ -26,6 +27,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   engine.dispose();
+  setItemGlowClock(0);
   vi.restoreAllMocks();
 });
 
@@ -74,6 +76,56 @@ it.each([false, true])('binds coverage and emissive once, including before ready
   bind(0, maps.emissive);
   mesh.metadata = { diffuseTexture: {} };
   bind(1, flat);
+});
+
+it.each([false, true])('restores Shiny02 after lava (PBR %s)', pbr => {
+  vi.spyOn(engine, 'isWebGPU', 'get').mockReturnValue(true);
+  const improved = vi.spyOn(effects, 'improvedItemEffectsOn').mockReturnValue(true);
+  const material = pbr ? createItemPbrMaterial(scene) : createItemMaterial(scene);
+  const mesh = new Mesh('worn', scene);
+  const setFloat = vi.fn(), setTexture = vi.fn();
+  const setFloat2 = vi.fn();
+  const fx = { setFloat, setTexture, setFloat2, setMatrix() {}, setFloat3() {}, setFloat4() {} } as unknown as Effect;
+  vi.spyOn(material, 'getEffect').mockReturnValue(fx);
+  const bind = (meta: object) => {
+    mesh.metadata = { diffuseTexture: flat, ...meta };
+    setFloat.mockClear();
+    setTexture.mockClear();
+    material.onBindObservable.notifyObservers(mesh);
+    const samplers = setTexture.mock.calls.filter(([k]) => k === 'shiny2Sampler');
+    expect(samplers).toHaveLength(1);
+    const flags = setFloat.mock.calls.find(([k]) => k === 'itemFx')![1];
+    return { sampler: samplers[0][1], lava: !!(flags & 0x8000) };
+  };
+  const original = bind({});
+  expect(original.lava).toBe(false);
+  expect(original.sampler.name).toBe('legacy_Shiny02.OZJ');
+  const albedo = RawTexture.CreateRGBATexture(new Uint8Array(4), 1, 1, scene);
+  vi.spyOn(albedo, 'isReady').mockReturnValue(true);
+  vi.spyOn(flat, 'isReady').mockReturnValue(true);
+  const worn = { darkSoulLava: { albedo, emit: flat, flow: albedo, files: { emissive: 'test' } } };
+  const first = bind(worn);
+  expect(first.sampler).toBe(flat);
+  expect(first.lava).toBe(true);
+  if (pbr) expect(setTexture).toHaveBeenCalledWith('muEmissiveSampler', albedo);
+  const colorSlot = pbr ? 'albedoSampler' : 'diffuseSampler';
+  expect(setTexture).toHaveBeenCalledWith(colorSlot, albedo);
+  // The lava repeats every eight seconds while the +11 chrome clock runs on.
+  const itemTier = itemVisualTier({ group: 8, num: 22, lvl: 11 });
+  for (const [seconds, phase] of [[0, 0], [4, 0.5], [8, 0]] as const) {
+    setItemGlowClock(seconds);
+    expect(bind({ ...worn, itemTier }).lava).toBe(true);
+    expect(setFloat2).toHaveBeenLastCalledWith('muLavaCycle', phase, 0);
+    const bits = setFloat.mock.calls.find(([key]) => key === 'itemFx')![1];
+    expect(bits & 0x0f).toBe(11);
+    expect(setFloat).toHaveBeenCalledWith('time', expect.any(Number));
+  }
+  expect(bind({})).toEqual(original);
+  expect(setTexture).toHaveBeenCalledWith(colorSlot, flat);
+  expect(bind({ ...worn, bodyShine: { star: true } })).toEqual(original);
+  expect(bind({ ...worn, bodyShine: { aura: { x: 1, y: 0, z: 0 } } }).lava).toBe(false);
+  improved.mockReturnValue(false);
+  expect(bind(worn)).toEqual(original);
 });
 
 it('releases callbacks and the PBR registry both before and after readiness', async () => {

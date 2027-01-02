@@ -679,22 +679,54 @@ index e766eab8..7f938b44 100644
  );
  
 diff --git a/src/store.ts b/src/store.ts
-index ac65cd9a..d515d263 100644
+index ac65cd9..91a87f5 100644
 --- a/src/store.ts
 +++ b/src/store.ts
-@@ -1021,4 +1021,5 @@ export const Store = new (class _Store {
+@@ -64,4 +64,5 @@ import { NetStats } from './common/netStats';
+ import { ServerAccounts } from './common/serverAccounts';
+ import { createSocket } from './libs/sockets/createSocket';
++import { devQuery } from './common/devSeams';
+ import { ensureActiveVersion, gameVersion } from './version';
+ import {
+@@ -1021,4 +1022,5 @@ export const Store = new (class _Store {
 
    sceneLoading = false;
 +  warpStalled = false;
 
    loadingProgress = 0;
-@@ -1137,4 +1138,5 @@ export const Store = new (class _Store {
+@@ -1137,4 +1139,5 @@ export const Store = new (class _Store {
        sessionStatsEnabled: observable,
        sceneLoading: observable,
 +      warpStalled: observable,
        loadingProgress: observable,
        spritesLoading: observable,
-@@ -1430,9 +1432,13 @@ export const Store = new (class _Store {
+@@ -1183,5 +1186,9 @@ export const Store = new (class _Store {
+
+     const map = offlineMapFromUrl();
+-    const cls = offlineClassFromUrl() ?? CharacterClassNumber.DarkKnight;
++    // Dev-only fitting room. A missing or invalid level leaves the demo alone.
++    const level = gameVersion.id === 'season6' ? devQuery('darkSoul') : null;
++    const darkSoul = level !== null && /^(?:[0-9]|1[0-5])$/.test(level);
++    const cls = offlineClassFromUrl() ??
++      (darkSoul ? CharacterClassNumber.SoulMaster : CharacterClassNumber.DarkKnight);
+
+     // Keep the query: a dev-server reload must land on the same map.
+@@ -1198,5 +1205,13 @@ export const Store = new (class _Store {
+       bare = false;
+     }
+-    if (!bare) this.setTestItems();
++    if (darkSoul) {
++      const items = this.playerData.items;
++      const piece = (group: number) => ({ group, num: 22, lvl: Number(level) });
++      items[InventoryConstants.HelmSlot] = piece(ItemGroups.Helm);
++      items[InventoryConstants.ArmorSlot] = piece(ItemGroups.Armor);
++      items[InventoryConstants.PantsSlot] = piece(ItemGroups.Pants);
++      items[InventoryConstants.GlovesSlot] = piece(ItemGroups.Gloves);
++      items[InventoryConstants.BootsSlot] = piece(ItemGroups.Boots);
++    } else if (!bare) this.setTestItems();
+     applyOfflineHandOverrides(this.playerData.items);
+
+@@ -1430,9 +1445,13 @@ export const Store = new (class _Store {
        this.accountFor = token;
        this.username = account.username;
 -      this.password = account.password;
@@ -709,7 +741,7 @@ index ac65cd9a..d515d263 100644
 +
    setSceneLoading(loading: boolean): void {
      if (this.sceneLoading === loading) return;
-@@ -1466,5 +1472,4 @@ export const Store = new (class _Store {
+@@ -1466,5 +1485,4 @@ export const Store = new (class _Store {
      ServerAccounts.record(ServerConfig.activeId, {
        username: this.username,
 -      password: this.password,
