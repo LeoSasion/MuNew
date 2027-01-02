@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { Scene } from '../libs/babylon/exports';
-import { followLights, openStream } from './stream';
+import { followLights } from './stream';
+import { openStream } from '../worldRay/stream';
 import { renderFrame, type RayStage } from './pipeline';
 import type { Shot } from './capture';
 import type { InnLights } from './dusk';
@@ -14,14 +15,14 @@ describe('live lighting and capture', () => {
   it('keeps a software WebGPU device from taking over automatically', async () => {
     vi.stubGlobal('location', { search: '?renderer=webgl' });
     await expect(
-      openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal)
+      openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal, 0)
     ).rejects.toThrow(/软件适配器/);
   });
   it('ignores software WebGPU overrides in production', async () => {
     vi.stubEnv('DEV', false);
     vi.stubGlobal('location', { search: '?ray=ember' });
     await expect(
-      openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal)
+      openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal, 2)
     ).rejects.toThrow(/软件适配器/);
   });
   it('follows the chest plate independently of a torch slot being reused', () => {

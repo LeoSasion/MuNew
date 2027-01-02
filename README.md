@@ -24,7 +24,7 @@ bun run dev
 
 **编辑资源前**　请先阅读[模型和贴图的独立编辑](docs/asset-editing.md)，建立基线并核对依赖。
 
-**勇者大陆 · 暮火**　离线勇者大陆在支持硬件 WebGPU 的设备上默认使用 RaySynapse。首帧通过检查后，旧的世界绘制暂停。无可用硬件、初始化失败或设备丢失时保留兼容画面。其他地图和联网模式仍在迁移范围内，当前沿用原路径。详见[渲染交接与同机位对比](docs/lorencia-ray.md)。
+**RaySynapse 离线渲染**　在支持硬件 WebGPU 的设备上，[勇者大陆](docs/lorencia-ray.md)和[冰风谷](docs/devias-ray.md)默认使用 RaySynapse。打开[冰风谷出生点](http://localhost:5173/offline?map=devias)可直接查看雪地、木屋和冰面。首帧通过检查后，旧的世界绘制暂停。无可用硬件、初始化失败或设备丢失时保留兼容画面。其他地图和联网模式当前沿用原路径。
 
 ### 离线试穿黑炎套装
 

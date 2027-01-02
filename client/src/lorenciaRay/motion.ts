@@ -1,3 +1,4 @@
+import { isGround, type RayMap } from '../worldRay/maps';
 import type { AbstractMesh, Scene, Material } from '../libs/babylon/exports';
 import { sourceGeometry } from '../worldRay/source';
 import { cameraPose, capture, type Shot } from './capture';
@@ -34,7 +35,7 @@ function visible(mesh: AbstractMesh) {
 function resident(mesh: AbstractMesh) {
   const data = mesh.metadata;
   return (
-    (data?.characterAsset || data?.propBatch || data?.terrain || mesh.name === '_world_1') &&
+    (data?.characterAsset || data?.propBatch || isGround(mesh)) &&
     visible(mesh) &&
     mesh.subMeshes?.length &&
     mesh.getTotalVertices() &&
@@ -61,7 +62,7 @@ function writePose(
   }
 }
 
-export async function captureLive(scene: Scene) {
+export async function captureLive(scene: Scene, map: RayMap = 0) {
   const bound = new Map<AbstractMesh, Source>();
   // Take the revision before the first await. Uploading the ground may
   // overlap several Babylon frames, including a player walking or changing gear.
@@ -93,7 +94,7 @@ export async function captureLive(scene: Scene) {
       source.ranges.push({ batch, start, count, material });
       start += count;
     }
-  });
+  }, map);
 
   // Model.reshape preserves topology, textures and the renderer history. A
   // changed material layout or a new map cell needs another staged capture.
@@ -109,7 +110,7 @@ export async function captureLive(scene: Scene) {
     const dirty = new Set<number>();
     for (const [mesh, src] of bound) {
       if (mesh.isDisposed()) return false;
-      if (mesh.metadata?.terrain || mesh.name === '_world_1') continue;
+      if (isGround(mesh)) continue;
       const hidden = !visible(mesh);
       if (hidden) {
         if (src.hidden) continue;

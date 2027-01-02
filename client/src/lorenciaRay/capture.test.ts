@@ -107,3 +107,7 @@ it('derives roughness and cavity for dark stone seams without changing the sourc
   expect(normal[2]).toBeGreaterThan(240);
   expect(tex.pixels).toEqual(before);
 });
+
+it('rejects stale Lorencia geometry when entering Devias', async () => {
+  await expect(capture(scene, undefined, 2)).rejects.toThrow('Unexpected terrain mesh for Devias');
+});

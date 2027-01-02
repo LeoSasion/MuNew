@@ -10,13 +10,23 @@ const fromClient = createRequire(new URL('../runtime/client/package.json', impor
 
 // Use the browser adapter in the actual game to capture one frame. Preserve the
 // original view-projection for a numerical check against renderer.project().
-export async function readFrame(page) {
-  const { baseline, matrix, description, size } = await page.evaluate(async () => {
+export async function readFrame(page, view) {
+  const { baseline, matrix, description, size } = await page.evaluate(async (view) => {
     const { capture, frameInn } = await import('/src/lorenciaRay/capture.ts');
     const s = window.__scene,
       engine = s.getEngine();
     engine.stopRenderLoop();
-    frameInn(s);
+    if (view) {
+      if (__world.mapIndex !== view.map) throw Error('Wrong map for fixed view');
+      const c = s.activeCamera;
+      Object.assign(c, {
+        alpha: view.yaw,
+        beta: (90 - view.pitch) * Math.PI / 180,
+        radius: view.radius,
+        fov: view.fov * Math.PI / 180,
+      });
+      c.target.set(...view.target);
+    } else frameInn(s);
     let baseline;
     for (let i = 0; i < 4; i++) {
       engine.beginFrame();
@@ -29,7 +39,7 @@ export async function readFrame(page) {
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
     const bytes = [];
-    const description = JSON.stringify(await capture(s), (_, v) => {
+    const description = JSON.stringify(await capture(s, undefined, view?.map), (_, v) => {
       if (!ArrayBuffer.isView(v)) return v;
       const offset = bytes.length;
       bytes.push(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
@@ -42,7 +52,7 @@ export async function readFrame(page) {
       description,
       size: window.__lorenciaBytes.size,
     };
-  });
+  }, view);
   const bytes = Buffer.alloc(size);
   for (let offset = 0; offset < size; offset += 4194304) {
     const data = await page.evaluate(
@@ -94,12 +104,14 @@ export function alignment(shot, m, r) {
   return { count, maxError };
 }
 
-async function loadPipeline() {
+async function loadPipeline(winter) {
   // Use the same TS modules and the exact package installed in runtime/client.
   const rs = fromClient.resolve('raysynapse');
   const { outputFiles } = await fromWork('esbuild').build({
     stdin: {
-      contents: "export * from './pipeline';export * from './dusk';export * from './ember';",
+      contents: winter
+        ? "export * from './pipeline';export * from '../deviasRay/winter';"
+        : "export * from './pipeline';export * from './dusk';export * from './ember';",
       resolveDir: fileURLToPath(new URL('../runtime/client/src/lorenciaRay/', import.meta.url)),
       loader: 'ts',
     },
@@ -226,7 +238,7 @@ class Frame {
   }
 }
 
-export async function renderOffscreen({ baseline, shot, matrix }) {
+export async function renderOffscreen({ baseline, shot, matrix }, map = 0) {
   const { create, globals } = await import(pathToFileURL(fromWork.resolve('webgpu')));
   Object.assign(globalThis, globals);
   Object.defineProperty(navigator, 'gpu', {
@@ -251,9 +263,18 @@ export async function renderOffscreen({ baseline, shot, matrix }) {
     }
   };
   const canvas = new CaptureCanvas(shot.width, shot.height);
-  const pipe = await loadPipeline();
-  const stage = await pipe.start(shot, canvas);
+  const pipe = await loadPipeline(map === 2);
+  const stage = await pipe.start(shot, canvas, undefined, map === 2);
   try {
+    if (map === 2) {
+      await pipe.winter(stage, shot);
+      await pipe.renderFrame(stage, pipe.WINTER_FRAMES, undefined, pipe.WINTER_DT);
+      const final = await canvas.pending;
+      const projection = alignment(shot, matrix, stage.renderer);
+      const features = pipe.captureFeatures(stage.renderer);
+      assert(features.programs?.missing === 0, 'Incomplete Devias rendering');
+      return { files: [baseline, final], projection, features, weather: stage.renderer.stats.weather };
+    }
     pipe.daylight(stage.renderer);
     await pipe.populate(stage, shot);
     await pipe.renderFrame(stage, 3);

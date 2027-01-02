@@ -1,3 +1,4 @@
+import { isGround } from '../worldRay/maps';
 import { Matrix, Mesh, VertexBuffer, VertexData } from '../libs/babylon/exports';
 import type { AbstractMesh, Material, Scene, SubMesh } from '../libs/babylon/exports';
 import { boxInView } from '../common/shadowBounds';
@@ -159,7 +160,7 @@ function collect(mesh: AbstractMesh, output: GeometryPart[], live: boolean): voi
       mesh,
       subs,
       live,
-      mesh.name === '_world_1' ? positions : undefined
+      isGround(mesh) ? positions : undefined
     );
     if (!indices.length) continue;
     const size = worlds.length * vertices.length;

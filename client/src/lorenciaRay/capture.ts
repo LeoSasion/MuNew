@@ -1,3 +1,5 @@
+import { groundName, isGround, type RayMap } from '../worldRay/maps';
+import type { WinterLamp } from '../deviasRay/lamps';
 import { leafBatch } from './leaves';
 import { keeperBatch } from './keeper';
 import type { Scene } from '../libs/babylon/exports';
@@ -26,6 +28,7 @@ export interface Shot {
   height: number;
   lamps: V3[];
   beacons?: Beacon[];
+  winterLamps?: WinterLamp[];
   omitted: Record<string, number>;
 }
 export const STAND = { yaw: -1.14, pitch: 21, radius: 8.35, fov: 43, lift: 1.06 };
@@ -82,7 +85,7 @@ export function cameraPose(scene: Scene) {
 
 type Bind = (index: number, sources: GeometryPart[]) => void;
 
-export async function capture(scene: Scene, bindLiveDraw?: Bind): Promise<Shot> {
+export async function capture(scene: Scene, bindLiveDraw?: Bind, map: RayMap = 0): Promise<Shot> {
   const engine = scene.getEngine();
   const shot: Shot = {
     ...cameraPose(scene),
@@ -99,21 +102,26 @@ export async function capture(scene: Scene, bindLiveDraw?: Bind): Promise<Shot> 
     shot.lamps.push([p.x, p.y, -p.z]);
   }
   const parts = extractGeometry(scene, bindLiveDraw ? scene.meshes : undefined);
-  const batchKey = keeperBatch();
+  const batchKey = map === 0 ? keeperBatch() : (s: Surface) => s.key;
+  const winter = map === 2 ? await import('../deviasRay/snow') : undefined;
   const batches = new Map<string, { surface: Surface; parts: GeometryPart[] }>();
   for (const p of parts) {
-    if (p.mesh.metadata?.terrain || p.mesh.name === '_world_1') {
-      const draw = join([p], 'Lorencia');
+    if (isGround(p.mesh)) {
+      const name = map === 2 ? 'Devias' : 'Lorencia';
+      if (p.mesh.name !== groundName(map)) throw Error('Unexpected terrain mesh for ' + name);
+      const draw = join([p], name);
       // Live playback only displays the detailed material. Use the same atlas
       // for initial upload, without baking an unused comparison chart.
       const focus: [number, number] = [
         shot.position[0] + shot.direction[0] * 10,
         -shot.position[2] - shot.direction[2] * 10,
       ];
-      const a = await bakeTerrain(p.mesh, p.uvs, true, bindLiveDraw ? focus : undefined);
+      const a = winter
+        ? await winter.bakeSnow(p.mesh, p.uvs, focus)
+        : await bakeTerrain(p.mesh, p.uvs, true, bindLiveDraw ? focus : undefined);
       draw.uvs = a.uvs;
       draw.terrain = { width: a.width, height: a.height, uvs: a.uvs, rgba: a.rgba };
-      draw.paving = bindLiveDraw ? a : await bakeTerrain(p.mesh, p.uvs, true, focus);
+      draw.paving = winter || bindLiveDraw ? a : await bakeTerrain(p.mesh, p.uvs, true, focus);
       bindLiveDraw?.(shot.draws.length, [p]);
       shot.draws.push(draw);
     } else if (p.mesh.name === '_grass_field') {
@@ -138,11 +146,18 @@ export async function capture(scene: Scene, bindLiveDraw?: Bind): Promise<Shot> 
     bindLiveDraw?.(shot.draws.length, parts);
     shot.draws.push(join(parts, surface.name || 'prop', surface));
   }
-  for (const draw of shot.draws) draw.foliage = leafBatch(draw);
-  if (!shot.draws.some((d) => d.terrain)) throw Error('Lorencia terrain is not visible');
+  if (map === 0) {
+    for (const draw of shot.draws) draw.foliage = leafBatch(draw);
+  }
+  if (!shot.draws.some((d) => d.terrain)) throw Error('Map terrain is not visible');
   if (typeof window !== 'undefined' && engine.getRenderingCanvas()) {
-    const { readBeacons } = await import('./beacons');
-    shot.beacons = await readBeacons();
+    if (map === 2) {
+      const { readWinterLamps } = await import('../deviasRay/lamps');
+      shot.winterLamps = await readWinterLamps();
+    } else {
+      const { readBeacons } = await import('./beacons');
+      shot.beacons = await readBeacons();
+    }
   }
   return shot;
 }

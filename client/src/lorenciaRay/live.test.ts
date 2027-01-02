@@ -11,7 +11,7 @@ function fixture(open: (signal: AbortSignal) => Promise<ReturnType<typeof makeSt
   const setup = vi.fn(open);
   const loop = createLiveLoop(setup, show);
   function frames(n = 4) {
-    for (let i = 0; i < n; i++) loop.frame(true, 0.02);
+    for (let i = 0; i < n; i++) loop.frame(0, 0.02);
   }
   return { loop, show, frames, setup };
 }
@@ -30,7 +30,7 @@ describe('live Lorencia presentation', () => {
     expect(stream.tick).toHaveBeenCalledTimes(2);
     expect(stream.tick).toHaveBeenCalledWith(0.02);
     expect(show).toHaveBeenLastCalledWith('active');
-    loop.frame(false, 0.02);
+    loop.frame(undefined, 0.02);
     expect(show).toHaveBeenLastCalledWith('waiting');
     expect(stream.dispose).toHaveBeenCalledOnce();
     await flush();
@@ -48,7 +48,7 @@ describe('live Lorencia presentation', () => {
     );
     const stream = makeStream();
     frames();
-    loop.frame(false, 0.02);
+    loop.frame(undefined, 0.02);
     expect(setup.mock.calls[0][0].aborted).toBe(true);
     frames(20);
     expect(setup).toHaveBeenCalledOnce();

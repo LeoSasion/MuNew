@@ -67,14 +67,14 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..d6ea148b 100644
+index 585df385..02872b62 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
 @@ -1,5 +1,10 @@
 +import { filterSceneMeshes } from './common/sceneCandidates';
-+import { worldFrame } from './worldRay/worldFrame';
-+import { lorenciaMode } from './lorenciaRay/entry';
-+import { installLive } from './lorenciaRay/live';
++import { rayMap, worldFrame } from './worldRay/worldFrame';
++import { worldMode } from './worldRay/entry';
++import { installLive } from './worldRay/live';
  import React from 'react';
  import ReactDOM from 'react-dom/client';
 +import { t } from './i18n';
@@ -169,16 +169,16 @@ index 585df385..d6ea148b 100644
  let coveredFrames = 0;
  
 +let comparePaused = false;
-+const rayMode = lorenciaMode(Store.isOffline, !!navigator.gpu);
-+const lorenciaReady = () => Store.isOffline && world.mapIndex === 0 &&
-+  !Store.sceneLoading && !Store.spritesLoading && !!world.playerEntity?.modelObject?.Ready;
-+const presentation = worldFrame(scene, lorenciaReady,
++const rayMode = worldMode(Store.isOffline, !!navigator.gpu);
++const readyMap = () => !Store.sceneLoading && !Store.spritesLoading && world.playerEntity?.modelObject?.Ready
++  ? rayMap(Store.isOffline, world.mapIndex) : undefined;
++const presentation = worldFrame(scene, readyMap,
 +  rayMode === 'live' ? () => installLive(scene) : undefined);
 +if (import.meta.env.DEV && rayMode === 'compare') {
 +  void import('./lorenciaRay/compare').then(({ installComparison }) => {
 +    installComparison({
 +      scene,
-+      available: lorenciaReady,
++      available: () => readyMap() === 0,
 +      pause: value => { comparePaused = value; },
 +    });
 +  }).catch(error => console.error('Lorencia comparison unavailable', error));

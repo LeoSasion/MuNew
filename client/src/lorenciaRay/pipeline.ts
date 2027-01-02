@@ -10,7 +10,12 @@ import { probeGrid } from '../worldRay/probes';
 import type { Shot } from './capture';
 
 export type Draw = Shot['draws'][number];
-export async function start(shot: Shot, canvas: HTMLCanvasElement, signal?: AbortSignal) {
+export async function start(
+  shot: Shot,
+  canvas: HTMLCanvasElement,
+  signal?: AbortSignal,
+  winter = false
+) {
   const support = await checkSupport();
   if (!support.ok) throw Error(support.title + ' ' + support.steps.join(' '));
   canvas.width = shot.width;
@@ -29,6 +34,7 @@ export async function start(shot: Shot, canvas: HTMLCanvasElement, signal?: Abor
     signal,
     pipeline: {
       ...probeGrid,
+      weather: winter,
       // Reserve room beyond the six sun pages. Local shadow support is device dependent.
       shadowPages: 12,
       volumes: 13,
@@ -47,7 +53,7 @@ export async function start(shot: Shot, canvas: HTMLCanvasElement, signal?: Abor
     },
     onError: (e) => {
       errors.push(e.message);
-      console.error('[Lorencia]', e.message);
+      console.error('[RaySynapse]', e.message);
     },
   };
   const renderer = await createRenderer(options);

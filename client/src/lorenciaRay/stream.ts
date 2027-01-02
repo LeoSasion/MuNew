@@ -1,10 +1,7 @@
-import { devQuery } from '../common/devSeams';
 import type { Scene } from '../libs/babylon/exports';
-import { checkSupport, type Light, type Vector3Tuple as V3 } from 'raysynapse';
+import type { Light, Vector3Tuple as V3 } from 'raysynapse';
 import { woodland } from './wilds';
-import { captureLive } from './motion';
-import { handOverWorld } from './world';
-import { start, populate, renderFrame, renderMoving } from './pipeline';
+import { populate, renderFrame, type RayStage } from './pipeline';
 import { dusk, type InnLights } from './dusk';
 import { ember, EMBER_DT, EMBER_FRAMES } from './ember';
 import type { Shot } from './capture';
@@ -66,68 +63,17 @@ export function followLights(scene: Scene, shot: Shot, rig: InnLights) {
   };
 }
 
-export async function openStream(scene: Scene, canvas: HTMLCanvasElement, signal: AbortSignal) {
+export async function lorencia(stage: RayStage, shot: Shot, scene: Scene, signal: AbortSignal) {
+  // The live path never displays the comparison modes, so there is no
+  // reason to send fully replaced plants to this renderer even once.
+  const plan = woodland(shot.draws);
+  await populate(stage, shot, plan.hidden);
   signal.throwIfAborted();
-  // A software WebGPU process can take the game's WebGL context down with
-  // it during shader compilation. Check before extracting any scene data.
-  const support = await checkSupport();
+  const rig = await dusk(stage, shot);
   signal.throwIfAborted();
-  if (!support.ok) throw Error(support.title);
-  if (support.slow && devQuery('ray') !== 'ember') {
-    throw Error('WebGPU 软件适配器可能导致图形设备丢失，已跳过自动接管');
-  }
-  const { shot, update } = await captureLive(scene);
-  signal.throwIfAborted();
-  const stage = await start(shot, canvas, signal);
-  const r = stage.renderer,
-    engine = scene.getEngine();
-  let disposed = false;
-  let world: ReturnType<typeof handOverWorld> | undefined;
-  const dispose = async () => {
-    if (!disposed) {
-      disposed = true;
-      world?.restore();
-      await r.dispose();
-    }
-  };
-  try {
-    signal.throwIfAborted();
-    // The live path never displays the comparison modes, so there is no
-    // reason to send fully replaced plants to this renderer even once.
-    const plan = woodland(shot.draws);
-    await populate(stage, shot, plan.hidden);
-    signal.throwIfAborted();
-    const rig = await dusk(stage, shot);
-    signal.throwIfAborted();
-    const lights = followLights(scene, shot, rig);
-    const { updateInlay, flicker } = await ember(stage, shot, rig, plan);
-    // Keep the game visible until the shaders and first visible image are ready.
-    await renderFrame(stage, EMBER_FRAMES, signal, EMBER_DT);
-    signal.throwIfAborted();
-    let width = shot.width,
-      height = shot.height;
-    const tick = (dtSeconds: number) => {
-      if (disposed || signal.aborted) return false;
-      world?.check();
-      if (stage.errors.length) throw Error(stage.errors[0]);
-      if (!update(stage, updateInlay)) return false;
-      const w = engine.getRenderWidth(),
-        h = engine.getRenderHeight();
-      if (w > 0 && h > 0 && (w !== width || h !== height)) {
-        r.resize(w, h);
-        width = w;
-        height = h;
-        r.resetHistory();
-      }
-      const dt = Math.min(0.05, Math.max(0, dtSeconds));
-      lights();
-      renderMoving(r, flicker, dt);
-      world ??= handOverWorld(scene);
-      return true;
-    };
-    return { tick, dispose };
-  } catch (err) {
-    await dispose();
-    throw err;
-  }
+  const lights = followLights(scene, shot, rig);
+  const { updateInlay, flicker } = await ember(stage, shot, rig, plan);
+  // Keep the game visible until the shaders and first visible image are ready.
+  await renderFrame(stage, EMBER_FRAMES, signal, EMBER_DT);
+  return { updateInlay, lights, flicker };
 }
