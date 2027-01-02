@@ -13,6 +13,17 @@
 5. 植被用独立的 `VegetationProfile` 列出已核对的表面名、裁切类型、每个实例的顶点数、树干与树冠的配对距离、大小和禁种区。新地图从空规则开始。先用 `planVegetation` 校验整批实例，再把对应的 `hidden` 交给 `populate` 跳过上传。用同一份绘制列表和计划调用 `spawnVegetation`。取景对比需要先绘制原模型时，等全部材质绑定完再用 `releaseReplaced` 释放旧批次。保持原索引，切换地图或重建场景时重新计算计划。
 6. 通过 `renderFrame` 验证首帧，再用 `renderMoving` 推进动态画面。当前对 RaySynapse alpha.14 有额外的阴影补绘，最多三次绘制，时间只推进一次。保留原客户端路径以应对 WebGPU 不可用或接管失败。
 
+## 探针全局光照与追踪遮蔽
+
+RaySynapse 0.1.0-alpha.14 的 High 预设在允许探针时会打开漫反射间接光。新地图需要更完整的间接光场景时，可使用 `worldRay/probes.ts`，地图仍自行控制天空、室内衰减和曝光。
+
+1. 创建渲染器时将 `...probeGrid` 合入 `pipeline`，同时预留 `ambientOcclusion: true`。它把探针参与绘制的批次上限请求为 2,048，并启用 `diffuseTextureMips`。二次命中可使用整张纹理的平均色，叶片缺口、细枝和局部纹理仍可能丢失。
+2. 地图灯光初始化时调用 `traceContacts(renderer.effects, 1)`。WebGPU 用计算着色器更新软件探针，并按像素追踪附近几何体对间接光的遮挡。关闭探针或将间接光强度设为零时，追踪遮蔽会回落到 High。地图设置的遮蔽半径只对屏幕空间路径生效。直射光阴影和反射有各自的控制项。
+3. 绘制有效帧后读取 `renderer.stats.indirectLight`。核对 `technique`、`limited` 和 `bytes`，设备可能降低分配上限，复杂地图也可能超出探针能处理的几何量。若受限，优先检查室内墙体漏光、门洞和树冠下的暗部。动态角色不参与探针的反弹计算。
+4. 取景工具的 `requestedOcclusion` 记录请求值。需要验证实际执行路径时，在测试设备上记录计算管线的派发，核对 `diffuse-field.wgsl`，并区分 `ambient-occlusion-traced.wgsl` 与 `ambient-occlusion-horizon.wgsl`。先固定天空亮度、相机、时间、曝光和帧数核对遮蔽，再调整天光。
+
+参阅 RaySynapse 的[间接光](https://raysynapse.com/docs/indirect-light/)与[环境遮蔽](https://raysynapse.com/docs/ambient-occlusion/)说明。
+
 ## 藤蔓与林地可见性
 
 - `worldRay/ivy.ts` 从互相连接的三段网格读取每条藤蔓的两条外沿。调用方需要核实表面、每簇藤条数、地形和材质，再交给 `ivyStrips` 验证 UV、索引、边长和连接关系。按批检查，失败时保留原件。勇者大陆在 `lorenciaRay/ivy.ts` 识别 S6 的 Grass01 和 Grass02。

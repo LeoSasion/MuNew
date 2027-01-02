@@ -264,8 +264,8 @@ export async function renderOffscreen({ baseline, shot, matrix }) {
     await pipe.ember(stage, shot, rig);
     await pipe.renderFrame(stage, pipe.EMBER_FRAMES, undefined, pipe.EMBER_DT);
     const final = await canvas.pending;
-    const { fires, programs, lights } = stage.renderer.stats;
-    const features = { fires, programs, lights };
+    const features = pipe.captureFeatures(stage.renderer);
+    const { fires, programs } = features;
     assert(
       fires?.volumes === 9 && fires.drawn > 0 && programs?.missing === 0,
       'Incomplete Ember rendering'

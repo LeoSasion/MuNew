@@ -6,6 +6,7 @@ import {
   type Vector3Tuple as V3,
 } from 'raysynapse';
 import type { RayStage } from '../worldRay/source';
+import { probeGrid } from '../worldRay/probes';
 import type { Shot } from './capture';
 
 export type Draw = Shot['draws'][number];
@@ -27,6 +28,7 @@ export async function start(shot: Shot, canvas: HTMLCanvasElement, signal?: Abor
     resize: 'manual',
     signal,
     pipeline: {
+      ...probeGrid,
       // Reserve room beyond the six sun pages. Local shadow support is device dependent.
       shadowPages: 12,
       volumes: 13,
@@ -69,6 +71,23 @@ export async function start(shot: Shot, canvas: HTMLCanvasElement, signal?: Abor
 export { image } from '../worldRay/image';
 export { populate, type RayStage } from '../worldRay/source';
 export { renderMoving, renderFrame } from '../worldRay/presentation';
+
+// The browser API reports the active GI technique, but for AO it exposes
+// the requested quality only. Keep both in captures without conflating them.
+export function captureFeatures({ stats, effects }: Renderer) {
+  const { fires, programs, lights, indirectLight, lightPoints, contactShadows, reflections } =
+    stats;
+  return {
+    fires,
+    programs,
+    lights,
+    indirectLight,
+    lightPoints,
+    contactShadows,
+    reflections,
+    requestedOcclusion: effects.ambientOcclusion.enabled ? effects.ambientOcclusion.quality : 'off',
+  };
+}
 
 export function daylight(r: Renderer) {
   r.lighting.exposure = 1.35;

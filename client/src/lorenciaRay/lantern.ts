@@ -4,6 +4,7 @@ import type { Shot } from './capture';
 import type { InnLights } from './dusk';
 import type { Beacon } from './beacons';
 import type { RayStage } from './pipeline';
+import { traceContacts } from '../worldRay/probes';
 
 // Centres, wick height and horizontal arms measured on Candle01's crossed
 // flame triangles. Keep the shortened stems and the flames together.
@@ -107,7 +108,7 @@ function streetLights(r: Renderer, beacons: readonly Beacon[]) {
 
 export function lantern({ renderer: r, models }: RayStage, shot: Shot, rig: InnLights) {
   const beacons = shot.beacons ?? [];
-  r.effects.lightPoints = 'everyPixel';
+  traceContacts(r.effects, 1);
   r.effects.diffuseSamples = 16;
   r.effects.screenReflections = {
     quality: 'high',
@@ -191,7 +192,9 @@ export function lantern({ renderer: r, models }: RayStage, shot: Shot, rig: InnL
     const room = inRoom(r.camera.position.toArray(), r.camera.direction);
     adapt += (room - adapt) * (1 - Math.exp(-dt * (room > adapt ? 2.6 : 4.7)));
     r.lighting.exposure = 1.09 + 0.222 * adapt;
-    r.effects.environmentScale = 0.608 - 0.138 * adapt;
+    // A cool sky feeds the probes in the woods. Keep its contribution
+    // lower under the roof and reuse the continuous doorway adaptation.
+    r.effects.environmentScale = 1.43 - 0.86 * adapt;
     r.effects.fog.extinction = 0.0074 - 0.0044 * adapt;
     r.effects.fog.layerExtinction = 0.016 - 0.011 * adapt;
     for (const l of rig.torches) if (duplicate(l.position, beacons)) l.intensity = [0, 0, 0];

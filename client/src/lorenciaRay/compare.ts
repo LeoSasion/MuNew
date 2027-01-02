@@ -2,7 +2,15 @@ import type { Scene } from '../libs/babylon/exports';
 import { capture } from './capture';
 import { captureLive } from './motion';
 import { viewpoints, frameView, rememberCamera, type FixedView } from './views';
-import { daylight, populate, renderFrame, renderMoving, start, type RayStage } from './pipeline';
+import {
+  captureFeatures,
+  daylight,
+  populate,
+  renderFrame,
+  renderMoving,
+  start,
+  type RayStage,
+} from './pipeline';
 import { dusk } from './dusk';
 import { ember, EMBER_FRAMES, EMBER_DT } from './ember';
 
@@ -260,8 +268,7 @@ export function installComparison({ scene, available, pause }: Inputs) {
       signal.throwIfAborted();
       const frame = await renderFrame(stage, EMBER_FRAMES, signal, EMBER_DT);
       signal.throwIfAborted();
-      const { fires, programs, lights } = stage.renderer.stats;
-      root.dataset.features = JSON.stringify({ fires, programs, lights });
+      root.dataset.features = JSON.stringify(captureFeatures(stage.renderer));
       files[3] = frame;
       canvas.hidden = true;
       canvas.setAttribute('aria-label', '暮火动态预览');
