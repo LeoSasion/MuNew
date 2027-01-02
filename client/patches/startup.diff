@@ -1,8 +1,12 @@
 diff --git a/package.json b/package.json
-index d522b887..cda0a39f 100644
+index d522b887..421b083d 100644
 --- a/package.json
 +++ b/package.json
-@@ -6,8 +6,8 @@
+@@ -3,11 +3,12 @@
+   "module": "src/server/main.ts",
+   "private": true,
++  "overrides": { "@types/node": "20.19.27" },
+   "type": "module",
    "scripts": {
      "dev": "APP_ENV=dev vite --force",
 -    "build": "APP_ENV=prod vite build && bun run copy-data && bun run compress-assets && bun run assets-index",
@@ -13,7 +17,7 @@ index d522b887..cda0a39f 100644
 +    "assets-index": "bun run tools/assetsIndex.ts && bun run tools/assetsIndex.ts --v097d",
      "preview": "vite preview --port 4173 --strictPort",
      "proxy": "bun run --watch proxy/main.ts",
-@@ -68,4 +68,5 @@
+@@ -68,4 +69,5 @@
      "postgres": "^3.4.9",
      "react": "18.3.1",
 +    "raysynapse": "0.1.0-alpha.14",
@@ -63,18 +67,21 @@ index 55161e46..d027d2de 100644
        if (cached) {
          const range = request.headers.get('range');
 diff --git a/src/boot.tsx b/src/boot.tsx
-index 585df385..b3b31e83 100644
+index 585df385..d6ea148b 100644
 --- a/src/boot.tsx
 +++ b/src/boot.tsx
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,10 @@
 +import { filterSceneMeshes } from './common/sceneCandidates';
++import { worldFrame } from './worldRay/worldFrame';
++import { lorenciaMode } from './lorenciaRay/entry';
++import { installLive } from './lorenciaRay/live';
  import React from 'react';
  import ReactDOM from 'react-dom/client';
 +import { t } from './i18n';
  import { App } from './App';
  import './style.less';
  import './logic';
-@@ -11,7 +13,7 @@ import { GmPanel } from './gmPanel';
+@@ -11,7 +16,7 @@ import { GmPanel } from './gmPanel';
  import { Economy } from './economy';
  import { weather } from './weather';
  import { sound } from './sound';
@@ -83,7 +90,7 @@ index 585df385..b3b31e83 100644
  import { createEngine } from './libs/babylon/utils';
  import { devQuery } from './common/devSeams';
  import {
-@@ -21,7 +23,7 @@ import {
+@@ -21,7 +26,7 @@ import {
  } from './libs/renderScale';
  import { upscaleLive } from './scenes/upscale';
  import { TestScene } from './scenes/testScene';
@@ -92,7 +99,7 @@ index 585df385..b3b31e83 100644
  import { prefetchWorldTerrain } from './libs/mu/prefetchWorld';
  import { createWorld } from './ecs/createWorld';
  import { EventBus } from './libs/eventBus';
-@@ -68,22 +70,17 @@ reaction(
+@@ -68,22 +73,17 @@ reaction(
    name => setKeyProfile(name)
  );
  
@@ -126,7 +133,7 @@ index 585df385..b3b31e83 100644
  
  // Before the first frame: the scene is drawn at this share of the window and
  // the browser scales it up. The HUD is DOM and keeps its own resolution.
-@@ -187,6 +184,7 @@ else if (document.webkitHidden !== undefined) {
+@@ -187,6 +187,7 @@ else if (document.webkitHidden !== undefined) {
  }
  
  const scene = new TestScene(engine);
@@ -134,7 +141,7 @@ index 585df385..b3b31e83 100644
  
  sound.init(scene);
  // `MUSIC_LOGIN_THEME` over the server / login / character pages.
-@@ -208,6 +206,14 @@ installPerfOverlay(scene);
+@@ -208,6 +209,14 @@ installPerfOverlay(scene);
  // whose state never changes.
  (window as any).__eco = Economy;
  (window as any).__store = Store;
@@ -149,7 +156,7 @@ index 585df385..b3b31e83 100644
  // The sound facade, for the headless verification scripts (`sound.unlocked`,
  // `sound.isPlaying(key)`, `sound.crackling`).
  (window as any).__sound = sound;
-@@ -242,15 +248,38 @@ let lastFrameErrorAt = -Infinity;
+@@ -242,15 +251,35 @@ let lastFrameErrorAt = -Infinity;
  let frameErrorsSinceLog = 0;
  
  /**
@@ -162,11 +169,12 @@ index 585df385..b3b31e83 100644
  let coveredFrames = 0;
  
 +let comparePaused = false;
-+let liveTick: ((dtSeconds: number) => void) | undefined;
-+const rayMode = new URLSearchParams(location.search).get('ray');
++const rayMode = lorenciaMode(Store.isOffline, !!navigator.gpu);
 +const lorenciaReady = () => Store.isOffline && world.mapIndex === 0 &&
 +  !Store.sceneLoading && !Store.spritesLoading && !!world.playerEntity?.modelObject?.Ready;
-+if (import.meta.env.DEV && Store.isOffline && rayMode === 'lorencia') {
++const presentation = worldFrame(scene, lorenciaReady,
++  rayMode === 'live' ? () => installLive(scene) : undefined);
++if (import.meta.env.DEV && rayMode === 'compare') {
 +  void import('./lorenciaRay/compare').then(({ installComparison }) => {
 +    installComparison({
 +      scene,
@@ -174,10 +182,6 @@ index 585df385..b3b31e83 100644
 +      pause: value => { comparePaused = value; },
 +    });
 +  }).catch(error => console.error('Lorencia comparison unavailable', error));
-+} else if (Store.isOffline && rayMode !== 'legacy' && rayMode !== 'lorencia' && 'gpu' in navigator) {
-+  void import('./lorenciaRay/live').then(({ installLive }) => {
-+    if (!scene.isDisposed) liveTick = installLive(scene, lorenciaReady);
-+  }).catch(error => console.warn('Lorencia live rendering unavailable', error));
 +}
 +
  let lastTime = performance.now();
@@ -190,7 +194,7 @@ index 585df385..b3b31e83 100644
  
    const frameMs = now - lastTime;
    const deltaTime = Math.min(frameMs / 1000, MAX_FRAME_DELTA);
-@@ -265,9 +294,10 @@ engine.runRenderLoop(() => {
+@@ -265,9 +294,9 @@ engine.runRenderLoop(() => {
      updateSystems(deltaTime);
      const updateEnded = performance.now();
  
@@ -199,11 +203,11 @@ index 585df385..b3b31e83 100644
  
 -    if (!idle || ++coveredFrames % COVERED_RENDER_EVERY === 0) {
 +    if (!sceneCovered() || ++coveredFrames % cadence === 0) {
-       scene.render();
-+      liveTick?.(deltaTime);
+-      scene.render();
++      presentation.render(deltaTime);
      }
  
-@@ -298,21 +328,27 @@ window.addEventListener('resize', onResize);
+@@ -298,21 +327,30 @@ window.addEventListener('resize', onResize);
  onResize();
  
  EventBus.on('requestWarp', ({ map, pos }) => {
@@ -211,7 +215,10 @@ index 585df385..b3b31e83 100644
 -  // included: that one is a full terrain swap plus the character line-up, and
 -  // skipping the screen for it meant watching both load on an open scene.
 -  Store.setSceneLoading(true);
-+  if (!canWarpInPlace(world, map)) Store.setSceneLoading(true);
++  if (!canWarpInPlace(world, map)) {
++    presentation.leave();
++    Store.setSceneLoading(true);
++  }
  
    // The terrain files go out together, before the loader's first await; the
    // loader picks up the same promises (prefetchWorld.ts).

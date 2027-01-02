@@ -1,3 +1,4 @@
+import { devQuery } from '../common/devSeams';
 import type { Scene } from '../libs/babylon/exports';
 import { checkSupport, type Light, type Vector3Tuple as V3 } from 'raysynapse';
 import { woodland } from './wilds';
@@ -72,7 +73,7 @@ export async function openStream(scene: Scene, canvas: HTMLCanvasElement, signal
   const support = await checkSupport();
   signal.throwIfAborted();
   if (!support.ok) throw Error(support.title);
-  if (support.slow && new URLSearchParams(location.search).get('ray') !== 'ember') {
+  if (support.slow && devQuery('ray') !== 'ember') {
     throw Error('WebGPU 软件适配器可能导致图形设备丢失，已跳过自动接管');
   }
   const { shot, update } = await captureLive(scene);

@@ -6,10 +6,20 @@ import type { Shot } from './capture';
 import type { InnLights } from './dusk';
 vi.mock('raysynapse', () => ({ checkSupport: async () => ({ ok: true, slow: true }) }));
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 describe('live lighting and capture', () => {
   it('keeps a software WebGPU device from taking over automatically', async () => {
     vi.stubGlobal('location', { search: '?renderer=webgl' });
+    await expect(
+      openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal)
+    ).rejects.toThrow(/软件适配器/);
+  });
+  it('ignores software WebGPU overrides in production', async () => {
+    vi.stubEnv('DEV', false);
+    vi.stubGlobal('location', { search: '?ray=ember' });
     await expect(
       openStream({} as Scene, {} as HTMLCanvasElement, new AbortController().signal)
     ).rejects.toThrow(/软件适配器/);

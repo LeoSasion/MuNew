@@ -39,10 +39,26 @@ test('the shell and packet lists explicitly own their shared dependencies in eit
     const names = new Map([...g.getModuleIds()].map(id => [id, clientChunk(id, g, reverse)]));
     for (const id of [main, html, 'i18n', 'mobx', 'helper', 'version']) assert.equal(names.get(id), 'shell');
     for (const id of [packets, helpers, app + 'version/contract.ts']) assert.equal(names.get(id), 'packets');
-    assert.equal(names.get(store), 'world');
+    assert.equal(names.get(store), names.get(bootId));
     assert.equal(names.get(bootId), 'boot');
     assert.equal(names.get(material), 'bjs');
     for (const id of ['season6', 'v097d', 'chinese', 'map']) assert.equal(names.get(id), undefined);
+  }
+});
+
+test('the socket table and active packet bindings cannot form a cycle across boot chunks', () => {
+  const store = app + 'store.ts', socket = app + 'libs/sockets/createSocket.ts';
+  const active = app + 'common/packets/index.ts';
+  const edges = {
+    [bootId]: [active, store], [store]: [socket], [socket]: [active],
+    [active]: ['version'], version: [], [app + 'main.tsx']: ['version'],
+  };
+  for (const split of [true, false]) {
+    const g = graph(edges);
+    assert.equal(clientChunk(store, g, split), 'boot');
+    assert.equal(clientChunk(bootId, g, split), 'boot');
+    assert.equal(clientChunk(active, g, split), undefined);
+    assert.equal(clientChunk('version', g, split), 'shell');
   }
 });
 

@@ -51,8 +51,10 @@ function earlyChunks(graph: Graph) {
 export function clientChunk(id: string, graph: Graph, split: boolean) {
   const name = (early.get(graph) ?? earlyChunks(graph)).get(id);
   if (name) return name;
-  if (id.endsWith('/src/store.ts')) return 'world';
-  if (id.endsWith('/src/boot.tsx')) return 'boot';
+  // Store builds a socket dispatch table from the active version's packet
+  // bindings at module scope. Keep that cycle within the deferred boot chunk
+  // so Rollup can initialise the bindings before createSocket reads them.
+  if (id.endsWith('/src/store.ts') || id.endsWith('/src/boot.tsx')) return 'boot';
   if (gpu.test(id)) return;
   if (split && wgsl.test(id) && gpuOnly(id, graph)) return 'bjs-wgsl';
   if (/@babylonjs\/(core|loaders|materials)\//.test(id)) return 'bjs';

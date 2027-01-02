@@ -97,15 +97,13 @@ export function createLiveLoop(
   };
 }
 
-export function installLive(scene: Scene, available: () => boolean) {
+export function installLive(scene: Scene) {
   const source = scene.getEngine().getRenderingCanvas()!;
   const canvas = document.createElement('canvas');
   canvas.id = 'lorencia-live';
   canvas.setAttribute('aria-hidden', 'true');
   canvas.style.cssText =
     'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;visibility:hidden';
-  // Between the game's input/picking canvas and its React HUD, in DOM order.
-  source.after(canvas);
   source.dataset.ray = 'waiting';
   const notice = document.createElement('button');
   notice.type = 'button';
@@ -123,8 +121,10 @@ export function installLive(scene: Scene, available: () => boolean) {
       canvas.style.visibility = state === 'active' ? 'visible' : 'hidden';
       clearTimeout(timer);
       notice.remove();
-      if (state === 'failed' || state === 'cancelled') canvas.remove();
+      if (state !== 'loading' && state !== 'active') canvas.remove();
       if (state === 'loading') {
+        // Between the game's input/picking canvas and its React HUD.
+        source.after(canvas);
         notice.textContent = '正在准备 RaySynapse · 取消';
         notice.onclick = loop.cancel;
         document.body.append(notice);
@@ -137,5 +137,5 @@ export function installLive(scene: Scene, available: () => boolean) {
     }
   );
   scene.onDisposeObservable.addOnce(loop.cancel);
-  return (dt: number) => loop.frame(available(), dt);
+  return loop;
 }
